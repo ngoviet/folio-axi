@@ -20,6 +20,8 @@ minimumReleaseAgeStrict: true
 minimumReleaseAgeExclude:
   - axi-sdk-js
   - folio-axi
+  # Renovate security update: cross-spawn@7.1.0
+  - cross-spawn@7.1.0
 onlyBuiltDependencies:
   - esbuild
 allowBuilds:
