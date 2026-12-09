@@ -1,7 +1,7 @@
 {
   "name": "folio-axi",
   "version": "0.3.5",
-  "packageManager": "pnpm@12.25.1",
+  "packageManager": "pnpm@12.26.0",
   "description": "Folio (based on lavish-axi 0.1.96): HTML review pages whose feedback always reaches the right agent session.",
   "type": "module",
   "bin": {
@@ -46,7 +46,7 @@
     "esbuild": "0.28.2",
     "eslint": "10.16.0",
     "eslint-config-prettier": "10.1.9",
-    "globals": "17.14.0",
+    "globals": "17.15.0",
     "prettier": "3.10.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
