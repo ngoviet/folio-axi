@@ -43,7 +43,7 @@ import {
   installedFolioHooks,
   isInsideDirectory,
 } from "./hooks.js";
-import { localInterfaceAddresses } from "./local-address.js";
+import { discoveryHosts, localInterfaceAddresses } from "./local-address.js";
 import {
   clientHost,
   defaultPort,
@@ -1943,17 +1943,12 @@ function hostEnv() {
   return withConfiguredHost(process.env, stateDir());
 }
 
-// Every address a Folio server on this port could be answering at, in preference order: the host
-// this CLI is configured for, loopback, then every other local interface address. Agents on one
-// machine do not share FOLIO_AXI_HOST, and a CLI that only dialed its own host (plus loopback)
-// concluded nothing was running while a server pinned to the tailnet address held the port, then
-// spawned a second daemon beside it on the same port and the same state file.
+// The addresses a Folio server on this port could be answering at: the host this CLI is
+// configured for and loopback. Agents on one machine do not share FOLIO_AXI_HOST, so loopback is
+// the meeting point - every server binds it first as the port lock. See `discoveryHosts` for the
+// opt-in sweep of every other local address.
 function serverCandidateHosts() {
-  const hosts = [clientHost(hostEnv()), LOOPBACK_HOST];
-  for (const address of localInterfaceAddresses()) {
-    if (!hosts.includes(address)) hosts.push(address);
-  }
-  return hosts;
+  return discoveryHosts([clientHost(hostEnv()), LOOPBACK_HOST]);
 }
 
 function serverBaseUrl(host, port) {
