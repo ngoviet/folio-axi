@@ -113,6 +113,8 @@ const VI_EXACT = {
   "Too many uploads in flight. Wait a moment and retry.":
     "Đang tải lên quá nhiều ảnh cùng lúc. Đợi một lát rồi thử lại.",
   "Waiting for an image to finish uploading…": "Đang chờ tải xong ảnh…",
+  "Something you entered on the page is not queued yet. Queue it there first, or press Send & End again to end without it.":
+    "Nội dung bạn nhập trên trang chưa vào hàng chờ. Đưa nó vào hàng chờ trên trang trước, hoặc bấm Gửi và kết thúc lần nữa để kết thúc mà không gửi nó.",
   "An image couldn't be attached. Retry or remove it before sending.":
     "Không đính kèm được một ảnh. Hãy thử lại hoặc bỏ ảnh đó trước khi gửi.",
   "Could not end the review. Nothing was sent. Click Send & End to try again.":

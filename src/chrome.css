@@ -1973,6 +1973,10 @@ html[lang="vi"] .chat:empty::before {
 #endedOverlay {
   flex-direction: column;
   gap: var(--space-6);
+  /* A short screen scrolls the card and its button; `safe` keeps the card's top reachable. */
+  overflow-y: auto;
+  justify-content: center;
+  justify-content: safe center;
 }
 .ended-toggle {
   border: 1px solid var(--border-strong);
@@ -1997,6 +2001,8 @@ html[lang="vi"] .chat:empty::before {
 .ended-overlay.is-reading {
   inset: auto auto var(--space-8) var(--space-8);
   background: none;
+  /* Nothing to scroll when only the button is left; do not clip its focus ring. */
+  overflow: visible;
 }
 .ended-overlay.is-reading .ended-card {
   display: none;

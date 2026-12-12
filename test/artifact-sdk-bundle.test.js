@@ -420,6 +420,14 @@ function bootSdk({
     setDocumentQuery(query) {
       documentQuery = query;
     },
+    // A control's `change`/`input`: capture listeners, then whatever the page's own handler
+    // does, then the bubbling listeners - the order a browser runs them in.
+    edit(type, target, pageHandler = () => {}) {
+      const listeners = documentListeners.filter((entry) => entry.type === type);
+      for (const entry of listeners.filter((listener) => listener.capture)) entry.handler({ target });
+      pageHandler();
+      for (const entry of listeners.filter((listener) => !listener.capture)) entry.handler({ target });
+    },
     // `toggle` does not bubble, so only a capture-phase document listener sees it.
     toggle(target) {
       for (const entry of documentListeners.filter((listener) => listener.type === "toggle" && listener.capture)) {
@@ -1982,6 +1990,76 @@ function confirmQueued(sdk, keys) {
   sdk.runFrames();
   sdk.runFrames();
 }
+
+// Folio: the chrome cannot see into this document, so an empty Send & End can only hold back for
+// work the SDK reports: an answer picked in a question and never queued, or a card still holding
+// something.
+const lastState = (sdk) => {
+  sdk.runTimers();
+  return stateReports(sdk.posted).at(-1)?.state;
+};
+
+test("an answer picked in a question is reported as unqueued until the page queues", () => {
+  const { sdk, form, submit } = bootQuestion();
+  const radio = sdk.asElement(appendTo(form, createElement("input")));
+
+  sdk.edit("change", radio);
+  assert.equal(lastState(sdk).unqueued, true);
+
+  sdk.api.queuePrompt("Use plan A", { element: submit });
+  assert.equal(lastState(sdk).unqueued, false);
+});
+
+test("a page that queues from its own change handler leaves nothing unqueued", () => {
+  const { sdk, form } = bootQuestion();
+  const radio = sdk.asElement(appendTo(form, createElement("input")));
+
+  sdk.edit("change", radio, () => sdk.api.queuePrompt("Use plan A", { element: radio }));
+
+  assert.equal(lastState(sdk).unqueued, false);
+});
+
+test("an answer restored after a reload stays unqueued", () => {
+  const { sdk, form, submit } = bootQuestion();
+  sdk.sendChromeMessage({ type: "lavish:restoreReviewState", state: { card: null, fields: [], unqueued: true } });
+
+  sdk.edit("input", sdk.asElement(appendTo(sdk.body, createElement("input"))));
+  sdk.api.queuePrompt("Use plan A", { element: submit });
+
+  assert.equal(lastState(sdk).unqueued, false, "queueing clears what the reload brought back");
+  assert.ok(form);
+});
+
+test("a page that queues at boot reports no review state", () => {
+  const { sdk, submit } = bootQuestion();
+
+  sdk.api.queuePrompt("Loaded", { element: submit });
+  sdk.runTimers();
+
+  assert.equal(stateReports(sdk.posted).length, 0, "a `card: null` report here would erase a stored draft");
+});
+
+test("a card holding text is reported as held, including a text-range card", () => {
+  // One SDK per case: this harness keeps closed cards, which a browser removes.
+  for (const open of ["element", "text"]) {
+    const sdk = bootSdk();
+    const target = sdk.asElement(appendTo(sdk.body, cell("p", "Decision board")));
+    if (open === "element") sdk.click(target);
+    else sdk.selectText(target, "Decision");
+    sdk.runTimers();
+    assert.equal(stateReports(sdk.posted).length, 0, "opening a card reports nothing");
+
+    // The stub matches a class selector by attribute, which `className` does not set.
+    sdk.card().setAttribute("class", "lavish-annotation-card");
+    const textarea = sdk.card().querySelector("textarea");
+    textarea.value = "Reword these words";
+    textarea.listeners.find((listener) => listener.type === "input").handler();
+
+    const state = lastState(sdk);
+    assert.equal(state.held, true, `${open}: an ending would lose this text`);
+    assert.equal(state.card === null, open === "text", "only an element card can be restored");
+  }
+});
 
 test("an answer queued from a question wrapper carries the question, whatever queueKey the page chose", () => {
   const { sdk, submit } = bootQuestion();

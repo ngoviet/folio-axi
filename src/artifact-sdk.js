@@ -2189,6 +2189,9 @@ export function createArtifactSdk(
 
   let activeCardContext = null;
   let reviewStateTimer = 0;
+  // An answer picked inside `data-lavish-question` that the page has not queued yet. Unknown
+  // (null) until this document hears something, so an early report cannot erase the chrome's.
+  let unqueuedAnswer = null;
   let draftRestoreTimer = 0;
   const REVIEW_DRAFT_ANCHOR_SETTLE_MS = 1500;
 
@@ -2311,6 +2314,15 @@ export function createArtifactSdk(
         checked: entry.type === "checkbox" || entry.type === "radio" ? Boolean(entry.el.checked) : null,
       })),
       ...(detailsReported ? { details: collectDetailsState() } : {}),
+      // Work an ending would lose, whether or not it can be restored after a reload.
+      held: Boolean(
+        activeCardContext &&
+        (text.trim() ||
+          activeAttachments?.hasReady() ||
+          activeAttachments?.hasPending() ||
+          activeAttachments?.hasErrors()),
+      ),
+      ...(unqueuedAnswer === null ? {} : { unqueued: unqueuedAnswer }),
     };
   }
 
@@ -2325,6 +2337,7 @@ export function createArtifactSdk(
   function restoreReviewState(state) {
     if (!state || typeof state !== "object") return;
     restoreDetailsState(state.details);
+    if (state.unqueued === true) unqueuedAnswer = true;
     const fields = Array.isArray(state.fields) ? state.fields : [];
     if (fields.length) {
       const entries = lavishQuestionControls();
@@ -2368,6 +2381,13 @@ export function createArtifactSdk(
     showAnnotationCard(target, { restoreText: String(card.text) });
   }
 
+  // Capture runs before the page's own handler, so a page that queues from `change` clears this.
+  const noteAnswerPicked = (event) => {
+    const el = event.target;
+    if (el instanceof Element && el.closest("[data-lavish-question]")) unqueuedAnswer = true;
+  };
+  document.addEventListener("change", noteAnswerPicked, true);
+  document.addEventListener("input", noteAnswerPicked, true);
   document.addEventListener("change", (event) => {
     const el = event.target;
     if (el instanceof Element && el.closest("[data-lavish-question]")) scheduleReviewStateReport();
@@ -2581,7 +2601,14 @@ export function createArtifactSdk(
         attachNotice.classList.remove("lavish-hint-alert");
       }
     };
-    const attachments = makeAttachmentsController(attachmentsList, { notify, onLayout: positionCard });
+    const attachments = makeAttachmentsController(attachmentsList, {
+      notify,
+      onLayout: () => {
+        positionCard();
+        // Not on the controller's first render: a `card: null` report there would erase a draft.
+        if (activeAttachments) scheduleReviewStateReport();
+      },
+    });
     activeAttachments = attachments;
 
     attachButton.onclick = () => attachInput.click();
@@ -2718,7 +2745,13 @@ export function createArtifactSdk(
   }
 
   /** @type {Window & { lavish?: unknown }} */ (window).lavish = {
-    queuePrompt,
+    queuePrompt(prompt, options) {
+      queuePrompt(prompt, options);
+      // The page queued a note of its own, so what was picked on it is carried now.
+      if (!unqueuedAnswer) return;
+      unqueuedAnswer = false;
+      scheduleReviewStateReport();
+    },
     sendQueuedPrompts,
     endSession,
     getQueuedPrompts: () => [],

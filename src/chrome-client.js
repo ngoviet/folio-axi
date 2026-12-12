@@ -1158,6 +1158,11 @@ const EMPTY_SEND_HINT_HOLD_MS = 9000;
 // end that follows a note no agent has read yet (`endingPrompt`).
 const ACCEPT_REVIEW_PROMPT = "Review accepted. No comments.";
 const NO_FURTHER_COMMENTS_PROMPT = "No further comments.";
+// Shown instead of ending when an empty Send & End would approve a page still being filled in.
+const UNQUEUED_PAGE_WORK_HINT =
+  "Something you entered on the page is not queued yet. Queue it there first, or press Send & End again to end without it.";
+// Armed by that warning, so the next click is the reviewer's answer; new page work disarms it.
+let endOverPageWorkConfirmed = false;
 
 function showSendHint(message = DEFAULT_SEND_HINT, holdMs = 2600, focusInput = true) {
   sendHint.textContent = message;
@@ -1645,6 +1650,7 @@ function setChromeOutdated(visible, reason = chromeOutdatedReason) {
 function setReviewState(patch) {
   const state = patch ? { ...lastReviewState, ...patch } : null;
   lastReviewState = state;
+  endOverPageWorkConfirmed = false;
   // Card typing reaches the server after a pause, and on hide (`flushDraftsOnHide`).
   scheduleDraftSave();
   // The artifact reported a card, so its anchor exists: whatever miss was recorded is answered.
@@ -1670,6 +1676,12 @@ function setReviewState(patch) {
 function hasUnsentDraft() {
   if (editingPromptId) return true;
   return Boolean(lastReviewState && lastReviewState.card && String(lastReviewState.card.text || "").trim());
+}
+
+// Work the page holds that no queued note carries: text or images on an open card, or an answer
+// picked inside `data-lavish-question` since the page last queued one.
+function holdsUnqueuedPageWork() {
+  return hasUnsentDraft() || Boolean(lastReviewState?.held || lastReviewState?.unqueued);
 }
 
 // The SDK looked for this draft's anchor in a loaded artifact and did not find it. Retiring a
@@ -2603,6 +2615,13 @@ function sendQueued(endAfter) {
   // Send & End with nothing to say still ends the review: completeTerminalPreparation queues the
   // acceptance. A visible layout-fix preparation failure is the one thing it must not talk over.
   const acceptsEmptyReview = shouldEnd && sendFailureOwner?.kind !== "preparation";
+  // An empty Send & End approves the page. Work left on it says otherwise, so warn once first.
+  const approves = acceptsEmptyReview && !queued.length && preparations.length === 0;
+  if (approves && !endOverPageWorkConfirmed && holdsUnqueuedPageWork()) {
+    endOverPageWorkConfirmed = true;
+    showSendHint(UNQUEUED_PAGE_WORK_HINT, null, false);
+    return;
+  }
   if (!queued.length && preparations.length === 0 && !acceptsEmptyReview) {
     if (!chipsBlocked && !sendFailureOwner) showSendHint(DEFAULT_SEND_HINT, EMPTY_SEND_HINT_HOLD_MS);
     return;
@@ -4147,6 +4166,12 @@ function scheduleArtifactLoadRecovery() {
 // asking for a fresh load - a live reload, Reload artifact, a takeover - gets the whole budget
 // again, and only the recovery timer's own retries spend it down. A page that carried an
 // exhausted counter forward would have no retries left at all for the next outage.
+// An ended review keeps the page it is showing. An empty frame still gets its one load, so a page
+// opened after the end (F5, the link again) can be read.
+function endedWithPageShown() {
+  return ended && Boolean(frame.src);
+}
+
 async function replaceArtifactFrame({ recoveryRetry = false } = {}) {
   cancelArtifactLoadRecovery();
   if (!recoveryRetry) artifactLoadRecoveryAttempt = 0;
@@ -4208,7 +4233,7 @@ async function replaceArtifactFrame({ recoveryRetry = false } = {}) {
   let transportAttempt = 0;
   let handoffRefreshAttempted = false;
   while (true) {
-    if (requestSequence !== artifactLoadRequestSequence || ended) return false;
+    if (requestSequence !== artifactLoadRequestSequence || endedWithPageShown()) return false;
     try {
       const response = await fetch("/api/" + key + "/artifact-loads/begin", {
         method: "POST",
@@ -4267,7 +4292,7 @@ async function replaceArtifactFrame({ recoveryRetry = false } = {}) {
       await new Promise((resolve) => window.setTimeout(resolve, delay));
     }
   }
-  if (requestSequence !== artifactLoadRequestSequence || ended) return false;
+  if (requestSequence !== artifactLoadRequestSequence || endedWithPageShown()) return false;
   const revision = Number(load?.artifact_revision);
   const token = String(load?.artifact_load_token || "");
   if (!Number.isSafeInteger(revision) || revision < 0 || !token) return recoverLater();

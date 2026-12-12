@@ -86,6 +86,14 @@ test("chrome.css declares no font size under 12px", async () => {
   assert.deepEqual(small, []);
 });
 
+// The ended card grows with the agent's last reply; on a short screen its button must stay in reach.
+test("the ended overlay scrolls instead of pushing its button off a short screen", async () => {
+  const css = await readFile(new URL("../src/chrome.css", import.meta.url), "utf8");
+  const rule = css.match(/\n#endedOverlay \{[^}]*\}/)?.[0] || "";
+  assert.match(rule, /overflow-y: auto;/);
+  assert.match(rule, /justify-content: safe center;/);
+});
+
 test("the artifact iframe has an accessible name", () => {
   const html = createChromeHtml({ key: "abc", file: "/tmp/artifact.html" });
   const iframe = /<iframe id="artifact"[^>]*>/.exec(html);

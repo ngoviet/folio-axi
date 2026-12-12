@@ -4032,6 +4032,19 @@ test("chrome client registers message listener before loading the artifact ifram
   assert.equal(chrome.srcLoads[0].hadMessageListener, true);
 });
 
+// Folio: an ended page stays readable, also when it is opened after the end (F5, the link again).
+test("a page that had already ended still loads its artifact for reading", async () => {
+  const chrome = await createChromeHarness({
+    artifactSrc: "/artifact/abc/index.html",
+    sessionData: { ...defaultSessionData, initialEnded: true },
+  });
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.srcLoads.length, 1);
+  assert.match(chrome.srcLoads[0].src, /^\/artifact\/abc\/index\.html/);
+});
+
 // Assigning `src` to a loaded iframe adds a tab history entry, so every live reload made the
 // reviewer press Back once more to leave the page, and grew `history.length` until Chromium
 // refused `window.close()` on the review tab (upstream #426).
@@ -6337,6 +6350,72 @@ test("the Send & End rule for agents names both sentences an empty Send & End ca
   });
   assert.deepEqual(sentences, ["Review accepted. No comments.", "No further comments."]);
   for (const sentence of sentences) assert.ok(POLL_SEND_AND_END_RULE.includes(`"${sentence}"`), sentence);
+});
+
+function reportPageWork(chrome, state) {
+  chrome.sendFrameMessage({
+    artifact_load_token: chrome.artifactLoadToken(),
+    type: "lavish:reviewState",
+    state: { card: null, fields: [], ...state },
+  });
+}
+
+async function clickSendAndEnd(chrome) {
+  chrome.element("sendAndEnd").click();
+  if (chrome.element("sendAndEnd").disabled) chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+}
+
+// Folio: an empty Send & End approves the page. Text on an open card, or an answer picked on the
+// page and never queued, is the reviewer saying something else, so the first click only warns.
+for (const [name, work] of [
+  ["an answer picked on the page but not queued", { unqueued: true }],
+  ["an annotation card that still holds something", { held: true }],
+  ["a typed card draft", { card: { selector: "h1", text: "Fix the numbers" } }],
+]) {
+  test(`an empty Send & End warns before it drops ${name}`, async () => {
+    const posts = [];
+    const chrome = await createChromeHarness({ fetchImpl: transcriptFetch(posts) });
+    reportPageWork(chrome, work);
+
+    await clickSendAndEnd(chrome);
+
+    assert.deepEqual(postedSummary(posts), []);
+    assert.equal(chrome.element("chatInput").disabled, false, "the review stays open");
+    assert.equal(chrome.element("sendHint").hidden, false);
+    assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+    assert.match(chrome.element("sendHint").textContent, /not queued yet/);
+
+    // The second click is the reviewer's answer: end without it.
+    await clickSendAndEnd(chrome);
+
+    assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["Review accepted. No comments."] }]);
+    assert.equal(chrome.element("chatInput").disabled, true, "the review ended");
+  });
+}
+
+test("new work on the page asks again before an empty Send & End ends the review", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({ fetchImpl: transcriptFetch(posts) });
+  reportPageWork(chrome, { unqueued: true });
+  await clickSendAndEnd(chrome);
+  reportPageWork(chrome, { unqueued: true });
+
+  await clickSendAndEnd(chrome);
+
+  assert.deepEqual(postedSummary(posts), []);
+});
+
+test("an empty Send & End ends at once when the page queued what was picked", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({ fetchImpl: transcriptFetch(posts) });
+  reportPageWork(chrome, { unqueued: true });
+  reportPageWork(chrome, { unqueued: false });
+
+  await clickSendAndEnd(chrome);
+
+  assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["Review accepted. No comments."] }]);
 });
 
 // Folio: the synthesized acceptance is an ordinary undelivered note, so the ended card says the
