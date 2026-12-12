@@ -483,6 +483,17 @@ export function createArtifactSdk(
   // Selectors the chrome reports as carrying a queued note. A click on one opens that note in the
   // chrome's panel instead of a fresh card; the note's words never enter this document.
   let queuedAnchorSelectors = new Set();
+  // The element each note was queued from, by its selector. A selector is unique only for the
+  // page it was made on, so while that element is still in the page, identity decides the match.
+  const queuedAnchorElements = new Map();
+  // Questions whose answer the chrome reports as waiting in its queue, as `question:<name>` keys,
+  // and the mark each matching `data-lavish-question` wrapper shows while that is so.
+  let queuedQuestionKeys = new Set();
+  const queuedQuestionMarks = new Map();
+  let queuedQuestionFrame = 0;
+  let queuedQuestionWatching = false;
+  let queuedQuestionResizes = null;
+  let queuedQuestionMutations = null;
   let shadow = null;
   // The chrome owns the language, because this sandboxed frame has no storage. Until it names one,
   // or if it never does, the card stays in its source English.
@@ -806,14 +817,21 @@ export function createArtifactSdk(
   function selector(el) {
     if (!el || !el.tagName) return "";
 
+    // Five levels is the short common case; past it, keep climbing until the chain names only
+    // this element, or an id or the root stops it. Two structurally identical elements would
+    // otherwise share a selector, and a click on one would reopen the other's queued note.
     const parts = [];
     let node = el;
-    while (node && node.nodeType === 1 && parts.length < 5) {
-      let part = node.tagName.toLowerCase();
+    while (node && node.nodeType === 1 && (parts.length < 5 || !selectsOnly(parts))) {
+      let part = node.localName || node.tagName.toLowerCase();
       if (node.id) {
-        part += "#" + CSS.escape(node.id);
-        parts.unshift(part);
-        break;
+        const idPart = part + "#" + CSS.escape(node.id);
+        // Generated pages repeat ids; only an id that names this one element ends the climb.
+        if (selectsOnly([idPart, ...parts])) {
+          parts.unshift(idPart);
+          break;
+        }
+        part = idPart;
       }
 
       const parent = node.parentElement;
@@ -828,12 +846,64 @@ export function createArtifactSdk(
     return parts.join(" > ");
   }
 
+  function rememberQueuedAnchor(note, el) {
+    if (note.target?.type === "text-range") return;
+    if (note.selector && el && typeof WeakRef === "function") queuedAnchorElements.set(note.selector, new WeakRef(el));
+  }
+
+  // Which queued note a click reopens, given the clicked element's `context()`. The clicked
+  // element's own note wins; a click inside a diagram node then finds the node's note, because
+  // the node is one target however deep the click lands. A table cell's note stays on the exact
+  // element clicked.
+  function queuedAnchorFor(el, clicked) {
+    const own = queuedAnchorOf(el, clicked.selector);
+    if (own || clicked.target?.type !== "mermaid-node") return own;
+    const node = mermaidNodeElement(el);
+    return node ? queuedAnchorOf(node, clicked.target.selector) : "";
+  }
+
+  // The queued note that belongs to `el`, whose selector in this page is `freshSelector`. A note
+  // queued in this page matches only the element it was queued from, and stops matching anything
+  // once that element leaves the page: whatever now matches its selector is a different element.
+  // A note this page never saw queued (the frame reloaded) falls back to its selector: the same
+  // string, or a selector whose only match in the page is `el`. The chrome lists each selector at
+  // its newest note and opens the newest note carrying it, so the list is walked newest first: an
+  // element whose selector changed between two notes reopens the newer one.
+  function queuedAnchorOf(el, freshSelector) {
+    for (const candidate of [...queuedAnchorSelectors].reverse()) {
+      const ref = queuedAnchorElements.get(candidate);
+      if (ref) {
+        // A removed element is never the one clicked, so its note matches nothing until a reload.
+        if (ref.deref() === el) return candidate;
+        continue;
+      }
+      if (candidate === freshSelector) return candidate;
+      try {
+        const matches = document.querySelectorAll(candidate);
+        if (matches.length === 1 && matches[0] === el) return candidate;
+      } catch {
+        // A stored selector the browser cannot parse simply matches nothing.
+      }
+    }
+    return "";
+  }
+
+  function selectsOnly(parts) {
+    try {
+      return document.querySelectorAll(parts.join(" > ")).length === 1;
+    } catch {
+      return true;
+    }
+  }
+
   // `table` is opt-in because resolving a cell's row and column walks the whole table, while
   // `snapshot()` calls this for every element in the document and reads only uid/tag/text.
-  function context(el, { table = false } = {}) {
+  // `selector` is opt-out because generating one can query the whole document to prove it is
+  // unique, and `snapshot()` reads only uid/tag/text for every element.
+  function context(el, { table = false, withSelector = true } = {}) {
     const base = {
       uid: uid(el),
-      selector: selector(el),
+      selector: withSelector ? selector(el) : "",
       tag: (el.tagName || "").toLowerCase(),
       text: (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 240),
     };
@@ -844,7 +914,7 @@ export function createArtifactSdk(
     const tableTarget = table ? tableCellTarget(el, selector) : null;
     if (tableTarget) base.target = tableTarget;
 
-    const mermaidNode = mermaidNodeFrom(el, selector);
+    const mermaidNode = mermaidNodeFrom(el, withSelector ? selector : null);
     if (mermaidNode) {
       base.tag = "mermaid-node";
       base.text = mermaidNode.label || base.text;
@@ -1224,13 +1294,19 @@ export function createArtifactSdk(
 
   function queuePrompt(prompt, options = {}) {
     const originElement = options.element || document.activeElement || document.body;
-    /** @type {{ uid: string, prompt: string, selector: string, tag: string, text: string, target?: unknown, attachments?: Array<{ id: string, name?: string }>, _lavishQueueKey?: string }} */
+    /** @type {{ uid: string, prompt: string, selector: string, tag: string, text: string, target?: unknown, attachments?: Array<{ id: string, name?: string }>, _lavishQueueKey?: string, _lavishQuestionKey?: string }} */
     const item = {
       ...context(originElement),
       prompt: String(prompt || ""),
     };
     const queueKey = typeof deriveQueueKey === "function" ? deriveQueueKey(originElement, options) : "";
     if (queueKey) item._lavishQueueKey = String(queueKey);
+    // The question this answers, so its wrapper can show the queued mark even when the page chose
+    // its own queueKey. An explicit empty queueKey opts out of replacement, and of the mark with it.
+    const question = String(
+      originElement?.closest?.("[data-lavish-question]")?.getAttribute("data-lavish-question") || "",
+    ).trim();
+    if (question && queueKey) item._lavishQuestionKey = "question:" + question;
 
     if (options.uid) item.uid = String(options.uid);
     if (options.selector) item.selector = String(options.selector);
@@ -1251,6 +1327,7 @@ export function createArtifactSdk(
       if (attachments.length) item.attachments = attachments;
     }
 
+    if (options.element) rememberQueuedAnchor(item, options.element);
     postArtifactMessage("lavish:queuePrompt", { prompt: item });
   }
 
@@ -1268,7 +1345,7 @@ export function createArtifactSdk(
     function walk(el, depth) {
       if (!(el instanceof Element) || depth > 6 || isLavishUi(el)) return;
 
-      const c = context(el);
+      const c = context(el, { withSelector: false });
       const name = c.text ? ' "' + c.text.slice(0, 80).replace(/"/g, "'") + '"' : "";
       lines.push("  ".repeat(depth) + "uid=" + c.uid + " " + c.tag + name);
       for (const child of el.children) walk(child, depth + 1);
@@ -1521,9 +1598,11 @@ export function createArtifactSdk(
     return isDiagramLayoutElement(el) || hasVisualMaskAncestor(el) || hasStandardVisuallyHiddenAncestor(el);
   }
 
+  // Diagram interiors are filtered before the cap, not after: every audit skips them anyway, and an
+  // inline figure's hundreds of nodes would otherwise crowd the page's real content out of the 800.
   function collectLayoutAuditElements() {
     return [...(document.body?.querySelectorAll("*") || [])]
-      .filter((el) => el instanceof Element && !isLavishUi(el))
+      .filter((el) => el instanceof Element && !isLavishUi(el) && !isDiagramLayoutElement(el))
       .slice(0, 800);
   }
 
@@ -1901,8 +1980,10 @@ export function createArtifactSdk(
 
       if (typeof ResizeObserver !== "undefined") {
         observer = new ResizeObserver(scheduleFinish);
+        // An <svg>'s own box is page geometry; the shapes inside it are not, and the audit never
+        // inspects them. Observing them only fills the cap and adds resize callbacks (upstream #370).
         const observed = [document.documentElement, document.body, ...[...(document.body?.querySelectorAll("*") || [])]]
-          .filter(Boolean)
+          .filter((el) => el && !el.parentElement?.closest?.("svg"))
           .slice(0, 800);
         for (const el of observed) observer.observe(el);
       }
@@ -2051,7 +2132,20 @@ export function createArtifactSdk(
     }, 50);
   }
 
+  // The chrome masks the artifact until this fires, so it waits only for what a reveal would
+  // visibly change - fonts and one painted frame. The layout audit's geometry, animation, and
+  // hydration waits run after the reveal: their findings only feed the passive inbox (upstream #370).
+  let revealReadySignalled = false;
+  async function signalRevealReady() {
+    if (revealReadySignalled) return;
+    revealReadySignalled = true;
+    await waitForDocumentFontsReady();
+    await waitForAnimationFrames(1);
+    postArtifactMessage("lavish:revealReady", { artifact_revision: artifactRevision });
+  }
+
   function startLayoutAudit() {
+    signalRevealReady();
     scheduleLayoutAudit();
     window.addEventListener("load", () => scheduleLayoutAudit(), { once: true });
     window.addEventListener("resize", () => scheduleLayoutAudit(), { passive: true });
@@ -2089,7 +2183,8 @@ export function createArtifactSdk(
   // user typed or answered inside it is lost unless the chrome replays it. Folio only ever
   // replays state it owns: an open annotation card, and controls inside a `data-lavish-question`
   // scope (the documented Folio input contract). Application-owned form state is left alone
-  // because Folio cannot tell an intentional reset from a preserved answer.
+  // because Folio cannot tell an intentional reset from a preserved answer. The one piece of
+  // reader state it replays besides those is which uniquely identified `<details>` are open.
   // ---------------------------------------------------------------------------
 
   let activeCardContext = null;
@@ -2144,6 +2239,58 @@ export function createArtifactSdk(
     return entries;
   }
 
+  // Only unique ids can identify disclosures across reloads without guessing.
+  let detailsReplayed = false;
+  // Card and field reports carry details only once a details report has been sent.
+  let detailsReported = false;
+  let detailsStateTimer = 0;
+  let savedDetailsState = new Map();
+
+  function identifiedDetails() {
+    const counts = new Map();
+    for (const el of document.querySelectorAll("[id]")) counts.set(el.id, (counts.get(el.id) || 0) + 1);
+    const byId = new Map();
+    for (const el of document.querySelectorAll("details[id]")) {
+      if (el.id && counts.get(el.id) === 1) byId.set(el.id, el);
+    }
+    return byId;
+  }
+
+  function collectDetailsState() {
+    const presentIds = new Set([...document.querySelectorAll("[id]")].map((el) => el.id));
+    const merged = new Map([...savedDetailsState].filter(([id]) => !presentIds.has(id)));
+    for (const [id, el] of identifiedDetails()) merged.set(id, Boolean(el.open));
+    savedDetailsState = merged;
+    return [...merged].map(([id, open]) => ({ id, open }));
+  }
+
+  // Assigning `open` deliberately queues a native, trusted, non-bubbling `toggle` for artifact listeners.
+  function restoreDetailsState(details) {
+    if (!Array.isArray(details)) return;
+    savedDetailsState = new Map();
+    const byId = identifiedDetails();
+    const seen = new Set();
+    for (const record of details) {
+      if (!record || typeof record.id !== "string" || typeof record.open !== "boolean") continue;
+      if (seen.has(record.id)) continue;
+      seen.add(record.id);
+      if (record.id) savedDetailsState.set(record.id, record.open);
+      const el = byId.get(record.id);
+      if (el && el.open !== record.open) el.open = record.open;
+    }
+  }
+
+  // Wait for replay so parser toggles cannot overwrite saved state; details-only patches preserve drafts.
+  function scheduleDetailsStateReport() {
+    if (!detailsReplayed) return;
+    if (detailsStateTimer) window.clearTimeout(detailsStateTimer);
+    detailsStateTimer = window.setTimeout(() => {
+      detailsStateTimer = 0;
+      detailsReported = true;
+      postArtifactMessage("lavish:reviewState", { state: { details: collectDetailsState() } });
+    }, 120);
+  }
+
   function collectReviewState() {
     const card = shadow ? shadow.querySelector(".lavish-annotation-card") : null;
     const textarea = card ? card.querySelector("textarea") : null;
@@ -2163,6 +2310,7 @@ export function createArtifactSdk(
         value: String(entry.el.value === undefined || entry.el.value === null ? "" : entry.el.value).slice(0, 2000),
         checked: entry.type === "checkbox" || entry.type === "radio" ? Boolean(entry.el.checked) : null,
       })),
+      ...(detailsReported ? { details: collectDetailsState() } : {}),
     };
   }
 
@@ -2176,6 +2324,7 @@ export function createArtifactSdk(
 
   function restoreReviewState(state) {
     if (!state || typeof state !== "object") return;
+    restoreDetailsState(state.details);
     const fields = Array.isArray(state.fields) ? state.fields : [];
     if (fields.length) {
       const entries = lavishQuestionControls();
@@ -2227,6 +2376,15 @@ export function createArtifactSdk(
     const el = event.target;
     if (el instanceof Element && el.closest("[data-lavish-question]")) scheduleReviewStateReport();
   });
+  document.addEventListener(
+    "toggle",
+    (event) => {
+      const el = /** @type {any} */ (event.target);
+      if (el?.tagName !== "DETAILS") return;
+      scheduleDetailsStateReport();
+    },
+    true,
+  );
 
   // Like the chrome's localizer, a failure here must leave a working English card.
   function syncCardLanguage() {
@@ -2257,7 +2415,7 @@ export function createArtifactSdk(
       shadow.addEventListener(type, (event) => event.stopPropagation());
     }
     const style = document.createElement("style");
-    style.textContent = `:host{all:initial;position:fixed;z-index:2147483647;left:0;top:0;color-scheme:dark;--ink-900:#0f1115;--ink-800:#11141a;--ink-700:#171a21;--ink-600:#1c212b;--steel-700:#2a2f3a;--steel-600:#303745;--steel-500:#3c4557;--steel-400:#8c96aa;--steel-300:#aeb6c6;--steel-200:#b9c0cf;--steel-100:#d8deea;--cream-50:#fffbf3;--cream-100:#f7f3ea;--cream-200:#e8e1cf;--brass-500:#f4c95d;--brass-400:#ffd877;--brass-ink:#17130a;--bg:var(--ink-900);--bg-panel:var(--ink-800);--bg-elevated:var(--ink-600);--fg:var(--cream-100);--fg-faint:var(--steel-300);--border:var(--steel-600);--accent:#f4c95d;--accent-hover:#ffd877;--font-sans:Geist,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;--font-mono:"Geist Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--radius-md:10px;--radius-xl:14px;--shadow-floating:0 20px 70px rgba(0,0,0,.35);font-family:var(--font-sans)}*{box-sizing:border-box}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.lavish-text-highlight{position:fixed;pointer-events:none;background:rgba(244,201,93,.28);border-radius:2px;box-shadow:0 0 0 1px rgba(244,201,93,.45)}.lavish-annotation-card{position:fixed;width:min(320px,calc(100vw - 24px));padding:12px;border-radius:var(--radius-xl);background:var(--bg-panel);color:var(--fg);border:1px solid var(--accent);box-shadow:var(--shadow-floating);font:14px/1.4 var(--font-sans)}.lavish-heading{font-weight:700;margin-bottom:6px}.lavish-annotation-card textarea{width:100%;min-height:86px;resize:vertical;border-radius:var(--radius-md);border:1px solid var(--border);background:var(--bg);color:var(--fg);padding:9px;font:inherit;font-family:var(--font-sans)}.lavish-annotation-card textarea::placeholder{color:var(--fg-faint)}.lavish-annotation-card .lavish-hint{margin-top:6px;font-size:11px;color:var(--fg-faint)}.lavish-annotation-card .lavish-hint-alert{color:#ff9d7a;font-weight:700}.lavish-annotation-card .lavish-link-hint{margin-top:4px;font-size:11px;color:var(--fg-faint)}.lavish-annotation-card .lavish-row{display:flex;gap:8px;justify-content:flex-end;margin-top:8px}.lavish-annotation-card button{border:0;border-radius:var(--radius-md);padding:8px 10px;font-family:var(--font-sans);font-size:13px;font-weight:700;cursor:pointer}.lavish-annotation-card button:active{opacity:.85}.lavish-annotation-card .lavish-send{background:var(--accent);color:var(--brass-ink)}.lavish-annotation-card .lavish-send:hover{background:var(--accent-hover)}.lavish-annotation-card .lavish-cancel{background:var(--steel-700);color:var(--fg)}.lavish-annotation-card .lavish-open-link{margin-right:auto;background:var(--steel-700);color:var(--fg)}.lavish-annotation-card .lavish-open-link:hover{background:var(--steel-600)}.lavish-annotation-card.is-dropping{outline:2px dashed var(--accent);outline-offset:3px}.lavish-attachments{display:flex;flex-direction:column;gap:6px;margin-top:8px;max-height:176px;overflow-y:auto}.lavish-attachment-chip{display:flex;align-items:center;gap:8px;padding:6px;border-radius:var(--radius-md);background:var(--bg);border:1px solid var(--border)}.lavish-attachment-chip.is-error{border-color:#e0623d}.lavish-attachment-thumb{width:32px;height:32px;border-radius:6px;object-fit:cover;background:var(--ink-700);flex:0 0 auto}.lavish-attachment-thumb-empty{display:inline-block}.lavish-attachment-body{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1 1 auto}.lavish-attachment-name{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.lavish-attachment-status{font-size:11px;color:var(--fg-faint)}.lavish-attachment-status-error{color:#ff9d7a}.lavish-attachment-retry{flex:0 0 auto;padding:4px 8px;font-size:11px;font-weight:700;border-radius:8px;background:var(--steel-700);color:var(--fg);cursor:pointer;border:0}.lavish-attachment-remove{flex:0 0 auto;display:flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0!important;border-radius:50%;background:transparent;color:rgba(255,255,255,.85);cursor:pointer;border:0}.lavish-attachment-remove:hover{background:rgba(255,255,255,.14);color:#fff}.lavish-attach-row{margin-top:8px}.lavish-attach{display:inline-flex;align-items:center;gap:6px;padding:6px 9px!important;background:var(--steel-700)!important;color:var(--fg)!important;font-size:12px!important}.lavish-attach:hover{background:var(--steel-600)!important}.lavish-reveal-marker{position:fixed;pointer-events:none;border:2px solid var(--accent);border-radius:4px;box-shadow:0 0 0 4px rgba(244,201,93,.22);animation:lavish-reveal-pulse 2.4s var(--ease,ease-out) forwards}@keyframes lavish-reveal-pulse{0%{opacity:0}12%{opacity:1}70%{opacity:1}100%{opacity:0}}`;
+    style.textContent = `:host{all:initial;position:fixed;z-index:2147483647;left:0;top:0;color-scheme:dark;--ink-900:#0f1115;--ink-800:#11141a;--ink-700:#171a21;--ink-600:#1c212b;--steel-700:#2a2f3a;--steel-600:#303745;--steel-500:#3c4557;--steel-400:#8c96aa;--steel-300:#aeb6c6;--steel-200:#b9c0cf;--steel-100:#d8deea;--cream-50:#fffbf3;--cream-100:#f7f3ea;--cream-200:#e8e1cf;--brass-500:#f4c95d;--brass-400:#ffd877;--brass-ink:#17130a;--bg:var(--ink-900);--bg-panel:var(--ink-800);--bg-elevated:var(--ink-600);--fg:var(--cream-100);--fg-faint:var(--steel-300);--border:var(--steel-600);--accent:#f4c95d;--accent-hover:#ffd877;--font-sans:Geist,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;--font-mono:"Geist Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--radius-md:10px;--radius-xl:14px;--shadow-floating:0 20px 70px rgba(0,0,0,.35);font-family:var(--font-sans)}*{box-sizing:border-box}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.lavish-text-highlight{position:fixed;pointer-events:none;background:rgba(244,201,93,.28);border-radius:2px;box-shadow:0 0 0 1px rgba(244,201,93,.45)}.lavish-annotation-card{position:fixed;width:min(320px,calc(100vw - 24px));padding:12px;border-radius:var(--radius-xl);background:var(--bg-panel);color:var(--fg);border:1px solid var(--accent);box-shadow:var(--shadow-floating);font:14px/1.4 var(--font-sans)}.lavish-heading{font-weight:700;margin-bottom:6px}.lavish-annotation-card textarea{width:100%;min-height:86px;resize:vertical;border-radius:var(--radius-md);border:1px solid var(--border);background:var(--bg);color:var(--fg);padding:9px;font:inherit;font-family:var(--font-sans)}.lavish-annotation-card textarea::placeholder{color:var(--fg-faint)}.lavish-annotation-card .lavish-hint{margin-top:6px;font-size:11px;color:var(--fg-faint)}.lavish-annotation-card .lavish-hint-alert{color:#ff9d7a;font-weight:700}.lavish-annotation-card .lavish-link-hint{margin-top:4px;font-size:11px;color:var(--fg-faint)}.lavish-annotation-card .lavish-row{display:flex;gap:8px;justify-content:flex-end;margin-top:8px}.lavish-annotation-card button{border:0;border-radius:var(--radius-md);padding:8px 10px;font-family:var(--font-sans);font-size:13px;font-weight:700;cursor:pointer}.lavish-annotation-card button:active{opacity:.85}.lavish-annotation-card .lavish-send{background:var(--accent);color:var(--brass-ink)}.lavish-annotation-card .lavish-send:hover{background:var(--accent-hover)}.lavish-annotation-card .lavish-cancel{background:var(--steel-700);color:var(--fg)}.lavish-annotation-card .lavish-open-link{margin-right:auto;background:var(--steel-700);color:var(--fg)}.lavish-annotation-card .lavish-open-link:hover{background:var(--steel-600)}.lavish-annotation-card.is-dropping{outline:2px dashed var(--accent);outline-offset:3px}.lavish-attachments{display:flex;flex-direction:column;gap:6px;margin-top:8px;max-height:176px;overflow-y:auto}.lavish-attachment-chip{display:flex;align-items:center;gap:8px;padding:6px;border-radius:var(--radius-md);background:var(--bg);border:1px solid var(--border)}.lavish-attachment-chip.is-error{border-color:#e0623d}.lavish-attachment-thumb{width:32px;height:32px;border-radius:6px;object-fit:cover;background:var(--ink-700);flex:0 0 auto}.lavish-attachment-thumb-empty{display:inline-block}.lavish-attachment-body{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1 1 auto}.lavish-attachment-name{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.lavish-attachment-status{font-size:11px;color:var(--fg-faint)}.lavish-attachment-status-error{color:#ff9d7a}.lavish-attachment-retry{flex:0 0 auto;padding:4px 8px;font-size:11px;font-weight:700;border-radius:8px;background:var(--steel-700);color:var(--fg);cursor:pointer;border:0}.lavish-attachment-remove{flex:0 0 auto;display:flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0!important;border-radius:50%;background:transparent;color:rgba(255,255,255,.85);cursor:pointer;border:0}.lavish-attachment-remove:hover{background:rgba(255,255,255,.14);color:#fff}.lavish-attach-row{margin-top:8px}.lavish-attach{display:inline-flex;align-items:center;gap:6px;padding:6px 9px!important;background:var(--steel-700)!important;color:var(--fg)!important;font-size:12px!important}.lavish-attach:hover{background:var(--steel-600)!important}.lavish-queued-mark{position:fixed;z-index:-1;overflow:hidden;pointer-events:none}.lavish-queued-label{position:absolute;top:2px;right:10px;padding:3px 10px;border:1px solid var(--accent);border-radius:999px;background:var(--bg-panel);color:var(--fg);box-shadow:0 2px 8px rgba(0,0,0,.28);font:700 12px/1.3 var(--font-sans);white-space:nowrap}.lavish-queued-label:empty{display:none}.lavish-queued-label::before{content:"✓"/"";margin-right:5px;color:var(--accent)}.lavish-reveal-marker{position:fixed;pointer-events:none;border:2px solid var(--accent);border-radius:4px;box-shadow:0 0 0 4px rgba(244,201,93,.22);animation:lavish-reveal-pulse 2.4s var(--ease,ease-out) forwards}@keyframes lavish-reveal-pulse{0%{opacity:0}12%{opacity:1}70%{opacity:1}100%{opacity:0}}`;
     shadow.appendChild(style);
     syncCardLanguage();
     return shadow;
@@ -2485,6 +2643,7 @@ export function createArtifactSdk(
       // refers to), but never queue an empty card.
       if (prompt || readyAttachments.length) {
         queuePrompt(prompt, { ...c, queueKey: "", attachments: readyAttachments });
+        rememberQueuedAnchor(c, target);
       }
       closeCard();
       return true;
@@ -2591,35 +2750,194 @@ export function createArtifactSdk(
     if (msg.type === "lavish:restoreScroll") {
       window.scrollTo(Number(msg.x) || 0, Number(msg.y) || 0);
     }
-    if (msg.type === "lavish:restoreReviewState") restoreReviewState(msg.state);
+    if (msg.type === "lavish:restoreReviewState") {
+      // The chrome's first restore is the replay opportunity; disclosures are reported from here on.
+      if (!detailsReplayed) {
+        detailsReplayed = true;
+        scheduleDetailsStateReport();
+      }
+      restoreReviewState(msg.state);
+    }
     if (msg.type === "lavish:revealElement") revealElement(msg.selector);
     if (msg.type === "lavish:queuedAnchors") {
       queuedAnchorSelectors = new Set(Array.isArray(msg.selectors) ? msg.selectors.map(String) : []);
     }
+    if (msg.type === "lavish:queuedQuestions") setQueuedQuestions(msg.keys);
     if (msg.type === "lavish:annotateElement" && annotationMode) {
-      const target = safeQuerySelector(msg.selector);
+      const queued = queuedAnchorElements.get(msg.selector)?.deref();
+      const target = queued && queued.isConnected !== false ? queued : safeQuerySelector(msg.selector);
       if (target) showAnnotationCard(target);
     }
   });
 
   // Bring a warning's element into view and flash it. The marker is Folio UI, so it is excluded
   // from the layout audit and never becomes a finding of its own.
+  let stopRevealTracking = () => {};
   function revealElement(selector) {
     const target = selector === "html" ? document.documentElement : safeQuerySelector(selector);
     if (!(target instanceof Element)) return;
     target.scrollIntoView({ block: "center", inline: "center", behavior: "smooth" });
+    stopRevealTracking();
     const root = ensureShadow();
     for (const el of [...root.querySelectorAll(".lavish-reveal-marker")]) el.remove();
-    const rect = target.getBoundingClientRect();
     const marker = document.createElement("div");
     marker.className = "lavish-reveal-marker";
-    marker.style.left = rect.left + "px";
-    marker.style.top = rect.top + "px";
-    marker.style.width = Math.max(rect.width, 4) + "px";
-    marker.style.height = Math.max(rect.height, 4) + "px";
+    // The smooth scroll has only started when scrollIntoView returns, so the rect read now is the
+    // pre-scroll one. Re-measure the target every frame while the marker lives, which keeps the
+    // fixed marker on it as the smooth scroll settles, inside nested scroll containers, in
+    // browsers without `scrollend`, and when the reviewer scrolls during the flash.
+    const place = () => {
+      const rect = target.getBoundingClientRect();
+      marker.style.left = rect.left + "px";
+      marker.style.top = rect.top + "px";
+      marker.style.width = Math.max(rect.width, 4) + "px";
+      marker.style.height = Math.max(rect.height, 4) + "px";
+    };
+    let tracking = true;
+    const follow = () => {
+      if (!tracking) return;
+      place();
+      window.requestAnimationFrame(follow);
+    };
+    const stop = () => {
+      tracking = false;
+    };
+    stopRevealTracking = stop;
+    place();
     root.appendChild(marker);
-    window.setTimeout(() => marker.remove(), 2400);
+    window.requestAnimationFrame(follow);
+    window.setTimeout(() => {
+      stop();
+      marker.remove();
+    }, 2400);
   }
+
+  // A `data-lavish-question` wrapper whose answer is waiting in the chrome's queue shows a small
+  // "Queued" mark until that answer is sent or removed. The chrome owns the queue, so the mark is
+  // drawn only from its `lavish:queuedQuestions` list and never from this page's own queuePrompt
+  // call. It is Folio UI in the shadow root: outside the page's DOM, the layout audit and annotation.
+  function setQueuedQuestions(keys) {
+    queuedQuestionKeys = new Set((Array.isArray(keys) ? keys : []).map(String));
+    watchQueuedQuestions(queuedQuestionKeys.size > 0);
+    scheduleQueuedQuestionRender();
+  }
+
+  function scheduleQueuedQuestionRender() {
+    if (queuedQuestionFrame) return;
+    queuedQuestionFrame = window.requestAnimationFrame(renderQueuedQuestionMarks);
+  }
+
+  function renderQueuedQuestionMarks() {
+    queuedQuestionFrame = 0;
+    const scopes = new Set(
+      queuedQuestionKeys.size
+        ? [...document.querySelectorAll("[data-lavish-question]")].filter((scope) =>
+            queuedQuestionKeys.has("question:" + String(scope.getAttribute("data-lavish-question") || "").trim()),
+          )
+        : [],
+    );
+    for (const [scope, mark] of [...queuedQuestionMarks]) {
+      if (scopes.has(scope)) continue;
+      mark.remove();
+      queuedQuestionMarks.delete(scope);
+      queuedQuestionResizes?.unobserve(scope);
+    }
+    for (const scope of scopes) {
+      let mark = queuedQuestionMarks.get(scope);
+      if (!mark) {
+        // One node per question for as long as its answer is queued: moving it only changes its
+        // style. A status region announces what is put into it once it exists, so it starts empty
+        // and its words arrive on the next frame.
+        mark = document.createElement("div");
+        mark.className = "lavish-queued-mark";
+        mark.setAttribute("role", "status");
+        mark.appendChild(document.createElement("span")).className = "lavish-queued-label";
+        ensureShadow().appendChild(mark);
+        queuedQuestionMarks.set(scope, mark);
+        queuedQuestionResizes?.observe(scope);
+        scheduleQueuedQuestionRender();
+      } else if (!mark.children[0].textContent) {
+        mark.children[0].textContent = "Queued";
+      }
+      placeQueuedQuestionMark(scope, mark);
+    }
+  }
+
+  // The mark is fixed, so nothing clips it the way the page clips its question. Rebuild that clip
+  // from the viewport and the padding box of every ancestor that scrolls or hides its overflow;
+  // the mark's own `overflow:hidden` then cuts the label off where the question is cut. The label
+  // sits across the question's top edge - a card has padding there, not words - so the mark's box
+  // starts 14px above the question, and at the top of the clip once that edge is scrolled away:
+  // a long question answered at its bottom still shows its mark.
+  function placeQueuedQuestionMark(scope, mark) {
+    const rect = scope.getBoundingClientRect();
+    const clip = {
+      left: 0,
+      top: 0,
+      right: document.documentElement.clientWidth || window.innerWidth,
+      bottom: document.documentElement.clientHeight || window.innerHeight,
+    };
+    let node = scope.parentElement;
+    while (node && node !== document.body && node !== document.documentElement) {
+      const style = getComputedStyle(node);
+      if ([style.overflowX, style.overflowY].some((value) => value && value !== "visible")) {
+        const box = paddingBoxRect(node);
+        clip.left = Math.max(clip.left, box.left);
+        clip.top = Math.max(clip.top, box.top);
+        clip.right = Math.min(clip.right, box.right);
+        clip.bottom = Math.min(clip.bottom, box.bottom);
+      }
+      node = node.parentElement;
+    }
+    const left = Math.max(rect.left, clip.left);
+    const right = Math.min(rect.right, clip.right);
+    const bottom = Math.min(rect.bottom, clip.bottom);
+    const shown = rect.width > 0 && rect.height > 0 && right > left && bottom > Math.max(rect.top, clip.top);
+    // Transparent, not hidden or removed: the answer is still queued, and a status region that
+    // leaves the accessibility tree is announced again each time the question scrolls back in.
+    mark.style.opacity = shown ? "" : "0";
+    if (!shown) return;
+    const top = Math.max(rect.top - 14, clip.top);
+    mark.style.left = left + "px";
+    mark.style.top = top + "px";
+    mark.style.width = right - left + "px";
+    mark.style.height = bottom - top + "px";
+  }
+
+  // A fixed mark has to move whenever its question does. Scrolling and resizing are heard below;
+  // these observers catch the rest (late images and fonts, disclosures, a page that re-renders)
+  // and run only while an answer is queued, so a page without questions pays nothing.
+  function watchQueuedQuestions(on) {
+    if (on === queuedQuestionWatching) return;
+    queuedQuestionWatching = on;
+    if (!on) {
+      queuedQuestionResizes?.disconnect();
+      queuedQuestionMutations?.disconnect();
+      return;
+    }
+    if (typeof ResizeObserver !== "undefined") {
+      if (!queuedQuestionResizes) queuedQuestionResizes = new ResizeObserver(scheduleQueuedQuestionRender);
+      for (const target of [document.documentElement, document.body, ...queuedQuestionMarks.keys()]) {
+        if (target) queuedQuestionResizes.observe(target);
+      }
+    }
+    if (typeof MutationObserver !== "undefined") {
+      if (!queuedQuestionMutations) queuedQuestionMutations = new MutationObserver(scheduleQueuedQuestionRender);
+      queuedQuestionMutations.observe(document.documentElement, {
+        attributes: true,
+        characterData: true,
+        childList: true,
+        subtree: true,
+      });
+    }
+  }
+
+  function moveQueuedQuestionMarks() {
+    if (queuedQuestionMarks.size) scheduleQueuedQuestionRender();
+  }
+  // Capture phase, because a nested scroller's scroll event never bubbles to the window.
+  window.addEventListener("scroll", moveQueuedQuestionMarks, { capture: true, passive: true });
+  window.addEventListener("resize", moveQueuedQuestionMarks, { passive: true });
 
   // Capture phase so the mode hotkey fires no matter where focus is inside the artifact -
   // including a checkbox, button, link, or the annotation-card textarea - without disturbing
@@ -2726,11 +3044,10 @@ export function createArtifactSdk(
         ignoreNextClick = false;
         return;
       }
-      // The clicked element's own selector, plus its diagram node's, so any click inside a node
-      // finds the node's note again. A table cell's note stays on the exact element clicked.
+      // The clicked element's own note, then its diagram node's, so any click inside a node finds
+      // the node's note again. A table cell's note stays on the exact element clicked.
       const clicked = queuedAnchorSelectors.size ? context(event.target) : null;
-      const node = clicked?.target?.type === "mermaid-node" ? clicked.target.selector : "";
-      const selector = [clicked?.selector, node].find((candidate) => candidate && queuedAnchorSelectors.has(candidate));
+      const selector = clicked ? queuedAnchorFor(event.target, clicked) : "";
       if (selector) {
         closeCard();
         postArtifactMessage("lavish:editQueuedAnchor", { selector });

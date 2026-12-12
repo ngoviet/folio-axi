@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { isIP } from "node:net";
 import os from "node:os";
@@ -29,6 +29,70 @@ export function isWildcardHost(host) {
 // (0.0.0.0 or ::) is never listened on; resolveListenHosts maps it to loopback.
 export function bindHost(env = process.env) {
   return env.FOLIO_AXI_HOST?.trim() || LOOPBACK_HOST;
+}
+
+// Folio: FOLIO_AXI_HOST for a process whose environment has none. The server is spawned by
+// whichever CLI finds it missing, with that CLI's environment, so an address set only in some
+// sessions' environments was lost whenever another session's waiting poll restarted the server.
+// `<state dir>/config.json` (`{"host": "..."}`) is one place every CLI and the server read; the
+// environment still wins, and the returned host goes through the same wildcard, lookup and retry
+// rules as one from the environment. Folio never writes the file. `dir` is the state dir the
+// caller actually uses, so a test with its own state dir never sees the owner's file.
+/**
+ * @param {NodeJS.ProcessEnv} env
+ * @param {string} dir
+ * @returns {NodeJS.ProcessEnv}
+ */
+export function withConfiguredHost(env, dir) {
+  if (env.FOLIO_AXI_HOST?.trim() || !dir) return env;
+  const host = configFileHost(dir);
+  return host ? { ...env, FOLIO_AXI_HOST: host } : env;
+}
+
+function configFileHost(dir) {
+  const config = readConfigFile(dir);
+  const host = typeof config?.host === "string" ? config.host.trim() : "";
+  return /^\S+$/.test(host) ? host : "";
+}
+
+function readConfigFile(dir) {
+  try {
+    // A file saved by a Windows editor may start with a byte-order mark.
+    const raw = readFileSync(path.join(dir, "config.json"), "utf8");
+    return JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
+  } catch {
+    // No file, or one that is not JSON: nothing is configured.
+    return null;
+  }
+}
+
+// Folio: the two settings only the server reads have the weakness `withConfiguredHost` fixes for
+// the address. A server respawned by a waiting poll runs with that poll's environment, so
+// FOLIO_AXI_INDEX and FOLIO_AXI_STALE_OPEN_DAYS set only in some sessions' environments were lost
+// with the restart, and the page list or the stale-page sweep went back to its default.
+// `config.json` may name them as `index` and `staleOpenDays`. A value from the file is handed on
+// as the text the variable would hold (a JSON number is as natural as a string for a day count),
+// so it is parsed by the same resolver, with the same fallback for a value that means nothing.
+// A non-blank variable wins, typo included: a typo never falls through to a file that could
+// widen who lists the pages. Anything that is not a string or a finite number is not a setting.
+const SERVER_SETTINGS_IN_CONFIG_FILE = { index: "FOLIO_AXI_INDEX", staleOpenDays: "FOLIO_AXI_STALE_OPEN_DAYS" };
+
+/**
+ * @param {NodeJS.ProcessEnv} env
+ * @param {string} dir
+ * @returns {NodeJS.ProcessEnv}
+ */
+export function withConfiguredServerSettings(env, dir) {
+  const config = dir ? readConfigFile(dir) : null;
+  if (!config || typeof config !== "object") return env;
+  let filled = env;
+  for (const [key, name] of Object.entries(SERVER_SETTINGS_IN_CONFIG_FILE)) {
+    if (String(env[name] ?? "").trim() !== "") continue;
+    const value = config[key];
+    const text = typeof value === "string" || (typeof value === "number" && Number.isFinite(value)) ? `${value}` : "";
+    if (text.trim() !== "") filled = { ...filled, [name]: text.trim() };
+  }
+  return filled;
 }
 
 /**

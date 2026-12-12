@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 
@@ -46,6 +47,61 @@ test("every static chrome string has a Vietnamese translation", () => {
   for (const match of chromeAttributes.matchAll(/ (?:title|aria-label|placeholder)="([^"]+)"/g)) {
     assert.notEqual(vi(match[1].replaceAll("&#39;", "'")), match[1], `untranslated attribute: ${match[1]}`);
   }
+});
+
+// Copy the client writes at runtime never appears in the served page, so the static check above
+// cannot see it. Each string must still be in the client, so this list cannot go stale.
+test("runtime chrome copy has a Vietnamese translation", async () => {
+  const client = await readFile(new URL("../src/chrome-client.js", import.meta.url), "utf8");
+  for (const english of [
+    "Could not end the review. Nothing was sent. Click Send & End to try again.",
+    "Read the page",
+    "Session ended · Show details",
+  ]) {
+    assert.ok(client.includes(JSON.stringify(english)), `the client no longer says: ${english}`);
+    assert.notEqual(vi(english), english, `untranslated: ${english}`);
+  }
+  assert.equal(
+    vi("Nothing to send. To end without feedback, use End session in the More menu (⋮)."),
+    "Nothing to send. To end without feedback, use End session in the More menu (⋮).",
+    "the retired empty Send & End hint keeps no dead table entry",
+  );
+});
+
+// The closed dock and the collapsed panel's toggle put trouble ahead of the queued count. Each
+// alert is short enough for a phone dock, alone or with the count after it.
+test("trouble on the closed dock reads in Vietnamese, alone and with the queued count", async () => {
+  const client = await readFile(new URL("../src/chrome-client.js", import.meta.url), "utf8");
+  const cases = [
+    ["Could not send", "Không gửi được"],
+    ["Still sending…", "Vẫn đang gửi…"],
+    ["Folio stopped", "Folio đã dừng"],
+    ["Folio unreachable", "Mất kết nối Folio"],
+    ["Folio updated · reload", "Folio đã cập nhật · tải lại"],
+    ["Folio restarted · reload", "Folio đã khởi động lại · tải lại"],
+    ["Open in another tab", "Đang mở ở thẻ khác"],
+  ];
+  for (const [english, vietnamese] of cases) {
+    assert.ok(client.includes(JSON.stringify(english)), `the client no longer says: ${english}`);
+    assert.equal(vi(english), vietnamese);
+    assert.equal(vi(english + " · 1 queued"), vietnamese + " · 1 đang chờ");
+    assert.equal(
+      vi("Show conversation (" + english + " · 12 queued)"),
+      "Hiện hội thoại (" + vietnamese + " · 12 đang chờ)",
+    );
+    assert.ok((vietnamese + " · 1 đang chờ").length <= 48, `${vietnamese} fits a phone dock`);
+  }
+  // The sentences these words open are whole-string entries and keep their own translation.
+  assert.match(
+    vi(
+      "Could not send. Your feedback is still queued in this tab. Check that Folio is running, then click Send to Agent to retry.",
+    ),
+    /^Không gửi được\. Phản hồi vẫn nằm trong hàng chờ/,
+  );
+  assert.equal(
+    vi("Folio was stopped. Reload after you start it again."),
+    "Folio đã dừng. Hãy tải lại sau khi khởi động nó.",
+  );
 });
 
 test("composed strings translate with their values kept", () => {
@@ -215,7 +271,7 @@ test("the Vietnamese chrome keeps the user's file names and paths verbatim", () 
   const endedOverlay = fakeElement("div", "ended-overlay", { id: "endedOverlay" }, [
     fakeElement("div", "ended-card", {}, [ended]),
   ]);
-  const gateText = "Folio is waiting for fonts and final geometry before revealing this artifact.";
+  const gateText = "Folio is waiting for this artifact's fonts and first paint.";
   const gateCopy = fakeElement("p", "ended-copy", { id: "layoutGateCopy" }, [gateText]);
   const gateOverlay = fakeElement("div", "ended-overlay layout-gate-overlay", { id: "layoutGateOverlay" }, [
     fakeElement("div", "ended-card", {}, [gateCopy]),
@@ -285,6 +341,7 @@ test("every annotation card string has a Vietnamese translation", () => {
     ],
     ["Cancel", "Huỷ"],
     ["Queue", "Xếp hàng"],
+    ["Queued", "Đang chờ gửi"],
     ["Uploading…", "Đang tải lên…"],
     ["Upload failed", "Tải lên thất bại"],
     ["Retry", "Thử lại"],

@@ -16,9 +16,47 @@ const reviewStateStorageKey = "folio-axi:review-state:" + key;
 // Drafts Folio could not replay. The text outlives the draft that carried it, so the user can
 // still read and copy it after the anchor it was written against is gone for good.
 const retiredDraftStorageKey = "folio-axi:retired-drafts:" + key;
+// This tab's identity for the server-side copy of its unsent notes (src/review-drafts.js). Kept in
+// sessionStorage so a reload of the same tab rewrites its own record instead of adding a second one.
+const draftTabStorageKey = "folio-axi:draft-tab:" + key;
+// Set only while this tab's last local writes of its queue and card succeeded. A reload trusts its
+// local copy over its own server record only then, so a note removed before a failed save does not
+// come back; storage that filled up can keep the small tab id while the newest notes reached only
+// the server, and then the server copy is merged.
+const draftLocalSavedStorageKey = "folio-axi:draft-local-saved:" + key;
+const localDraftSavedAtBoot = loadJsonState(draftLocalSavedStorageKey, false) === true;
+const localDraftWriteOk = { queue: true, reviewState: true };
+// Unsent notes other tabs left on the server. Closing a tab (or an in-app browser discarding it)
+// used to lose its queue; a tab opened later now adopts it. An ended page shows them read-only.
+const initialDrafts = Array.isArray(sessionData.initialDrafts) ? sessionData.initialDrafts : [];
+const DRAFT_SAVE_DEBOUNCE_MS = 400;
+// The server keeps at most this many notes per tab record, so a tab never retires a record whose
+// notes it could not all hold.
+const draftMaxPrompts = Number(sessionData.draftMaxPrompts) || Infinity;
+// Browsers cap the bodies of in-flight keepalive requests at 64 KiB in total.
+const DRAFT_KEEPALIVE_MAX_BYTES = 60_000;
+// Declared before anything can persist the queue: `withdrawGeneratedPrompts` already runs at load.
+let draftTabId = "";
+/** @type {{ tab: string, seq: number, review_state: boolean }[]} */
+let draftAdoptedTabs = [];
+/** @type {ReturnType<typeof setTimeout> | undefined} */
+let draftSaveTimer;
+let draftSaveInFlight = false;
+let draftSaveAgain = false;
+let draftSaveFailed = false;
+// Grows with every write this tab sends. The server keeps the newest per tab and refuses an older
+// one, so a hide flush racing an in-flight save can never let the older body win. Floored at the
+// clock so a reload of the same tab, which keeps its tab id, continues above its last write.
+let draftSeq = 0;
+// The {queue, review_state} body the server holds for this tab, as far as this tab knows: its own
+// record at boot, then each confirmed write. A save that would send the same body is skipped.
+let draftConfirmedState = JSON.stringify({ queue: [], review_state: null });
+let draftConfirmedSeq = 0;
 /** @type {any[]} */
 const retiredDraftNodes = [];
 const internalQueueKeyField = "_lavishQueueKey";
+const internalQuestionKeyField = "_lavishQuestionKey";
+const acceptancePromptField = "_lavishAcceptance";
 const promptIdentityField = "prompt_id";
 const PROMPT_IDENTITY_MAX = 128;
 const PROMPT_IDENTITY_RE = /^[A-Za-z0-9_-]+$/;
@@ -169,6 +207,7 @@ const endedCopyAnswers = /** @type {HTMLButtonElement} */ (document.getElementBy
 const endedReply = /** @type {HTMLDivElement} */ (document.getElementById("endedReply"));
 const endedReplyBody = /** @type {HTMLDivElement} */ (document.getElementById("endedReplyBody"));
 const handoffBanner = /** @type {HTMLDivElement} */ (document.getElementById("handoffBanner"));
+const draftSaveBanner = /** @type {HTMLDivElement} */ (document.getElementById("draftSaveBanner"));
 const handoffTakeoverButton = /** @type {HTMLButtonElement} */ (document.getElementById("handoffTakeover"));
 const outdatedBanner = /** @type {HTMLDivElement} */ (document.getElementById("outdatedBanner"));
 const outdatedText = /** @type {HTMLSpanElement} */ (document.getElementById("outdatedText"));
@@ -215,7 +254,21 @@ let annotation = true;
 let annotationOverridden = false;
 let annotationDefaultReceived = false;
 let ended = false;
+// Folio: an ended page stays readable. The ended card covers the review by default; its toggle
+// tucks it away so the artifact and the conversation can be scrolled and read, and brings it back.
+// Declared here because updateSendState reads it before the toggle below is wired.
+let endedReading = false;
+// A control on the page was used while reading an ended page: the card is back saying that
+// nothing was queued (`showEndedDropNotice`), until the reviewer goes back to reading.
+let endedDropNotice = false;
 let agentPresence = "waiting";
+// The phone dock and the collapsed desktop toggle summarize trouble the open panel would show,
+// because a tucked-away panel hides its own warnings. The summary reads state declared further
+// down this file, so it stays quiet until boot reaches it.
+let dockSummaryReady = false;
+let lastDockAlertKey = "";
+let handoffSupersededVisible = false;
+let chromeOutdatedVisible = false;
 // Folio: the agent session that owns this page has ended (Claude Code's SessionEnd hook said so).
 // It is only what the server reports; a poll that is still attached outranks it.
 let ownerClosed = Boolean(sessionData.initialOwnerClosed);
@@ -282,6 +335,14 @@ let terminalSubmission =
   loadJsonState(terminalStorageKey, false) === true
     ? { prompts: queued.slice(), inFlight: false, order: ++nextSendOperationOrder }
     : null;
+// Folio: a reservation that holds only the chrome's own ending sentence (an empty Send & End that
+// was in flight when the page reloaded) is not restored. It would leave Send & End as the only
+// control and that sentence as the only thing to send; the reviewer wrote none of it, so the
+// review simply comes back open.
+if (withdrawGeneratedPrompts()) {
+  terminalSubmission = null;
+  persistTerminalReservation(false);
+}
 /** @type {ReturnType<typeof setTimeout> | undefined} */
 let sendAcknowledgementTimer;
 let lastScroll = { x: 0, y: 0 };
@@ -291,10 +352,11 @@ let editingDraft = "";
 let editFocusPending = false;
 // The selector list last told to the artifact, so a render that changes nothing stays quiet.
 let postedQueuedAnchors = "[]";
+let postedQueuedQuestions = "[]";
 // In-iframe review context (an open annotation card's unsent text, Folio-owned question
-// answers). The sandbox means the chrome cannot read it back after a reload, so the SDK reports
-// it as it changes and the chrome replays it once the new document is up. It is persisted per
-// session so a full page reload replays it too.
+// answers, which identified <details> are open). The sandbox means the chrome cannot read it back
+// after a reload, so the SDK reports it as it changes and the chrome replays it once the new
+// document is up. It is persisted per session so a full page reload replays it too.
 let lastReviewState = loadJsonState(reviewStateStorageKey, null);
 if (lastReviewState && typeof lastReviewState !== "object") lastReviewState = null;
 const ARTIFACT_SILENCE_PROBE_MS = 8000;
@@ -332,6 +394,9 @@ const SEND_FAILED_COPY =
   "Could not send. Your feedback is still queued in this tab. Check that Folio is running, then click Send to Agent to retry.";
 const TERMINAL_SEND_FAILED_COPY =
   "Could not send. Your terminal feedback is still queued in this tab. Check that Folio is running, then click Send & End to retry the same batch.";
+const EMPTY_END_FAILED_COPY = "Could not end the review. Nothing was sent. Click Send & End to try again.";
+const EMPTY_END_UNANSWERED_COPY =
+  "Could not end the review. Check that Folio is running, then click Send & End to try again.";
 const HEALTH_NO_ANSWER_TITLE = "Folio did not answer.";
 const HEALTH_NO_ANSWER_COPY =
   "Folio did not answer the check, so this page cannot tell whether it is running. Try again in a moment.";
@@ -341,6 +406,11 @@ let artifactLoadRequestSequence = Number(sessionData.initialArtifactLoadSequence
 let chromeLoadToken = String(sessionData.chromeLoadToken || "");
 artifactLoadToken = String(sessionData.initialArtifactLoadToken || "");
 let artifactSpokeToken = "";
+// Whether the frame's load event has fired for the document now in it, and whether that document
+// signalled reveal-ready before it. The load handler replays the reviewer's scroll, disclosures
+// and draft, so a reload with something to replay is revealed from there.
+let artifactFrameLoaded = false;
+let revealHeldForReplay = false;
 let artifactMessageSequence = 0;
 let layoutDiagnosticSequence = 0;
 let artifactLoadRecoveryAttempt = 0;
@@ -370,6 +440,22 @@ function artifactFrameSrcForLoad(load) {
     "&artifact_load_token=" +
     encodeURIComponent(load.token)
   );
+}
+
+// Assigning `src` to an iframe that already holds a document adds a session-history entry to the
+// tab, so every live reload cost the reviewer one more Back press and grew `history.length` until
+// Chromium refused `window.close()` (upstream #426). After the first load, replace the frame's
+// location instead; the `src` attribute keeps the first load's URL.
+function navigateArtifactFrame(url) {
+  artifactFrameLoaded = false;
+  revealHeldForReplay = false;
+  // `src` stays at the first load's URL, so the URL actually loaded is kept here (tests, debugging).
+  frame.dataset.loadedUrl = url;
+  if (frame.src && frame.contentWindow) {
+    frame.contentWindow.location.replace(url);
+    return;
+  }
+  frame.src = url;
 }
 
 function escapeHtml(value) {
@@ -468,7 +554,10 @@ function assignPromptIdentity(prompt, keepExisting) {
 function adoptQueuedPrompt(rawPrompt, keepIdentity) {
   const prompt = sanitizeQueuedPrompt(rawPrompt);
   if (!prompt) return null;
-  if (!keepIdentity) delete prompt[promptIdentityField];
+  if (!keepIdentity) {
+    delete prompt[promptIdentityField];
+    delete prompt[acceptancePromptField];
+  }
   assignPromptIdentity(prompt, true);
   return prompt;
 }
@@ -497,15 +586,254 @@ function loadQueuedPrompts() {
 }
 
 function persistQueuedPrompts() {
+  persistQueuedPromptsLocally();
+  // The tab's sessionStorage dies with the tab; the server copy is what a reopened link restores.
+  saveDraftsNow();
+}
+
+function persistQueuedPromptsLocally() {
   try {
     if (queued.length) {
       sessionStorage.setItem(queueStorageKey, JSON.stringify(queued));
     } else {
       sessionStorage.removeItem(queueStorageKey);
     }
+    noteLocalDraftWrite("queue", true);
   } catch {
     // The in-memory queue still works if browser storage is unavailable.
+    noteLocalDraftWrite("queue", false);
   }
+}
+
+function noteLocalDraftWrite(part, ok) {
+  localDraftWriteOk[part] = ok;
+  try {
+    if (localDraftWriteOk.queue && localDraftWriteOk.reviewState) {
+      sessionStorage.setItem(draftLocalSavedStorageKey, "true");
+    } else sessionStorage.removeItem(draftLocalSavedStorageKey);
+  } catch {
+    // Without the marker a reload merges its own server record, which is the safe direction.
+  }
+}
+
+// Only a reload is the same tab. A duplicated tab inherits a copy of sessionStorage, so any other
+// load mints its own id and adopts the stored one's record like any other tab's.
+function loadDraftTabId() {
+  try {
+    const stored = sessionStorage.getItem(draftTabStorageKey);
+    if (isPromptIdentity(stored) && pageLoadIsReload()) return stored;
+  } catch {
+    // Fall through to a fresh id; this tab then simply writes a new record.
+  }
+  const id = createPromptIdentity().replace(/[^A-Za-z0-9_-]/g, "");
+  try {
+    sessionStorage.setItem(draftTabStorageKey, id);
+  } catch {
+    // Without storage a reload mints another id; the server bounds the records it keeps.
+  }
+  return id;
+}
+
+function pageLoadIsReload() {
+  try {
+    const entry = /** @type {PerformanceNavigationTiming | undefined} */ (
+      performance.getEntriesByType("navigation")[0]
+    );
+    return entry?.type === "reload";
+  } catch {
+    return false;
+  }
+}
+
+// Folio: an ended page keeps showing what it holds, for Copy my answers, and never writes it back.
+function draftsReadOnly() {
+  return ended || Boolean(sessionData.initialEnded);
+}
+
+function hasCardText(state) {
+  return Boolean(state?.card && String(state.card.text || "").trim());
+}
+
+// What the reviewer wrote in an open card. Question `fields` list every control, answered or not,
+// and `details` is layout: both stay in this tab's sessionStorage and never reach the server.
+function draftReviewState() {
+  return hasCardText(lastReviewState) ? { card: lastReviewState.card } : null;
+}
+
+// The chrome's own ending sentence for an empty Send & End is not the reviewer's: never a draft.
+function draftStateBody() {
+  const queue = queued.filter((prompt) => !prompt[acceptancePromptField]);
+  return JSON.stringify({ queue, review_state: draftReviewState() });
+}
+
+function sendDraftWrite() {
+  const state = draftStateBody();
+  const adopted = draftAdoptedTabs.slice();
+  draftSeq = Math.max(draftSeq + 1, Date.now());
+  const seq = draftSeq;
+  const body = JSON.stringify({ tab: draftTabId, seq, ...JSON.parse(state), ...(adopted.length ? { adopted } : {}) });
+  return fetch("/api/" + key + "/drafts", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body,
+    // A save started just before the tab closes must still land. Keepalive bodies share a small
+    // browser quota, counted in bytes, so an unusually large queue goes as an ordinary request.
+    keepalive: new TextEncoder().encode(body).length < DRAFT_KEEPALIVE_MAX_BYTES,
+  }).then(
+    async (response) => {
+      if (seq < draftConfirmedSeq) return;
+      // The page ended meanwhile: what this tab holds stays readable here; nothing more is saved.
+      if (response?.status === 409) {
+        markSessionEnded();
+        return;
+      }
+      showDraftSaveFailed(!response?.ok);
+      if (!response?.ok) return;
+      let data = null;
+      try {
+        data = await response.json();
+      } catch {
+        // An answer without a body is a save, as before.
+      }
+      // Not newer than what the server holds (the clock went back across a reload): nothing was
+      // stored. Continue above the stored seq and send again once this save settles.
+      if (data?.status === "stale") {
+        if (Number(data.seq) > draftSeq) {
+          draftSeq = Number(data.seq);
+          draftSaveAgain = true;
+        }
+        return;
+      }
+      draftConfirmedSeq = seq;
+      draftConfirmedState = state;
+      draftAdoptedTabs = draftAdoptedTabs.filter((entry) => !adopted.includes(entry));
+    },
+    (error) => {
+      if (seq >= draftConfirmedSeq) showDraftSaveFailed(true);
+      throw error;
+    },
+  );
+}
+
+// A save that did not land leaves the newest notes only in this tab's sessionStorage, which closing
+// the tab loses. Say so until a later save is confirmed; the next change or a reconnect retries.
+function showDraftSaveFailed(failed) {
+  draftSaveFailed = Boolean(failed) && !ended;
+  if (draftSaveBanner) draftSaveBanner.hidden = !draftSaveFailed;
+  renderSheetSummary();
+}
+
+// Mirror this tab's unsent notes to the server. Saves never overlap: a change made while one is in
+// flight is sent once it settles, so the server never ends on an older queue than the tab's.
+async function saveDraftsNow() {
+  if (!draftTabId || draftsReadOnly()) return;
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = undefined;
+  if (draftSaveInFlight) {
+    draftSaveAgain = true;
+    return;
+  }
+  // The server already holds this body (a disclosure toggle, a reload of a tab it has in full).
+  if (!draftAdoptedTabs.length && draftStateBody() === draftConfirmedState) {
+    if (draftSaveFailed) showDraftSaveFailed(false);
+    return;
+  }
+  draftSaveInFlight = true;
+  try {
+    await sendDraftWrite();
+  } catch {
+    // The tab's own sessionStorage copy still holds the notes; the next change retries.
+  } finally {
+    draftSaveInFlight = false;
+    if (draftSaveAgain) {
+      draftSaveAgain = false;
+      saveDraftsNow();
+    }
+  }
+}
+
+function scheduleDraftSave() {
+  if (!draftTabId || draftsReadOnly()) return;
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = setTimeout(() => {
+    draftSaveTimer = undefined;
+    saveDraftsNow();
+  }, DRAFT_SAVE_DEBOUNCE_MS);
+}
+
+// The page is being hidden or discarded (tab closed, app switched, in-app browser dismissed). Send
+// what the server does not have yet as a keepalive request, which outlives the page. It may overlap
+// a save still in flight; its higher sequence is what keeps it from being undone.
+function flushDraftsOnHide() {
+  if (!draftTabId || draftsReadOnly()) return;
+  if (!draftSaveInFlight) {
+    saveDraftsNow();
+    return;
+  }
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = undefined;
+  sendDraftWrite().catch(() => {});
+}
+
+// Take over the unsent notes earlier tabs left on the server, so reopening a review link brings
+// them back. Notes keep their identity: one that another live tab also holds and sends is settled
+// here by the same transcript acknowledgement, never sent twice. A note this tab already holds, by
+// identity or by the artifact's replace-key, keeps this tab's version. This tab's own record (a
+// reload) is merged first and never named, since this tab's next write replaces it. An ended page
+// only shows what was saved: nothing is retired and no card is replayed.
+function adoptStoredDrafts() {
+  const readOnly = draftsReadOnly();
+  const present = new Set(queued.map(promptIdentity).filter(Boolean));
+  const queueKeys = new Set(queued.map(promptQueueKey).filter(Boolean));
+  const records = [
+    ...initialDrafts.filter((record) => String(record?.tab || "") === draftTabId),
+    ...initialDrafts.filter((record) => String(record?.tab || "") !== draftTabId),
+  ];
+  let adopted = 0;
+  for (const record of records) {
+    const tab = String(record?.tab || "");
+    if (!isPromptIdentity(tab)) continue;
+    const own = tab === draftTabId;
+    if (own)
+      draftConfirmedState = JSON.stringify({ queue: record.queue || [], review_state: record.review_state || null });
+    // A reload whose last local writes succeeded trusts its own copy: what it removed stays removed.
+    // A Send & End batch the reviewer already committed takes nothing in, now or on a later reload.
+    if ((own && localDraftSavedAtBoot) || (terminalSubmission && !readOnly)) continue;
+    /** @type {any[]} */
+    const take = [];
+    for (const raw of Array.isArray(record.queue) ? record.queue : []) {
+      const prompt = adoptQueuedPrompt(raw, true);
+      const id = promptIdentity(prompt);
+      if (!prompt || !id || prompt[acceptancePromptField] || present.has(id) || chatAckIds.has(id)) continue;
+      const queueKey = promptQueueKey(prompt);
+      if (queueKey && (queueKeys.has(queueKey) || take.some((other) => promptQueueKey(other) === queueKey))) continue;
+      take.push(prompt);
+    }
+    // Whole records only: one whose notes do not all fit stays untouched on the server for a later
+    // tab, so a note removed here can never come back from a partly copied record.
+    if (!readOnly && queued.length + take.length > draftMaxPrompts) continue;
+    for (const prompt of take) {
+      if (promptQueueKey(prompt)) queueKeys.add(promptQueueKey(prompt));
+      present.add(promptIdentity(prompt));
+      queued.push(prompt);
+      adopted += 1;
+    }
+    if (readOnly) continue;
+    // A record's card text is taken only while this tab has no open card of its own (question
+    // fields do not count). Card text it could not take stays on the server for a later tab.
+    let tookReviewState = true;
+    if (hasCardText(record.review_state)) {
+      if (!hasCardText(lastReviewState)) {
+        lastReviewState = { ...lastReviewState, card: record.review_state.card };
+        noteLocalDraftWrite("reviewState", saveJsonState(reviewStateStorageKey, lastReviewState));
+      } else {
+        tookReviewState = JSON.stringify(draftReviewState()) === JSON.stringify(record.review_state);
+      }
+    }
+    if (!own) draftAdoptedTabs.push({ tab, seq: Number(record.seq) || 0, review_state: tookReviewState });
+  }
+  if (adopted) persistQueuedPromptsLocally();
+  return adopted;
 }
 
 function persistTerminalReservation(reserved) {
@@ -709,7 +1037,7 @@ function render() {
   for (const button of queuedLog.querySelectorAll(".queued-remove")) {
     const removeButton = /** @type {HTMLButtonElement} */ (button);
     const prompt = queued[Number(removeButton.dataset.index)];
-    removeButton.disabled = terminalSubmission !== null || isPromptSending(prompt);
+    removeButton.disabled = ended || terminalSubmission !== null || isPromptSending(prompt);
     removeButton.addEventListener("click", (event) => removeQueuedPrompt(Number(removeButton.dataset.index), event));
   }
   for (const button of queuedLog.querySelectorAll(".queued-edit")) {
@@ -729,6 +1057,7 @@ function render() {
     }
   }
   postQueuedAnchors();
+  postQueuedQuestions();
   updateSendState();
   scrollPanelToBottom();
   renderSheetSummary();
@@ -741,8 +1070,9 @@ function updateSendState() {
   // artifact without disabling annotation mode. Disabling annotation mode closes the
   // SDK card and destroys an unsent draft before delivery has actually succeeded.
   // A raised phone sheet covers the artifact, so it leaves the Tab order until the sheet docks.
-  frame.inert = ended || terminalReserved || sheetCoversArtifact;
-  // A note queued from the page is only saved in this tab: say that it still has to be sent.
+  // So does the ended card, until the reviewer tucks it away to read.
+  frame.inert = (ended && !endedReading) || terminalReserved || sheetCoversArtifact;
+  // A note queued from the page is saved, not sent: say that it still has to be sent.
   queuedHint.hidden = ended || terminalReserved || !queued.some((prompt) => !isPromptSending(prompt));
   sendButton.disabled = ended || terminalReserved;
   sendAndEndButton.disabled = ended || Boolean(terminalSubmission?.inFlight);
@@ -820,10 +1150,14 @@ function replaceExpiredThumbnail(event) {
 chatLog.addEventListener("error", replaceExpiredThumbnail, true);
 
 const UNSENT_OWNERSHIP_COPY =
-  "Unsent answers stay in the tab or window where you entered them; taking over in another window does not bring them along.";
+  "Unsent notes are saved with this review, so opening it again in a new tab, window or device brings them back.";
 const DEFAULT_SEND_HINT = "Nothing queued in this tab. " + UNSENT_OWNERSHIP_COPY;
 const EMPTY_SEND_HINT_HOLD_MS = 9000;
-const EMPTY_END_HINT = "Nothing to send. To end without feedback, use End session in the More menu (⋮).";
+// Sent to the agent when Send & End has nothing else to deliver, so both stay English. The
+// acceptance approves the page as it is; the neutral one only says the reviewer is done, for an
+// end that follows a note no agent has read yet (`endingPrompt`).
+const ACCEPT_REVIEW_PROMPT = "Review accepted. No comments.";
+const NO_FURTHER_COMMENTS_PROMPT = "No further comments.";
 
 function showSendHint(message = DEFAULT_SEND_HINT, holdMs = 2600, focusInput = true) {
   sendHint.textContent = message;
@@ -831,6 +1165,7 @@ function showSendHint(message = DEFAULT_SEND_HINT, holdMs = 2600, focusInput = t
   clearTimeout(sendHintTimer);
   sendHintPersistent = holdMs === null;
   sendHint.classList.toggle("persistent", sendHintPersistent);
+  renderSheetSummary();
   if (sendHintPersistent) {
     sendHintTimer = undefined;
     if (focusInput) chatInput.focus();
@@ -852,6 +1187,7 @@ function hideSendHint(force = false) {
   sendHint.classList.remove("persistent");
   sendHintPersistent = false;
   sendAcknowledgementWarningVisible = false;
+  renderSheetSummary();
 }
 
 function armSendAcknowledgementWarning() {
@@ -861,6 +1197,7 @@ function armSendAcknowledgementWarning() {
     if (pendingAcknowledgements.size > 0 && !sendFailureOwner) {
       sendAcknowledgementWarningVisible = true;
       showSendHint(SEND_STALLED_COPY, null, false);
+      renderSheetSummary();
     }
   }, SEND_ACKNOWLEDGEMENT_WARNING_MS);
 }
@@ -868,7 +1205,8 @@ function armSendAcknowledgementWarning() {
 function clearSendAcknowledgementWarning() {
   clearTimeout(sendAcknowledgementTimer);
   sendAcknowledgementTimer = undefined;
-  sendAcknowledgementWarningVisible = false;
+  // The stall hint goes with its flag, so the dock never reads it as a send failure in between.
+  if (sendAcknowledgementWarningVisible) hideSendHint(true);
 }
 
 function showQueuedSendFailure(message = SEND_FAILED_COPY, owner = null) {
@@ -876,6 +1214,7 @@ function showQueuedSendFailure(message = SEND_FAILED_COPY, owner = null) {
 }
 
 function showPersistentSendFailure(message, requireQueuedFeedback = false, owner = null) {
+  if (ended) return;
   clearSendAcknowledgementWarning();
   if (requireQueuedFeedback && !queued.length) return;
   if (sendFailureOwner?.kind === "preparation") return;
@@ -1190,15 +1529,15 @@ function setAgentPresence(state) {
 }
 
 // Folio: what the user wrote that no agent has read - notes the server holds with no Seen stamp,
-// then notes still queued in this tab. Derived on every call, never tracked.
+// then notes still queued in this tab. Derived on every call, never tracked. An ending sentence
+// the chrome generated and has not delivered is not something the user wrote.
 function unreadAnswers() {
   const sent = displayedChat
     .filter((entry) => entry && entry.role !== "agent" && hasReceipt(entry) && !entry.delivered_at)
     .map((entry) => ({ anchor: entry.anchor, text: String(entry.text || attachmentOnlyText(entry)) }));
-  const unsent = queued.map((prompt) => ({
-    anchor: promptAnchor(prompt),
-    text: String(prompt.prompt || attachmentOnlyText(prompt)),
-  }));
+  const unsent = queued
+    .filter((prompt) => !prompt[acceptancePromptField])
+    .map((prompt) => ({ anchor: promptAnchor(prompt), text: String(prompt.prompt || attachmentOnlyText(prompt)) }));
   return sent.concat(unsent);
 }
 
@@ -1250,10 +1589,12 @@ function renderAgentSession() {
   if (copyAnswersButton) copyAnswersButton.hidden = !closed || unread === 0;
   if (!ended) return;
   if (endedNote) {
-    endedNote.hidden = unread === 0;
-    endedNote.textContent = closed
-      ? "The agent session that opened this page closed before reading your last answers."
-      : "The agent has not read your last answers yet.";
+    endedNote.hidden = unread === 0 && !endedDropNotice;
+    endedNote.textContent = endedDropNotice
+      ? "The session has ended, so this was not queued."
+      : closed
+        ? "The agent session that opened this page closed before reading your last answers."
+        : "The agent has not read your last answers yet.";
   }
   if (endedCopyAnswers) endedCopyAnswers.hidden = unread === 0;
   const replyHtml = endedReplyHtml();
@@ -1270,6 +1611,8 @@ function setOwnerClosed(closed) {
 
 function setHandoffSuperseded(visible) {
   if (handoffBanner) handoffBanner.hidden = ended || !visible;
+  handoffSupersededVisible = !ended && Boolean(visible);
+  renderSheetSummary();
 }
 
 // The server this page was connected to went away. What is true beyond that depends on why, so
@@ -1294,21 +1637,34 @@ function setChromeOutdated(visible, reason = chromeOutdatedReason) {
   outdatedReloadInFlight = false;
   if (outdatedReloadButton) outdatedReloadButton.disabled = false;
   if (outdatedBanner) outdatedBanner.hidden = ended || !visible;
+  chromeOutdatedVisible = !ended && Boolean(visible);
+  renderSheetSummary();
 }
 
-function setReviewState(state) {
+// Merge partial reports so a disclosure toggle cannot retire a draft waiting for its anchor.
+function setReviewState(patch) {
+  const state = patch ? { ...lastReviewState, ...patch } : null;
   lastReviewState = state;
+  // Card typing reaches the server after a pause, and on hide (`flushDraftsOnHide`).
+  scheduleDraftSave();
   // The artifact reported a card, so its anchor exists: whatever miss was recorded is answered.
-  if (state?.card) unrestorableDraftMiss = null;
-  if (!state || (!state.card && !(Array.isArray(state.fields) && state.fields.length))) {
+  if (patch?.card) unrestorableDraftMiss = null;
+  if (
+    !state ||
+    (!state.card &&
+      !(Array.isArray(state.fields) && state.fields.length) &&
+      !(Array.isArray(state.details) && state.details.length))
+  ) {
     try {
       sessionStorage.removeItem(reviewStateStorageKey);
+      noteLocalDraftWrite("reviewState", true);
     } catch {
       // The in-memory state still works if browser storage is unavailable.
+      noteLocalDraftWrite("reviewState", false);
     }
     return;
   }
-  saveJsonState(reviewStateStorageKey, state);
+  noteLocalDraftWrite("reviewState", saveJsonState(reviewStateStorageKey, state));
 }
 
 function hasUnsentDraft() {
@@ -1450,7 +1806,7 @@ function applySheetState() {
   const open = mobile && sheetOpen;
   document.body.classList.toggle("sheet-open", open);
   const docked = mobile && !open;
-  panelScroll.inert = ended || docked;
+  panelScroll.inert = (ended && !endedReading) || docked;
   chatComposer.inert = ended || docked;
   sheetCoversArtifact = open;
   updateSendState();
@@ -1463,27 +1819,79 @@ function applySheetState() {
   renderSheetSummary();
 }
 
-// What the closed dock says. One line, most actionable state first: work the user has queued,
-// then a reply they have not seen, then that what they send is saved for the agent.
-function sheetSummary() {
-  if (ended) return { text: "Session ended", accent: false, unread: false };
-  if (queued.length > 0) {
-    return { text: queued.length === 1 ? "1 queued" : queued.length + " queued", accent: true, unread: false };
+// Trouble the reviewer has to act on, in priority order. Each one is also shown in full inside the
+// panel; this is the one-line version for when the panel is tucked away. It reads the chrome's own
+// state, never a banner's DOM visibility, and the unreachable alert follows the live socket, so
+// dismissing the banner does not make the dock claim the server is back. Folio: a sent note no
+// agent has read yet is not trouble here - it is saved and delivered on the agent's next turn.
+function dockAlert() {
+  if (ended) return null;
+  const serverReplaced = chromeOutdatedReason === "upgrade" || chromeOutdatedReason === "local-build";
+  if ((chromeOutdatedVisible && !serverReplaced) || liveEventFailures >= LIVE_EVENT_UNREACHABLE_FAILURES) {
+    return { text: chromeOutdatedReason === "stop" ? "Folio stopped" : "Folio unreachable", level: "error" };
   }
-  if (unreadAgentReply) return { text: unreadAgentReply, accent: false, unread: true };
-  if (agentPresence === "working") return { text: "Agent is working…", accent: false, unread: false };
-  if (agentPresence === "external") return { text: "External listener active", accent: false, unread: false };
-  if (agentPresence === "listening") return { text: "Agent listening", accent: false, unread: false };
-  if (ownerClosed) return { text: "Agent session closed", accent: false, unread: false };
-  return { text: "Saved for the agent", accent: false, unread: false };
+  if (sendHintPersistent && !sendAcknowledgementWarningVisible) return { text: "Could not send", level: "error" };
+  if (sendAcknowledgementWarningVisible) return { text: "Still sending…", level: "warn" };
+  if (chromeOutdatedVisible) {
+    return {
+      text: chromeOutdatedReason === "upgrade" ? "Folio updated · reload" : "Folio restarted · reload",
+      level: "warn",
+    };
+  }
+  // The newest notes are only in this tab: closing it would lose them (`showDraftSaveFailed`).
+  if (draftSaveFailed) return { text: "Unsent notes not saved", level: "warn" };
+  if (handoffSupersededVisible) return { text: "Open in another tab", level: "warn" };
+  return null;
+}
+
+// What the closed dock says. One line, most actionable state first: trouble, then work the user
+// has queued, then a reply they have not seen, then that what they send is saved for the agent.
+function sheetSummary() {
+  if (ended) return { text: "Session ended", accent: false, unread: false, alert: "" };
+  const alert = dockAlert();
+  if (alert) {
+    const count = queued.length;
+    const suffix = count === 0 ? "" : count === 1 ? " · 1 queued" : " · " + count + " queued";
+    return {
+      text: alert.text + suffix,
+      accent: false,
+      unread: false,
+      alert: alert.level,
+      alertKey: alert.level + ":" + alert.text,
+    };
+  }
+  if (queued.length > 0) {
+    return {
+      text: queued.length === 1 ? "1 queued" : queued.length + " queued",
+      accent: true,
+      unread: false,
+      alert: "",
+    };
+  }
+  if (unreadAgentReply) return { text: unreadAgentReply, accent: false, unread: true, alert: "" };
+  if (agentPresence === "working") return { text: "Agent is working…", accent: false, unread: false, alert: "" };
+  if (agentPresence === "external") {
+    return { text: "External listener active", accent: false, unread: false, alert: "" };
+  }
+  if (agentPresence === "listening") return { text: "Agent listening", accent: false, unread: false, alert: "" };
+  if (ownerClosed) return { text: "Agent session closed", accent: false, unread: false, alert: "" };
+  return { text: "Saved for the agent", accent: false, unread: false, alert: "" };
 }
 
 function renderSheetSummary() {
+  if (!dockSummaryReady) return;
   const summary = sheetSummary();
   panelSummary.textContent = summary.text;
   panelSummary.classList.toggle("is-accent", summary.accent);
   panelSummary.classList.toggle("is-unread", summary.unread);
-  renderSidebarToggle();
+  panelSummary.classList.toggle("is-alert", summary.alert === "error");
+  panelSummary.classList.toggle("is-warn", summary.alert === "warn");
+  panelHead.classList.toggle("has-alert", summary.alert === "error");
+  // A newly raised failure pulses the closed dock once, like a reply does.
+  const alertKey = summary.alert === "error" ? summary.alertKey : "";
+  if (alertKey && alertKey !== lastDockAlertKey) pulseSheetDock();
+  lastDockAlertKey = alertKey;
+  renderSidebarToggle(summary);
 }
 
 // A brief pulse on the dock when something the user should notice lands while the sheet is
@@ -1645,17 +2053,21 @@ function applyPanelCollapsed() {
   renderSidebarToggle();
 }
 
-// While collapsed the toggle stands in for the panel: it counts queued notes (the thing still to
-// send) or, failing that, marks an agent reply that arrived out of sight.
-function renderSidebarToggle() {
+// While collapsed the toggle stands in for the panel: it marks a failure the panel would show,
+// counts queued notes (the thing still to send) or, failing that, marks an agent reply that
+// arrived out of sight.
+function renderSidebarToggle(summary = dockSummaryReady ? sheetSummary() : null) {
   const collapsed = panelCollapsed && !isMobileSheet();
   const count = collapsed ? queued.length : 0;
   const unread = collapsed && count === 0 && Boolean(unreadAgentReply);
+  const alert = collapsed && summary?.alert === "error";
   sidebarToggleCount.textContent = count > 0 ? String(count) : "";
   sidebarToggleCount.hidden = count === 0;
-  sidebarToggle.classList.toggle("is-unread", unread);
+  sidebarToggle.classList.toggle("is-unread", unread && !alert);
+  sidebarToggle.classList.toggle("is-alert", alert);
   let label = collapsed ? "Show conversation" : "Hide conversation";
-  if (count > 0) label += count === 1 ? " (1 queued)" : " (" + count + " queued)";
+  if (alert) label += " (" + summary.text + ")";
+  else if (count > 0) label += count === 1 ? " (1 queued)" : " (" + count + " queued)";
   else if (unread) label += " (new reply)";
   sidebarToggle.setAttribute("aria-label", label);
   sidebarToggle.title = label;
@@ -1763,15 +2175,34 @@ function queuedAnchorSelectorsOf(prompt) {
 }
 
 // Tells the artifact which element selectors carry a queued note. Only selectors cross into the
-// frame: the artifact is agent-authored, and the note text stays in the chrome.
+// frame: the artifact is agent-authored, and the note text stays in the chrome. Each selector is
+// listed where its newest note sits, oldest first, so the artifact can prefer an element's newest note.
 function postQueuedAnchors(force = false) {
-  const selectors = [
-    ...new Set(queued.filter((prompt) => isElementAnchoredPrompt(prompt)).flatMap(queuedAnchorSelectorsOf)),
-  ];
+  const anchored = queued.filter((prompt) => isElementAnchoredPrompt(prompt)).flatMap(queuedAnchorSelectorsOf);
+  const selectors = [...new Set(anchored.reverse())].reverse();
   const signature = JSON.stringify(selectors);
   if (!force && signature === postedQueuedAnchors) return;
   postedQueuedAnchors = signature;
   postToFrame({ type: "lavish:queuedAnchors", selectors });
+}
+
+// The `data-lavish-question` wrapper a queued note answers, as the SDK names it. A page that set
+// its own queueKey inside a wrapper still carries the question in its own field.
+function promptQuestionKey(prompt) {
+  const own = prompt && typeof prompt[internalQuestionKeyField] === "string" ? prompt[internalQuestionKeyField] : "";
+  const questionKey = own.trim() || promptQueueKey(prompt);
+  return questionKey.startsWith("question:") ? questionKey : "";
+}
+
+// Tells the artifact which questions have an answer waiting in this queue, so it can mark them.
+// The queue is the chrome's: the artifact shows only what is listed here, and a page that has
+// ended lists nothing, because a note left in its queue can no longer be sent.
+function postQueuedQuestions(force = false) {
+  const keys = ended ? [] : [...new Set(queued.map(promptQuestionKey).filter(Boolean))];
+  const signature = JSON.stringify(keys);
+  if (!force && signature === postedQueuedQuestions) return;
+  postedQueuedQuestions = signature;
+  postToFrame({ type: "lavish:queuedQuestions", keys });
 }
 
 queuedLog.addEventListener("click", (event) => {
@@ -1807,7 +2238,7 @@ queuedLog.addEventListener("keydown", (event) => {
 
 function removeQueuedPrompt(index, event) {
   if (event) event.stopPropagation();
-  if (terminalSubmission || isPromptSending(queued[index])) return;
+  if (ended || terminalSubmission || isPromptSending(queued[index])) return;
   queued.splice(index, 1);
   afterQueuedPromptRemoved();
   render();
@@ -1844,6 +2275,8 @@ function beginFeedbackPreparation() {
 }
 
 function enqueuePrompt(rawPrompt, /** @type {FeedbackPreparation | null} */ preparation = null) {
+  // An ended page can still be read, so its own controls still fire; nothing they queue could be sent.
+  if (ended) return false;
   if ((preparation && !feedbackPreparations.has(preparation)) || (terminalSubmission && !preparation)) return false;
   // The sandboxed iframe is untrusted: never accept a caller-supplied settlement identity.
   const prompt = adoptQueuedPrompt(rawPrompt, false);
@@ -1876,6 +2309,8 @@ function stripInternalPromptFields(prompt) {
   if (!prompt || typeof prompt !== "object") return prompt;
   const clean = { ...prompt };
   delete clean[internalQueueKeyField];
+  delete clean[internalQuestionKeyField];
+  delete clean[acceptancePromptField];
   return clean;
 }
 
@@ -2153,26 +2588,23 @@ function sendQueued(endAfter) {
     const text = chatInput.value.trim();
     const attachments = chatAttachmentController.collectReady();
     if (text || attachments.length) {
-      const prompt = { uid: "", prompt: text, selector: "", tag: "message", text: "Freeform message" };
+      const prompt = freeformPrompt(text);
       if (attachments.length) prompt.attachments = attachments;
-      assignPromptIdentity(prompt, false);
-      queued.push(prompt);
-      persistQueuedPrompts();
       // Render the durable queued bubble before clearing the editor. If anything after this point
       // fails, the user's words are already both stored and visibly recoverable in the tab. It
       // becomes a sent bubble only when the server's transcript carries it (see submitQueuedOnce).
-      render();
+      pushQueuedPrompt(prompt);
       chatInput.value = "";
       chatAttachmentController.reset();
     }
   }
   const shouldEnd = Boolean(endAfter && !chipsBlocked);
   const preparations = shouldEnd ? [...feedbackPreparations] : [];
-  if (!queued.length && preparations.length === 0) {
-    if (!chipsBlocked && !sendFailureOwner) {
-      if (endAfter) showSendHint(EMPTY_END_HINT);
-      else showSendHint(DEFAULT_SEND_HINT, EMPTY_SEND_HINT_HOLD_MS);
-    }
+  // Send & End with nothing to say still ends the review: completeTerminalPreparation queues the
+  // acceptance. A visible layout-fix preparation failure is the one thing it must not talk over.
+  const acceptsEmptyReview = shouldEnd && sendFailureOwner?.kind !== "preparation";
+  if (!queued.length && preparations.length === 0 && !acceptsEmptyReview) {
+    if (!chipsBlocked && !sendFailureOwner) showSendHint(DEFAULT_SEND_HINT, EMPTY_SEND_HINT_HOLD_MS);
     return;
   }
   if (!sendFailureOwner) hideSendHint(true);
@@ -2189,6 +2621,28 @@ function sendQueued(endAfter) {
   }
   requestSnapshot("submit", queued.slice(), false, null);
   render();
+}
+
+function freeformPrompt(text) {
+  return { uid: "", prompt: text, selector: "", tag: "message", text: "Freeform message" };
+}
+
+function pushQueuedPrompt(prompt) {
+  assignPromptIdentity(prompt, false);
+  queued.push(prompt);
+  persistQueuedPrompts();
+  render();
+}
+
+// Folio: which sentence an empty Send & End delivers, derived at the click and never tracked. A
+// note the reviewer sent that no agent has read yet travels to the agent together with this
+// sentence, and "accepted" beside a change request would approve the page it asks to change.
+function endingPrompt() {
+  return unreadAnswers().length ? NO_FURTHER_COMMENTS_PROMPT : ACCEPT_REVIEW_PROMPT;
+}
+
+function queueAcceptancePrompt() {
+  pushQueuedPrompt({ ...freeformPrompt(endingPrompt()), [acceptancePromptField]: true });
 }
 
 function finishTerminalPreparation(terminal, preparations) {
@@ -2218,13 +2672,9 @@ function completeTerminalPreparation(terminal, results) {
     releaseTerminalSubmission(terminal);
     return;
   }
-  terminal.prompts = queued.slice();
   clearPreparationFailure("terminal");
-  if (!terminal.prompts.length) {
-    releaseTerminalSubmission(terminal);
-    if (!sendFailureOwner) showSendHint(EMPTY_END_HINT);
-    return;
-  }
+  if (!queued.length) queueAcceptancePrompt();
+  terminal.prompts = queued.slice();
   // Only make the reservation durable once every preparation has joined the exact
   // batch. A reload before this point must restore an ordinary editable queue, not
   // an incomplete terminal submission.
@@ -2247,11 +2697,58 @@ function markTerminalSubmissionFailed(submission) {
   updateSendState();
 }
 
+// Folio: an ending sentence the chrome generated is not the reviewer's. A send of it that fails
+// takes it out of the queue, so it is never held as a batch to retry, never rides along with the
+// reviewer's next message, and never sits on an ended page as their unread answer.
+function withdrawGeneratedPrompts() {
+  const kept = queued.filter((prompt) => !prompt[acceptancePromptField]);
+  if (kept.length === queued.length) return false;
+  queued.splice(0, queued.length, ...kept);
+  persistQueuedPrompts();
+  return true;
+}
+
 function releaseTerminalSubmission(terminal) {
-  if (terminalSubmission !== terminal || ended) return;
+  // An ended session has no reservation left to release, only the sentence to take back.
+  if (ended) {
+    if (withdrawGeneratedPrompts()) render();
+    return;
+  }
+  if (terminalSubmission !== terminal) return;
   terminalSubmission = null;
+  withdrawGeneratedPrompts();
+  afterQueuedPromptRemoved();
   persistTerminalReservation(false);
   render();
+}
+
+function reportRejectedSend(submission, message) {
+  if (!submission.terminal) {
+    showQueuedSendFailure(message, { kind: "submission", operation: submission });
+    return;
+  }
+  const acceptanceOnly = queued.every((prompt) => prompt[acceptancePromptField]);
+  releaseTerminalSubmission(submission.terminal);
+  if (ended) return;
+  if (acceptanceOnly) showSendHint(EMPTY_END_FAILED_COPY, null, false);
+  else showQueuedSendFailure(message, { kind: "submission", operation: submission });
+}
+
+// A send that got no answer saying what became of it: no response at all, or a server error. A
+// batch holding anything the reviewer wrote stays queued for a retry. A batch that is only the
+// generated ending sentence is withdrawn and the review handed back as it was before the click;
+// what the server did with it is unknown, so the hint claims neither that it was sent nor that
+// it was not.
+function reportUnansweredSend(submission) {
+  if (submission.terminal && queued.some((prompt) => prompt[acceptancePromptField])) {
+    releaseTerminalSubmission(submission.terminal);
+    if (!ended) showSendHint(EMPTY_END_UNANSWERED_COPY, null, false);
+    return;
+  }
+  showQueuedSendFailure(submission.terminal ? TERMINAL_SEND_FAILED_COPY : SEND_FAILED_COPY, {
+    kind: submission.terminal ? "terminal" : "submission",
+    operation: submission.terminal || submission,
+  });
 }
 
 async function submitQueued(submission) {
@@ -2333,19 +2830,15 @@ async function submitQueuedOnce(submission, preserveFailureState = false) {
       });
     }
   } catch (error) {
-    showQueuedSendFailure(submission.terminal ? TERMINAL_SEND_FAILED_COPY : SEND_FAILED_COPY, {
-      kind: submission.terminal ? "terminal" : "submission",
-      operation: submission.terminal || submission,
-    });
+    reportUnansweredSend(submission);
     throw error;
   }
   if (!response.ok) {
     if (response.status === 413) {
-      showQueuedSendFailure(
+      reportRejectedSend(
+        submission,
         "Could not send because this feedback is too large. It is still queued. Remove some feedback or attachments, then try again.",
-        { kind: "submission", operation: submission },
       );
-      if (submission.terminal) releaseTerminalSubmission(submission.terminal);
       throw new Error("queued feedback exceeds the request size limit");
     }
     if (response.status === 409) {
@@ -2356,14 +2849,16 @@ async function submitQueuedOnce(submission, preserveFailureState = false) {
       if (data?.status === "ended") {
         clearSendAcknowledgementWarning();
         markSessionEnded();
+        // Nothing of this batch was stored. What the reviewer wrote stays queued to copy; an
+        // ending sentence the chrome generated does not.
+        if (submission.terminal) releaseTerminalSubmission(submission.terminal);
         return false;
       }
       if (Array.isArray(data?.warnings)) setLayoutWarnings(data.warnings);
-      showQueuedSendFailure(
+      reportRejectedSend(
+        submission,
         "Could not send because the layout issue selection changed. Your feedback is still queued. Review the current issues, then click Send to Agent to retry.",
-        { kind: "submission", operation: submission },
       );
-      if (submission.terminal) releaseTerminalSubmission(submission.terminal);
       return;
     }
     // C4: the server persisted nothing (atomic reject) - the queue below is left
@@ -2372,22 +2867,12 @@ async function submitQueuedOnce(submission, preserveFailureState = false) {
     if (response.status === 400) {
       const detail = await response.json().catch(() => ({}));
       if (Array.isArray(detail.rejected) && detail.rejected.length) {
-        showQueuedSendFailure(describeAttachmentRejection(detail.rejected, detail.caps), {
-          kind: "submission",
-          operation: submission,
-        });
-        if (submission.terminal) releaseTerminalSubmission(submission.terminal);
+        reportRejectedSend(submission, describeAttachmentRejection(detail.rejected, detail.caps));
       } else {
-        showQueuedSendFailure(submission.terminal ? TERMINAL_SEND_FAILED_COPY : SEND_FAILED_COPY, {
-          kind: submission.terminal ? "terminal" : "submission",
-          operation: submission.terminal || submission,
-        });
+        reportUnansweredSend(submission);
       }
     } else {
-      showQueuedSendFailure(submission.terminal ? TERMINAL_SEND_FAILED_COPY : SEND_FAILED_COPY, {
-        kind: submission.terminal ? "terminal" : "submission",
-        operation: submission.terminal || submission,
-      });
+      reportUnansweredSend(submission);
     }
     throw new Error("failed to submit queued prompts");
   }
@@ -2466,7 +2951,7 @@ function setLayoutGateCard(state) {
   }
 
   layoutGateTitle.innerHTML = "Checking layout.<br>One moment.";
-  layoutGateCopy.textContent = "Folio is waiting for fonts and final geometry before revealing this artifact.";
+  layoutGateCopy.textContent = "Folio is waiting for this artifact's fonts and first paint.";
 }
 
 function setLayoutGateActive(active) {
@@ -2604,9 +3089,11 @@ function startLayoutGateCycle() {
   armLayoutGateTimer();
 }
 
-// The gate only waits for fonts and final geometry now. It never holds the artifact hostage
-// pending an agent repair: findings are the user's to triage, so a completed pass always reveals
-// and hands the result to the passive inbox.
+// The gate only waits for the artifact's fonts and first painted frame (`lavish:revealReady`).
+// The layout audit runs after the reveal and only feeds the passive inbox, so its geometry and
+// hydration waits never hold the reviewer (upstream #370). A completed pass still reveals, as a
+// fallback for a reveal-ready signal that lost a token race, and never holds the artifact hostage
+// pending an agent repair: findings are the user's to triage.
 function handleLayoutGatePass() {
   if (ended || !layoutGateVisible) return;
   revealLayoutGate();
@@ -3307,6 +3794,8 @@ function markSessionEnded() {
   renderRevisionLegend();
   closeWhiteboard();
   annotationSwitch.disabled = true;
+  // Annotation goes off in the artifact below, so the switch must not keep showing "on".
+  annotationSwitch.setAttribute("aria-pressed", "false");
   moreButton.disabled = true;
   chatInput.disabled = true;
   updateSendState();
@@ -3314,14 +3803,54 @@ function markSessionEnded() {
   if (presenceBanner) presenceBanner.hidden = true;
   if (handoffBanner) handoffBanner.hidden = true;
   if (outdatedBanner) outdatedBanner.hidden = true;
+  // What this tab holds stays readable (and copyable); the ended page takes no further drafts.
+  clearTimeout(draftSaveTimer);
+  draftSaveTimer = undefined;
+  showDraftSaveFailed(false);
   hideArtifactSilentNotice();
   layoutGateManuallyBypassed = true;
   layoutGateFailureSticky = false;
   revealLayoutGate();
   layoutGateEscape?.end?.();
   postToFrame({ type: "lavish:setAnnotationMode", enabled: false });
+  endedOverlay.appendChild(endedToggle);
+  setEndedReading(false);
   endedOverlay.hidden = false;
   renderAgentSession();
+}
+
+// Built here, not served: the control exists only once a session has ended. It is one button in
+// both states, so keyboard focus stays on it while the card goes and comes back.
+const endedToggle = document.createElement("button");
+endedToggle.type = "button";
+endedToggle.id = "endedToggle";
+endedToggle.className = "ended-toggle";
+endedToggle.onclick = () => {
+  endedDropNotice = false;
+  endedToggle.removeAttribute("aria-describedby");
+  setEndedReading(!endedReading);
+};
+
+// Folio: with the card tucked away the page's own controls work again, and one that queues a
+// prompt gets nothing queued. Dropping it silently reads as a broken button. The composer's hints
+// are inert once a session has ended, so the ended card comes back with the reason on its status
+// line, and focus goes to the one control in reach, described by that line so a screen reader
+// says it with the button (a status region shown and filled in the same tick may stay silent).
+function showEndedDropNotice() {
+  endedDropNotice = true;
+  setEndedReading(false);
+  endedToggle.setAttribute("aria-describedby", "endedNote");
+  endedToggle.focus();
+}
+
+function setEndedReading(reading) {
+  endedReading = ended && Boolean(reading);
+  endedOverlay.classList.toggle("is-reading", endedReading);
+  endedToggle.textContent = endedReading ? "Session ended · Show details" : "Read the page";
+  endedToggle.setAttribute("aria-expanded", String(!endedReading));
+  // Reading only un-inerts the artifact and the conversation; every send control stays off.
+  applySheetState();
+  render();
 }
 
 function copyFilePath() {
@@ -3632,7 +4161,7 @@ async function replaceArtifactFrame({ recoveryRetry = false } = {}) {
     resetRevisionLegend();
     startLayoutGateCycle();
     const currentSrc = frame.src || "about:blank";
-    frame.src = currentSrc + (currentSrc.includes("?") ? "&" : "?") + "lavish_reload=" + Date.now();
+    navigateArtifactFrame(currentSrc + (currentSrc.includes("?") ? "&" : "?") + "lavish_reload=" + Date.now());
     return true;
   }
   const requestSequence = ++artifactLoadRequestSequence;
@@ -3753,7 +4282,7 @@ async function replaceArtifactFrame({ recoveryRetry = false } = {}) {
   // The next document reports its own registry once it loads; until then the
   // previous revision's legend would point at blocks that may no longer exist.
   resetRevisionLegend();
-  frame.src = artifactFrameSrcForLoad({ revision, token });
+  navigateArtifactFrame(artifactFrameSrcForLoad({ revision, token }));
   return true;
 }
 
@@ -4534,6 +5063,16 @@ window.addEventListener("message", (event) => {
       });
     return;
   }
+  if (msg.type === "lavish:revealReady") {
+    // Reveal-ready can beat the frame's load event while images are still loading. A reload that
+    // has a scroll position, disclosures or a draft to replay waits for that replay, so the page
+    // is not shown at the top and then moved. The gate's hold timer and Show anyway still apply.
+    const { details, card, fields } = lastReviewState || {};
+    const replays = lastScroll.x || lastScroll.y || card || details?.length || fields?.length;
+    if (!artifactFrameLoaded && replays) revealHeldForReplay = true;
+    else handleLayoutGatePass();
+    return;
+  }
   // The artifact spoke, so it rendered and ran its SDK - there is nothing fatal to probe for.
   if (msg.type === "lavish:annotationMode" && typeof msg.enabled === "boolean" && !annotationDefaultReceived) {
     annotationDefaultReceived = true;
@@ -4543,7 +5082,7 @@ window.addEventListener("message", (event) => {
     postToFrame({ type: "lavish:setAnnotationMode", enabled: annotation && !ended });
   }
   if (msg.type === "lavish:queuePrompt") {
-    enqueuePrompt(msg.prompt);
+    if (!enqueuePrompt(msg.prompt) && endedReading) showEndedDropNotice();
     // Queued from inside the artifact, where the closed dock is the only sign it landed.
     pulseSheetDock();
   }
@@ -4944,15 +5483,27 @@ document.addEventListener(
   true,
 );
 frame.addEventListener("load", () => {
+  artifactFrameLoaded = true;
   if (artifactSpokeToken !== artifactLoadToken) armArtifactAvailabilityProbe(artifactLoadToken);
   postToFrame({ type: "lavish:setAnnotationMode", enabled: annotation && !ended });
+  // Disclosures set scrollable height; restore the viewport-positioned card after scrolling. The
+  // details message goes out on every load: it is what lets the SDK start reporting disclosures.
+  const { details, card, fields } = lastReviewState || {};
+  postToFrame({ type: "lavish:restoreReviewState", state: { details: Array.isArray(details) ? details : [] } });
   // Replay the pre-reload scroll position so hot reloads don't jump the artifact to the top.
   postToFrame({ type: "lavish:restoreScroll", x: lastScroll.x, y: lastScroll.y });
-  if (lastReviewState) postToFrame({ type: "lavish:restoreReviewState", state: lastReviewState });
+  if (card || (Array.isArray(fields) && fields.length)) {
+    postToFrame({ type: "lavish:restoreReviewState", state: { card, fields } });
+  }
   postQueuedAnchors(true);
+  postQueuedQuestions(true);
   if (overlayIndex !== null) {
     inlineWhiteboardChannels.delete(overlayIndex);
     postToFrame({ type: "lavish:suspendWhiteboard", diagramIndex: overlayIndex });
+  }
+  if (revealHeldForReplay) {
+    revealHeldForReplay = false;
+    handleLayoutGatePass();
   }
 });
 
@@ -4966,12 +5517,16 @@ function connectLiveEvents() {
   const socket = new WebSocket(protocol + "//" + location.host + "/events/" + encodeURIComponent(key));
   socket.addEventListener("open", () => {
     eventReconnectDelayMs = 500;
+    const wasUnreachable = liveEventFailures >= LIVE_EVENT_UNREACHABLE_FAILURES;
     liveEventFailures = 0;
+    if (wasUnreachable) renderSheetSummary();
     unreachableDismissed = false;
     if (unreachableBannerOwned) {
       unreachableBannerOwned = false;
       setChromeOutdated(false);
     }
+    // A draft save that failed while Folio was away is retried as soon as it is back.
+    if (draftSaveFailed) saveDraftsNow();
     refreshLayoutWarnings();
   });
   socket.addEventListener("message", (message) => {
@@ -4985,6 +5540,7 @@ function connectLiveEvents() {
   socket.addEventListener("close", () => {
     liveEventFailures += 1;
     noteLiveEventsUnreachable();
+    if (liveEventFailures === LIVE_EVENT_UNREACHABLE_FAILURES) renderSheetSummary();
     setTimeout(connectLiveEvents, eventReconnectDelayMs);
     eventReconnectDelayMs = Math.min(eventReconnectDelayMs * 2, 5000);
   });
@@ -5033,10 +5589,29 @@ events.set("layout-warnings", (data) => setLayoutWarnings(data.warnings || []));
 events.set("ended", () => markSessionEnded());
 connectLiveEvents();
 
+draftTabId = loadDraftTabId();
+const restoredDraftCount = adoptStoredDrafts();
+// Notes the server does not hold yet (a tab opened before drafts were kept) go up at once.
+saveDraftsNow();
+window.addEventListener("pagehide", flushDraftsOnHide);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") flushDraftsOnHide();
+});
+
+dockSummaryReady = true;
 applySheetState();
 applyPanelCollapsed();
 settleQueuedFromTranscript(initialChat, false);
 render();
+if (restoredDraftCount && !draftsReadOnly()) {
+  showSendHint(
+    restoredDraftCount === 1
+      ? "Restored 1 unsent note saved with this review."
+      : "Restored " + restoredDraftCount + " unsent notes saved with this review.",
+    6000,
+    false,
+  );
+}
 setChromeOutdated(false);
 setWarningsDrawerOpen(false);
 renderWarnings();

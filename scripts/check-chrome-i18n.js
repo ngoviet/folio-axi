@@ -11,6 +11,9 @@ const KEPT_IN_ENGLISH = [
   /^Diagram $/,
   /^Whiteboard edits to diagram $/,
   /^Edited scene JSON: /,
+  // What an empty Send & End delivers to the agent.
+  /^Review accepted\. No comments\.$/,
+  /^No further comments\.$/,
 ];
 
 const table = compileChromeTable(chromeViTable());

@@ -152,7 +152,7 @@ test(
       assert.equal(reopened.loads, 1, "reopening the session preserves live artifact reloads");
       assert.equal(
         evaluate(
-          'JSON.stringify(new URL(document.getElementById("artifact").src).searchParams.get("artifact_revision"))',
+          'JSON.stringify(new URL(document.getElementById("artifact").dataset.loadedUrl, location.href).searchParams.get("artifact_revision"))',
         ),
         2,
       );
@@ -509,3 +509,113 @@ test("a live reload preserves the review context Folio owns", { skip: !runBrowse
     await rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
   }
 });
+
+// Identified <details> state survives a live reload, and goes back before the scroll replay: the
+// tall section the reader opened is what makes the remembered scroll reachable at all (upstream
+// #469). Setting `open` fires the browser's own `toggle`, so the fixture observes it instead of the
+// test faking it.
+test(
+  "a live reload restores identified details before the scroll replay",
+  { skip: !runBrowserE2e, timeout: 240_000 },
+  async () => {
+    const temp = await mkdtemp(path.join(tmpdir(), "folio-details-reload-"));
+    const port = await freePort();
+    const lavishEnv = {
+      FOLIO_AXI_PORT: String(port),
+      FOLIO_AXI_STATE_DIR: path.join(temp, "state"),
+      FOLIO_AXI_NO_OPEN: "1",
+      FOLIO_AXI_HOST: "127.0.0.1",
+      FOLIO_AXI_LINK_HOST: "127.0.0.1",
+    };
+    const chromeEnv = {
+      CHROME_DEVTOOLS_AXI_SESSION: `folio-details-reload-${process.pid}`,
+      CHROME_DEVTOOLS_AXI_USER_DATA_DIR: path.join(temp, "chrome"),
+    };
+    const axi = (...args) => run("chrome-devtools-axi", args, chromeEnv);
+    function wait(ms) {
+      run("chrome-devtools-axi", ["wait", String(ms)], chromeEnv, ms + 45_000);
+    }
+    function click(pattern) {
+      const line = axi("snapshot")
+        .split("\n")
+        .find((candidate) => pattern.test(candidate));
+      assert.ok(line, `no snapshot line matching ${pattern}`);
+      axi("click", `@${line.trim().split(/\s+/)[0].replace(/^uid=/, "")}`);
+    }
+    // The sandboxed artifact cannot be read from the chrome, so the fixture renders its own state.
+    function probe() {
+      const line = axi("snapshot")
+        .split("\n")
+        .find((candidate) => candidate.includes("PROBE{"));
+      assert.ok(line, "the fixture renders its probe");
+      const raw = line.slice(line.indexOf("PROBE{") + "PROBE".length, line.lastIndexOf("}") + 1);
+      return JSON.parse(raw.replace(/\\"/g, '"'));
+    }
+    const artifact = path.join(temp, "details-reload.html");
+    async function save(tag) {
+      await writeFile(artifact, `${await readFile(artifact, "utf8")}\n<!-- ${tag} -->\n`);
+      wait(5000);
+    }
+
+    try {
+      await copyFile(path.join(fixtures, "details-reload.html"), artifact);
+      const output = run(process.execPath, ["bin/folio-axi.js", artifact, "--no-open"], lavishEnv);
+      const url = output.match(/url:\s*"([^"]+)"/)?.[1];
+      assert.ok(url, output);
+      // chrome-devtools-axi refuses to emulate before any page is selected.
+      axi("open", "about:blank");
+      axi("emulate", "--viewport", "1440x1000x1");
+      axi("open", url);
+      wait(5000);
+
+      click(/Long notes/);
+      click(/Open section/);
+      // The inner section is authored open inside a closed outer one; the reader closes it.
+      click(/Outer section/);
+      wait(500);
+      click(/Inner section/);
+      click(/Outer section/);
+      wait(500);
+      click(/button "Jump down"/);
+      wait(1200);
+      const before = probe();
+      assert.ok(before.open.notes && !before.open["open-one"] && !before.open.inner, JSON.stringify(before));
+      assert.ok(before.y >= 2500, "the reader scrolled past the collapsed page's maximum");
+
+      for (const round of [1, 2]) {
+        await save(`revision ${round}`);
+        const after = probe();
+        assert.notEqual(after.run, before.run, "the reload is a fresh document whose script ran again");
+        assert.deepEqual(after.open, { notes: true, "open-one": false, "-": false, outer: false, inner: false });
+        assert.ok(Math.abs(after.y - before.y) <= 2, `scroll restored: ${before.y} -> ${after.y}`);
+        const restored = after.toggles.filter(
+          ([id, state]) => (id === "notes" && state === "open") || (id === "open-one" && state === "closed"),
+        );
+        assert.equal(restored.length, 2, JSON.stringify(after.toggles));
+        assert.ok(
+          restored.every(([, , trusted, bubbles]) => trusted && !bubbles),
+          "the browser's own toggle, not a synthetic one",
+        );
+        assert.equal(after.fieldEvents, 0, "no synthetic change/input");
+        before.run = after.run;
+      }
+
+      // Folio keeps restoring after the reader follows an in-page link. Upstream PR 475 skips the
+      // whole replay while the artifact URL has a fragment; Folio does not carry that part.
+      click(/link "Go to tail"/);
+      wait(1200);
+      const anchored = probe();
+      assert.equal(anchored.hash, "#tail");
+      assert.ok(anchored.y > before.y, "the link moved the reader to the end of the page");
+      await save("after an in-page link");
+      const kept = probe();
+      assert.notEqual(kept.run, anchored.run);
+      assert.deepEqual(kept.open, anchored.open, "the reader's sections survive a reload after an in-page link");
+      assert.ok(Math.abs(kept.y - anchored.y) <= 2, `the reader's place survives too: ${anchored.y} -> ${kept.y}`);
+    } finally {
+      run(process.execPath, ["bin/folio-axi.js", "stop", "--port", String(port)], lavishEnv, 15_000);
+      axi("stop");
+      await rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+    }
+  },
+);

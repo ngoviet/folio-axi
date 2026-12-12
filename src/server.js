@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { open, readFile, realpath, stat } from "node:fs/promises";
 import { createServer, get as httpGet } from "node:http";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
@@ -56,6 +56,13 @@ import {
 } from "./export-bundle.js";
 import { hostRejectedShareWrite, publishedDespiteError, publishToHtmlApp } from "./html-app.js";
 import { serializeChat, serializeChatAckIds, serializeChatSync } from "./chat-messages.js";
+import {
+  DraftTooLargeError,
+  MAX_DRAFT_PROMPTS,
+  normalizeDraftSeq,
+  normalizeDraftTabId,
+  serializeDrafts,
+} from "./review-drafts.js";
 import { formatServerLogLine, serverStdioIsTimestamped } from "./server-log.js";
 import {
   CARD_FOREIGN_CONTENT_SELECTOR,
@@ -80,6 +87,8 @@ import {
   sanitizeListenHosts,
   stateId,
   stateIds,
+  withConfiguredHost,
+  withConfiguredServerSettings,
 } from "./paths.js";
 import { detectTailscale } from "./tailscale.js";
 import { artifactTreeRoot, isArtifactPathError, isHtmlPath, resolveAllowedArtifactFile } from "./artifact-path.js";
@@ -166,6 +175,10 @@ const PASSIVE_MEDIA_TYPES = new Map([
 // detached server can run for days, and an upload whose /prompts follow-up never
 // arrived would otherwise linger until the next restart.
 const ATTACHMENT_SWEEP_INTERVAL_MS = 60 * 60_000;
+// Folio: how long after startup the stale-page pass waits. A restart cuts every poll and review
+// tab off; polls reattach within about 40 seconds and a tab within seconds (a throttled background
+// tab within a minute), and only then does "nobody is on this page" mean anything.
+const STALE_OPEN_SWEEP_DELAY_MS = 2 * 60_000;
 // The reasons a caller may name for shutting this server down. Each one drives a different line
 // in the chrome's outdated banner, so an unknown value is dropped rather than passed through to
 // text the user would read as a fact.
@@ -333,7 +346,7 @@ export async function serve({
   liveEventHeartbeatMs = LIVE_EVENT_HEARTBEAT_MS,
   browserDisconnectGraceMs = resolveBrowserDisconnectGraceMs(env),
   idleTimeoutMs = resolveIdleTimeoutMs(),
-  host = bindHost(env),
+  host: hostOption,
   hosts,
   linkHost: linkHostName,
   allowedHosts,
@@ -342,18 +355,28 @@ export async function serve({
   extraListenHosts = [],
   bindRecoveryDelaysMs = BIND_RECOVERY_DELAYS_MS,
   whiteboardAssetsDir = defaultWhiteboardAssetsDir(),
+  staleOpenMs: staleOpenMsOption,
+  staleSweepDelayMs = STALE_OPEN_SWEEP_DELAY_MS,
 } = {}) {
   // Keep the transport dependency off fast metadata paths such as `--version`.
   const { WebSocket, WebSocketServer } = await import("ws");
   const extraHosts = allowedHosts ?? extraAllowedHosts(env);
-  const envHost = env.FOLIO_AXI_HOST?.trim();
+  // Folio: with no FOLIO_AXI_HOST in the environment, config.json beside the state file may name
+  // one, so a server respawned from a session that never had the variable keeps its address.
+  const hostEnv = withConfiguredHost(env, stateFile ? path.dirname(stateFile) : "");
+  // The two settings only the server reads come from the same file for the same reason
+  // (`index`, `staleOpenDays`). The variable wins, and so does an explicit `staleOpenMs` option.
+  const settingsEnv = withConfiguredServerSettings(env, stateFile ? path.dirname(stateFile) : "");
+  const staleOpenMs = staleOpenMsOption === undefined ? resolveStaleOpenMs(settingsEnv) : staleOpenMsOption;
+  const host = hostOption ?? bindHost(hostEnv);
+  const envHost = hostEnv.FOLIO_AXI_HOST?.trim();
   const autoTailscale = !envHost;
   const detect = detectTailscaleFn === undefined ? detectTailscale : detectTailscaleFn;
   const tailscale = !hosts?.length && autoTailscale && typeof detect === "function" ? await detect() : null;
   const requestedListenHosts = sanitizeListenHosts(
     hosts?.length
       ? [...hosts, ...extraListenHosts]
-      : resolveListenHosts({ host, env, tailscale, extraHosts: extraListenHosts }),
+      : resolveListenHosts({ host, env: hostEnv, tailscale, extraHosts: extraListenHosts }),
   );
   const lookupOptions = lookupHost ? { lookup: lookupHost } : {};
   /** @type {Map<string, Error>} */
@@ -366,6 +389,7 @@ export async function serve({
   const activeTailscaleNetwork = tailscaleNetworkKey(tailscale);
   const serverStateId = stateId(stateFile);
   const serverStateIds = stateIds(stateFile);
+  const serverProcessId = crypto.randomUUID();
   let tailscalePhoneReady = false;
   let tailscaleDetectionWarning = typeof tailscale?.warning === "string" ? tailscale.warning : "";
   // Requested addresses that have not bound yet, with the last error for each. Background recovery
@@ -380,6 +404,7 @@ export async function serve({
   let idleTimer = null;
   let attachmentSweepTimer = null;
   let bindRecoveryTimer = null;
+  let staleSweepTimer = null;
   const app = express();
   const store = new SessionStore(stateFile);
   // Folio: ended pages used to pile up in state.json for ever; drop the ones ended long ago.
@@ -816,8 +841,73 @@ export async function serve({
     return defaultJsonParser(req, res, next);
   });
 
-  app.get("/", (_req, res) => {
-    res.type("html").send(createLandingHtml());
+  // Folio: the root lists the review pages, so one can be found from a browser without its link.
+  // The session key is not a secret, but a list hands every page - and its send controls - to
+  // whoever can load it, so only a request made on this machine gets it unless FOLIO_AXI_INDEX=lan
+  // widens it to everything the Host allowlist admits. Anyone else keeps the plain landing page.
+  const sessionIndexMode = resolveSessionIndexMode(settingsEnv);
+
+  async function sessionIndexRows() {
+    const stamp = (session) => {
+      const value = Date.parse(session.updated_at || "");
+      return Number.isFinite(value) ? value : 0;
+    };
+    // A non-HTML path is never read back to a caller (`refuseNonHtmlArtifact`), so it is not listed.
+    const sessions = (await store.listSessions())
+      .filter(
+        (session) =>
+          session &&
+          SESSION_KEY_PATTERN.test(String(session.key)) &&
+          typeof session.file === "string" &&
+          isHtmlPath(session.file),
+      )
+      .sort((a, b) => stamp(b) - stamp(a));
+    // Capped before any file is read: each row costs one bounded read for its title.
+    const rows = await Promise.all(
+      sessions.slice(0, SESSION_INDEX_LIMIT).map(async (session) => {
+        const head = await readArtifactTitle(session.file);
+        const project = projectForFile(session.file, { agentCwd: session.agent_cwd });
+        return {
+          key: session.key,
+          title: head.title || path.basename(session.file),
+          project: project.name,
+          worktree: project.worktree,
+          path: session.file,
+          status: session.status,
+          updatedAt: session.updated_at,
+          waiting:
+            (Array.isArray(session.prompts) ? session.prompts.length : 0) +
+            (Array.isArray(session.unacked_delivery?.prompts) ? session.unacked_delivery.prompts.length : 0),
+          missing: head.missing,
+        };
+      }),
+    );
+    return { rows, total: sessions.length };
+  }
+
+  app.get("/", async (req, res, next) => {
+    try {
+      const listed =
+        sessionIndexMode === "lan" ||
+        (sessionIndexMode === "local" &&
+          isLocalIndexRequest({
+            remoteAddress: req.socket.remoteAddress,
+            host: req.headers.host,
+            headers: req.headers,
+          }));
+      if (!listed) {
+        res.type("html").send(createLandingHtml());
+        return;
+      }
+      const { rows, total } = await sessionIndexRows();
+      // The list differs by who asks and names every page: never cached, never framed, no script.
+      res.setHeader("cache-control", "no-store");
+      res.setHeader("x-frame-options", "DENY");
+      res.setHeader("content-security-policy", SESSION_INDEX_CONTENT_SECURITY_POLICY);
+      res.type("html").send(createSessionIndexHtml(rows, { total }));
+    } catch (error) {
+      next(error);
+    }
   });
 
   app.get("/health", async (req, res) => {
@@ -832,6 +922,7 @@ export async function serve({
       app: "folio-axi",
       version,
       state_id: serverStateId,
+      process_id: serverProcessId,
       state_dir: path.dirname(stateFile),
       // Where this process is listening and every address it was asked to serve (bound or still
       // retrying). The CLI uses both to find one daemon per port whatever host it was configured
@@ -1368,6 +1459,45 @@ export async function serve({
       });
       if (shouldEndSession) await shutdownIfNoLiveSessions();
     } catch (error) {
+      next(error);
+    }
+  });
+
+  // The reviewer's unsent notes, mirrored from the chrome as they change so closing the tab does
+  // not lose them (src/review-drafts.js). Same-origin guarded like /prompts: a stored draft is
+  // restored into the next tab's queue, where one click sends it as the reviewer's own words. It
+  // never emits `feedback`: a draft reaches the agent only once the reviewer sends it.
+  app.put("/api/:key/drafts", async (req, res, next) => {
+    try {
+      if (!isSameOriginRequest(req, allowedHostnames, allowAnyHostname)) {
+        res.status(403).json({ error: "cross-origin draft write rejected" });
+        return;
+      }
+      if (!normalizeDraftTabId(req.body?.tab) || !normalizeDraftSeq(req.body?.seq)) {
+        res.status(400).json({ error: "a draft write needs a tab id and a sequence number" });
+        return;
+      }
+      const result = await store.saveDrafts(req.params.key, req.body || {});
+      if (!result) {
+        res.status(404).json({ error: "session not found" });
+        return;
+      }
+      if (result.ended) {
+        res.status(409).json({ status: "ended", ended_by: result.ended_by });
+        return;
+      }
+      // Not newer than what the server holds (a reload after the clock went back): nothing was
+      // stored, and the chrome continues above the stored seq.
+      if (!result.changed) {
+        res.json({ status: "stale", seq: result.seq });
+        return;
+      }
+      res.json({ status: "saved" });
+    } catch (error) {
+      if (error instanceof DraftTooLargeError) {
+        res.status(413).json({ error: "draft too large" });
+        return;
+      }
       next(error);
     }
   });
@@ -2514,6 +2644,10 @@ export async function serve({
       clearTimeout(bindRecoveryTimer);
       bindRecoveryTimer = null;
     }
+    if (staleSweepTimer) {
+      clearTimeout(staleSweepTimer);
+      staleSweepTimer = null;
+    }
     // Only the chrome whose artifact is being reopened is reloaded: the replacement server
     // adopts that session via state.json once it binds, and the caller named it. Every other
     // open review page is told why this server went away and left alone - a forced reload of a
@@ -2642,6 +2776,34 @@ export async function serve({
     attachmentSweepTimer.unref?.();
   }
 
+  // Folio: end open pages nobody came back to (FOLIO_AXI_STALE_OPEN_DAYS). "Nobody there" is only
+  // knowable once the polls and review tabs a restart cut off have had time to reattach - at
+  // startup itself no page has anyone - so the pass runs once, a while after startup. It takes the
+  // poll ownership lock, so a poll cannot claim a page between the check and the write. It never
+  // steps the server down: a page ended here was not anyone's last act.
+  async function endStalePagesNow() {
+    try {
+      const ended = await pollOwnershipLock.runExclusive(() =>
+        store.endStaleSessions(staleOpenMs, { isBusy: (key) => activePolls.has(key) || hasLiveEventClient(key) }),
+      );
+      if (ended.length === 0) return;
+      // A review tab that attached during the pass still learns its page ended.
+      for (const session of ended) events.emit("ended", session.key, session.ended_by);
+      writeLog(
+        `[folio] ended ${ended.length} open page${ended.length === 1 ? "" : "s"} untouched for more than ${staleOpenMs / 86_400_000} days (FOLIO_AXI_STALE_OPEN_DAYS); a plain open brings one back`,
+      );
+    } catch (error) {
+      writeLog(`[folio] ending stale pages failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (staleOpenMs != null) {
+    staleSweepTimer = setTimeout(() => {
+      staleSweepTimer = null;
+      if (!shuttingDown) void endStalePagesNow();
+    }, staleSweepDelayMs);
+    staleSweepTimer.unref?.();
+  }
+
   // Arm the idle timer for a server that is spawned but never opens a session.
   refreshIdleTimer();
 
@@ -2740,6 +2902,133 @@ function wantsHtml(req) {
 
 function createLandingHtml() {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Folio</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f7f4ef;color:#25221f;font:16px/1.5 system-ui,sans-serif}.card{width:min(560px,calc(100% - 40px));padding:32px;border:1px solid #d9d0c5;border-radius:16px;background:#fffdf9;box-shadow:0 12px 40px #25221f18}h1{margin:0 0 12px;font-size:26px}p{margin:0}</style></head><body><main class="card"><h1>Folio is running</h1><p>Open the review session URL printed by your agent.</p></main></body></html>`;
+}
+
+// Folio: who gets the page list at the server root (FOLIO_AXI_INDEX). "local", the default, is a
+// request made on this machine; "lan" is every request the Host allowlist admits; `0`/`off` is
+// nobody. An unknown value stays "local": a typo must never widen who can enumerate the pages.
+export function resolveSessionIndexMode(env = process.env) {
+  const raw = String(env.FOLIO_AXI_INDEX ?? "")
+    .trim()
+    .toLowerCase();
+  if (raw === "lan") return "lan";
+  if (raw === "0" || raw === "off") return "off";
+  return "local";
+}
+
+function isLoopbackAddress(value) {
+  const address = String(value || "")
+    .toLowerCase()
+    .replace(/^::ffff:/, "");
+  if (isIP(address) === 4) return address.startsWith("127.");
+  return address === "::1";
+}
+
+// Headers a tunnel, CDN or reverse proxy adds to a request it relays. One alone is enough, since
+// each relay sends its own set and can be configured to drop the usual ones: a request carrying
+// only `CF-Connecting-IP` or only `True-Client-IP` used to get the list. Matched by shape as
+// well as by name so the next vendor's variant is caught too: any name that says "forwarded", any
+// name whose last word is "ip" (`X-Real-IP`, `True-Client-IP`, `X-Client-IP`, ...), `Via`,
+// `CDN-Loop`, `X-Original-*`, and the prefixes relays use for their own headers. Nothing a browser
+// or a CLI on this machine sends has any of these shapes.
+const RELAY_HEADER_PATTERN = /forwarded|(^|-)ip$|^(via|cdn-loop)$|^x-original-/;
+const RELAY_HEADER_PREFIXES = [
+  "cf-",
+  "cloudfront-",
+  "x-amz-cf-",
+  "x-amzn-",
+  "x-azure-",
+  "x-arr-",
+  "x-envoy-",
+  "x-appengine-",
+  "x-vercel-",
+  "x-nf-",
+  "x-akamai-",
+  "akamai-",
+  "fastly-",
+  "fly-",
+  "tailscale-",
+  "ngrok-",
+];
+
+function isRelayHeader(name) {
+  const lower = String(name).toLowerCase();
+  return RELAY_HEADER_PATTERN.test(lower) || RELAY_HEADER_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
+// A request made on this machine: the socket's own peer is loopback (a LAN client can put any name
+// in Host, and the loopback names are always allowlisted), the name it asked for is loopback, and
+// nothing says a tunnel or reverse proxy on this machine is relaying it for someone else. That
+// last part can only be as good as the relay is honest: one that rewrites Host to loopback and
+// adds no header of its own looks exactly like a local browser (docs/reference.md, Page index).
+/**
+ * @param {{ remoteAddress?: string, host?: string, headers?: Record<string, unknown> }} request
+ */
+export function isLocalIndexRequest({ remoteAddress, host, headers = {} }) {
+  if (!isLoopbackAddress(remoteAddress)) return false;
+  const hostname = hostnameFromHostHeader(host ?? "");
+  if (!hostname || !(hostname === "localhost" || isLoopbackAddress(hostname))) return false;
+  return !Object.keys(headers).some(isRelayHeader);
+}
+
+export const SESSION_INDEX_LIMIT = 50;
+const SESSION_KEY_PATTERN = /^[0-9a-f]{16}$/;
+const SESSION_INDEX_CONTENT_SECURITY_POLICY =
+  "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const ARTIFACT_TITLE_READ_BYTES = 16 * 1024;
+
+// The page's own <title>, from the first bytes of its file only. A file that is gone still has a
+// session (its chat, `folio-axi end`), so it is reported rather than dropped.
+async function readArtifactTitle(file) {
+  let handle;
+  try {
+    handle = await open(file, "r");
+    const { bytesRead, buffer } = await handle.read(
+      Buffer.alloc(ARTIFACT_TITLE_READ_BYTES),
+      0,
+      ARTIFACT_TITLE_READ_BYTES,
+      0,
+    );
+    return { title: extractArtifactHead(buffer.toString("utf8", 0, bytesRead)).title, missing: false };
+  } catch (error) {
+    return { title: "", missing: error?.code === "ENOENT" };
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+/**
+ * Every value is escaped, and a row links by relative `/session/<key>` path so it works from
+ * whichever address the list was loaded at (a stored absolute URL can name a host that is gone).
+ * @param {{ key: string, title: string, project: string, worktree?: string, path: string, status: string, updatedAt?: string, waiting?: number, missing?: boolean }[]} rows
+ * @param {{ total?: number }} [options]
+ */
+export function createSessionIndexHtml(rows, { total = rows.length } = {}) {
+  const style =
+    "body{margin:0;background:#f7f4ef;color:#25221f;font:16px/1.5 system-ui,sans-serif}main{width:min(760px,calc(100% - 32px));margin:0 auto;padding:32px 0 48px}h1{margin:0 0 4px;font-size:26px;line-height:1.25}p{max-width:60ch;margin:0 0 20px;color:#5f574e}code{padding:1px 5px;border-radius:5px;background:#efe9e1;color:#25221f;font:14px/1.5 ui-monospace,Consolas,monospace}ul{list-style:none;margin:0;padding:0;display:grid;gap:10px}a{display:grid;gap:4px;padding:14px 16px;border:1px solid #d9d0c5;border-radius:12px;background:#fffdf9;color:inherit;text-decoration:none}a:hover{border-color:#8f8475}a:focus-visible{outline:3px solid #1f5fbf;outline-offset:2px}.title{font-weight:650;overflow-wrap:anywhere}.meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;font-size:14px;color:#5f574e}.project{font-weight:600;color:#25221f;overflow-wrap:anywhere}.status{padding:1px 8px;border-radius:999px;background:#efe9e1;color:#4d463e}.status.open{background:#e3f1e7;color:#1b5e33}.status.waiting{background:#fbead0;color:#7a4300}.path{font:13px/1.5 ui-monospace,Consolas,monospace;color:#5f574e;overflow-wrap:anywhere}";
+  const items = rows.map((row) => {
+    const stamp = formatSavedAt(row.updatedAt || "");
+    const waiting = Number(row.waiting) > 0;
+    const statusClass = waiting ? "waiting" : row.status === "ended" ? "ended" : "open";
+    const status = waiting ? `${Number(row.waiting)} waiting` : row.status === "ended" ? "ended" : row.status || "open";
+    const project = row.worktree ? `${row.project} (${row.worktree})` : row.project;
+    return [
+      `<li><a href="/session/${escapeHtml(row.key)}">`,
+      `<span class="title">${escapeHtml(row.title)}</span>`,
+      `<span class="meta"><span class="project">${escapeHtml(project)}</span>`,
+      `<span class="status ${statusClass}">${escapeHtml(status)}</span>`,
+      stamp ? `<time datetime="${escapeHtml(new Date(row.updatedAt).toISOString())}">${escapeHtml(stamp)}</time>` : "",
+      row.missing ? `<span>file missing</span>` : "",
+      `</span><span class="path">${escapeHtml(row.path)}</span></a></li>`,
+    ].join("");
+  });
+  const lede =
+    rows.length === 0
+      ? `No review pages yet. Run <code>folio-axi &lt;html-file&gt;</code> to open one.`
+      : total > rows.length
+        ? `The ${rows.length} most recent of ${total} review pages on this machine. Run <code>folio-axi --all</code> in a project folder to list every open page of that project.`
+        : `${rows.length} review page${rows.length === 1 ? "" : "s"} on this machine, most recent first.`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Folio</title><style>${style}</style></head><body><main><h1>Folio is running</h1><p>${lede}</p>${rows.length ? `<ul>${items.join("")}</ul>` : ""}</main></body></html>`;
 }
 
 function createDeniedHtml({ title, message, workingUrl }) {
@@ -2886,6 +3175,19 @@ function endedSessionRetentionMs(env = process.env) {
   const days = Number(env.FOLIO_AXI_ENDED_RETENTION_DAYS);
   const value = Number.isFinite(days) && days > 0 ? days : DEFAULT_ENDED_SESSION_RETENTION_DAYS;
   return value * 24 * 60 * 60 * 1000;
+}
+
+const DEFAULT_STALE_OPEN_DAYS = 14;
+
+// Folio: how long an open page may sit untouched, with nothing waiting and nobody there, before
+// the server ends it (FOLIO_AXI_STALE_OPEN_DAYS). Parsed like the other limits: unset falls back
+// to the default, only `0`/`off` disables it, and a non-positive or unparseable value falls back.
+export function resolveStaleOpenMs(env = process.env) {
+  const raw = String(env.FOLIO_AXI_STALE_OPEN_DAYS ?? "").trim();
+  if (raw === "") return DEFAULT_STALE_OPEN_DAYS * 24 * 60 * 60 * 1000;
+  if (raw === "0" || raw.toLowerCase() === "off") return null;
+  const days = Number(raw);
+  return (Number.isFinite(days) && days > 0 ? days : DEFAULT_STALE_OPEN_DAYS) * 24 * 60 * 60 * 1000;
 }
 
 function hasPresentOriginOrReferer(req) {
@@ -3281,8 +3583,11 @@ export function extractArtifactHead(html) {
     faviconTag = `<link rel="icon" href="${safeHref}">`;
   }
   let title = "";
-  const titleMatch = head.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  if (titleMatch) title = titleMatch[1].replace(/\s+/g, " ").trim();
+  // A comment may mention <title> (templates do), and script/style text is raw, so a "<!--" there is
+  // no comment. Skip complete comments and whole script/style elements; the first <title> left wins.
+  const titleScan = /<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>|<title[^>]*>([\s\S]*?)<\/title>/gi;
+  const titleMatch = [...head.matchAll(titleScan)].find((match) => match[2] !== undefined);
+  if (titleMatch) title = titleMatch[2].replace(/\s+/g, " ").trim();
   return { faviconTag, title };
 }
 
@@ -3405,6 +3710,10 @@ export function createChromeHtml(
     initialChatAckIds: serializeChatAckIds(session.chat_ack_ids),
     initialChatRevision:
       Number.isSafeInteger(session.chat_revision) && session.chat_revision >= 0 ? session.chat_revision : 0,
+    // Unsent notes other tabs left behind, so a reopened link restores them instead of starting
+    // from an empty queue (src/review-drafts.js). An ended page shows them read-only.
+    initialDrafts: serializeDrafts(session),
+    draftMaxPrompts: MAX_DRAFT_PROMPTS,
     // Bootstrapping the inbox from the server is what makes it survive a browser refresh or a
     // reconnect: the chrome never owns warning state, it only renders it.
     initialLayoutWarnings: serializeLayoutWarnings(session.layout_warnings),
@@ -3443,9 +3752,9 @@ ${faviconTag}
 <body class="${bodyClass}">
 <div class="bar"><div class="brand"><span class="brand-mark">Folio</span><span class="brand-support">Editor</span></div><button class="project-label" id="projectLabel" type="button" aria-controls="pageInfo" aria-expanded="true" title="${escapeHtml(project.path)}">${chromeIcons.file}<span class="project-name">${escapeHtml(project.name)}</span>${project.worktree ? `<span class="project-worktree">${escapeHtml(project.worktree)}</span>` : pageInfo.branch ? `<span class="project-branch">${escapeHtml(pageInfo.branch)}</span>` : ""}</button><div class="spacer" aria-hidden="true"></div><div class="warnings-wrap" id="warningsWrap" hidden><button class="warnings-button" id="warningsButton" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="warningsDrawer">${chromeIcons.warning}<span class="warnings-count" id="warningsCount">0</span></button><div class="menu warnings-drawer" id="warningsDrawer" role="dialog" aria-labelledby="warningsTitle" aria-describedby="warningsSummary" hidden><div class="warnings-head"><h2 class="warnings-title" id="warningsTitle">Layout issues</h2><p class="warnings-summary" id="warningsSummary"></p></div><div class="warnings-toolbar"><label class="warnings-selectall"><input type="checkbox" id="warningsSelectAll"><span>Select all</span></label><span class="warnings-selected" id="warningsSelected" role="status" aria-live="polite"></span></div><div class="warnings-list" id="warningsList"></div><div class="warnings-foot"><p class="warnings-note">Queueing sends a repair request with your next feedback. An issue is marked resolved only after a newer artifact load and a complete check at the same viewport no longer finds it.</p><button class="button" id="warningsQueueButton" type="button" disabled>Queue selected fixes</button></div></div></div><div class="revisions-wrap" id="revisionsWrap" hidden><button class="revisions-button" id="revisionsButton" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="revisionsDrawer"><span class="revisions-button-text">Revisions</span><span class="revisions-count" id="revisionsCount">0</span></button><div class="menu revisions-drawer" id="revisionsDrawer" role="dialog" aria-labelledby="revisionsTitle" aria-describedby="revisionsSummary" hidden><div class="revisions-head"><h2 class="revisions-title" id="revisionsTitle">Revisions</h2><p class="revisions-summary" id="revisionsSummary"></p></div><div class="revisions-list" id="revisionsList"></div><div class="revisions-foot"><p class="revisions-note">The agent declares these in the artifact itself. Reveal flashes the next block it marked for that revision; nothing about the page is restyled, so the saved file still looks the way it does here.</p></div></div></div><button class="annotate-switch" id="annotation" type="button" aria-pressed="true" title="${escapeHtml(modeToggleHint)}"><span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span><span>Annotate</span></button><button class="sidebar-toggle" id="sidebarToggle" type="button" aria-controls="panel" aria-expanded="true" aria-label="Hide conversation" title="Hide conversation">${chromeIcons.sidebar}<span class="sidebar-toggle-count" id="sidebarToggleCount" aria-hidden="true" hidden></span></button><div class="more-wrap" id="moreWrap"><button class="more-button" id="moreButton" type="button" title="More" aria-haspopup="menu" aria-expanded="false">${chromeIcons.more}</button><div class="menu more-menu" id="moreMenu" hidden><div class="menu-head"><div class="menu-label">Editing</div><button class="menu-file" id="copyPath" type="button" title="${escapeHtml(session.file)}">${chromeIcons.file}<span class="menu-file-text"><span class="path-head">${escapeHtml(pathHead)}</span><span class="path-tail">${escapeHtml(pathTail)}</span></span><span class="copy-hint" id="copyHint"><span class="icon-copy">${chromeIcons.copy}</span><span class="icon-check">${chromeIcons.check}</span><span id="copyHintText">Copy</span></span></button></div><div class="menu-rule"></div><button class="menu-item" id="reloadArtifact" type="button">${chromeIcons.refresh}<span>Reload artifact</span></button><button class="menu-item" id="copySnapshot" type="button">${chromeIcons.camera}<span>Copy DOM snapshot</span></button><button class="menu-item" id="exportArtifact" type="button">${chromeIcons.download}<span>Export standalone HTML</span></button><button class="menu-item" id="shareArtifact" type="button">${chromeIcons.globe}<span>Publish link</span></button><button class="menu-item" id="languageToggle" type="button">${chromeIcons.languages}<span class="language-option" data-language-option="en" lang="en">English</span><span class="language-option" data-language-option="vi" lang="vi">Tiếng Việt</span></button><div class="menu-rule"></div><button class="menu-item danger" id="end" type="button">${chromeIcons.exit}<span>End session</span></button></div></div></div>
 ${pageInfoStrip(project, pageInfo)}
-<div class="layout"><div class="frame"><iframe id="artifact" sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads" data-artifact-src="/artifact/${session.key}/index.html" title="Page under review"></iframe><div class="artifact-silent" id="artifactSilentNotice" role="alert" hidden><div class="artifact-silent-title">Folio could not show this artifact.</div><p class="artifact-silent-copy" id="artifactSilentCopy"></p><code class="artifact-silent-url" id="artifactSilentUrl"></code><div class="artifact-silent-actions"><button class="button" id="artifactSilentCopyLink" type="button">Copy link</button><button class="button" id="artifactSilentDismiss" type="button">Show anyway</button></div></div></div><div class="panel-scrim" id="panelScrim"></div><aside class="panel" id="panel"><div class="panel-head" id="panelHead"><span class="panel-handle" aria-hidden="true"></span><div class="panel-head-row"><h2>Conversation</h2><span class="panel-summary" id="panelSummary" role="status" aria-live="polite"></span><button class="panel-toggle" id="panelToggle" type="button" aria-expanded="false" aria-controls="panel" aria-label="Show conversation">${chromeIcons.chevronUp}</button></div></div><div class="panel-scroll" id="panelScroll"><div class="chat" id="chatLog"></div><div class="chat chat-queued" id="queuedLog"></div></div><div class="composer" id="chatComposer"><div class="presence-banner handoff-banner" id="handoffBanner" hidden><span>This review is open in another Folio tab. Unsent answers stay in the tab or window where you entered them; taking over in another window does not bring them along.</span><button class="handoff-takeover" id="handoffTakeover" type="button">Take over here</button></div><div class="presence-banner handoff-banner" id="outdatedBanner" hidden><span id="outdatedText">The Folio server this page was connected to is no longer running. Reloading will work once it is running again.</span><span class="outdated-actions"><button class="handoff-takeover" id="outdatedReload" type="button">Check and reload</button><button class="handoff-takeover" id="outdatedDismiss" type="button">Dismiss</button></span></div><div class="presence-banner handoff-banner" id="presenceBanner" hidden><span id="presenceText" role="status">The agent session is not waiting on this page right now. What you send is saved and reaches it the next time it is active.</span><button class="handoff-takeover" id="copyAnswers" type="button" hidden>Copy my answers</button></div><textarea id="chatInput" placeholder="Write a message for the agent..."></textarea><div class="chat-attachments" id="chatAttachments"></div><div class="chat-attachment-toolbar"><button class="chat-attach" id="chatAttach" type="button">Attach images</button><input id="chatAttachInput" type="file" accept="${escapeHtml(acceptedMime.join(","))}" multiple hidden><span class="chat-attachment-notice" id="chatAttachmentNotice" role="status"></span></div><div class="queued-hint" id="queuedHint" role="status" hidden>Not sent yet. Click Send to Agent to deliver it.</div><div class="send-hint" id="sendHint" hidden>Nothing queued in this tab. Unsent answers stay in the tab or window where you entered them; taking over in another window does not bring them along.</div><div class="actions" id="sendActions"><button class="button button-danger" id="sendAndEnd" type="button">${chromeIcons.exit}<span>Send &amp; End</span></button><button class="button" id="send">Send to Agent</button></div></div></aside></div>
+<div class="layout"><div class="frame"><iframe id="artifact" sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads" data-artifact-src="/artifact/${session.key}/index.html" title="Page under review"></iframe><div class="artifact-silent" id="artifactSilentNotice" role="alert" hidden><div class="artifact-silent-title">Folio could not show this artifact.</div><p class="artifact-silent-copy" id="artifactSilentCopy"></p><code class="artifact-silent-url" id="artifactSilentUrl"></code><div class="artifact-silent-actions"><button class="button" id="artifactSilentCopyLink" type="button">Copy link</button><button class="button" id="artifactSilentDismiss" type="button">Show anyway</button></div></div></div><div class="panel-scrim" id="panelScrim"></div><aside class="panel" id="panel"><div class="panel-head" id="panelHead"><span class="panel-handle" aria-hidden="true"></span><div class="panel-head-row"><h2>Conversation</h2><span class="panel-summary" id="panelSummary" role="status" aria-live="polite"></span><button class="panel-toggle" id="panelToggle" type="button" aria-expanded="false" aria-controls="panel" aria-label="Show conversation">${chromeIcons.chevronUp}</button></div></div><div class="panel-scroll" id="panelScroll"><div class="chat" id="chatLog"></div><div class="chat chat-queued" id="queuedLog"></div></div><div class="composer" id="chatComposer"><div class="presence-banner handoff-banner" id="handoffBanner" hidden><span>This review is open in another Folio tab. Unsent notes are saved with this review, so opening it again in a new tab, window or device brings them back.</span><button class="handoff-takeover" id="handoffTakeover" type="button">Take over here</button></div><div class="presence-banner handoff-banner" id="outdatedBanner" hidden><span id="outdatedText">The Folio server this page was connected to is no longer running. Reloading will work once it is running again.</span><span class="outdated-actions"><button class="handoff-takeover" id="outdatedReload" type="button">Check and reload</button><button class="handoff-takeover" id="outdatedDismiss" type="button">Dismiss</button></span></div><div class="presence-banner" id="draftSaveBanner" role="status" hidden>Your latest unsent notes are only in this tab: Folio could not save them with this review, so closing this tab would lose them. Folio tries again on your next change and when it reconnects.</div><div class="presence-banner handoff-banner" id="presenceBanner" hidden><span id="presenceText" role="status">The agent session is not waiting on this page right now. What you send is saved and reaches it the next time it is active.</span><button class="handoff-takeover" id="copyAnswers" type="button" hidden>Copy my answers</button></div><textarea id="chatInput" placeholder="Write a message for the agent..."></textarea><div class="chat-attachments" id="chatAttachments"></div><div class="chat-attachment-toolbar"><button class="chat-attach" id="chatAttach" type="button">Attach images</button><input id="chatAttachInput" type="file" accept="${escapeHtml(acceptedMime.join(","))}" multiple hidden><span class="chat-attachment-notice" id="chatAttachmentNotice" role="status"></span></div><div class="queued-hint" id="queuedHint" role="status" hidden>Not sent yet. Click Send to Agent to deliver it.</div><div class="send-hint" id="sendHint" hidden>Nothing queued in this tab. Unsent notes are saved with this review, so opening it again in a new tab, window or device brings them back.</div><div class="actions" id="sendActions"><button class="button button-danger" id="sendAndEnd" type="button">${chromeIcons.exit}<span>Send &amp; End</span></button><button class="button" id="send">Send to Agent</button></div></div></aside></div>
 <div class="share-overlay" id="shareDialog" role="dialog" aria-modal="true" aria-labelledby="shareTitleText" hidden><form class="share-card" id="shareForm"><div class="share-head"><div><div class="share-kicker">Publish to <a class="share-link" href="https://ht-ml.app" target="_blank" rel="noopener noreferrer">ht-ml.app</a></div><h2 id="shareTitleText">Publish artifact</h2></div><button class="share-close" id="shareClose" type="button" aria-label="Close publish dialog"><svg width="14" height="14" viewBox="0 0 10 10" fill="none" aria-hidden="true" focusable="false"><path d="M1 1L9 9M9 1L1 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button></div><p class="share-note">ht-ml.app is a separate, third-party hosting service, not part of Folio. Publishing sends this artifact to its servers.</p><p class="share-copy">This uploads this artifact to ht-ml.app with local assets inlined. Without a password, the page is PUBLIC and anyone with the link can open it. With a password, the page is PRIVATE and viewers must supply the password to view.</p><p class="share-note">Do not publish secrets. The Folio annotation SDK is not included.</p><div class="share-grid"><label class="share-check"><input id="shareGenerate" type="checkbox"><span>Generate a password (makes this page private)</span></label><label>Password (optional)<input id="sharePassword" name="password" type="password" autocomplete="new-password" placeholder="Leave blank for a public page"></label></div><div class="share-status" id="shareStatus" role="status"></div><div class="share-result" id="shareResult" hidden><label id="shareUrlResult">Share URL<div class="share-copy-row"><input id="shareUrl" readonly><button class="share-copy-btn" id="copyShareUrl" type="button">Copy URL</button></div></label><label id="sharePasswordResult" hidden>Password (shared secret)<div class="share-copy-row"><input id="sharePasswordOut" readonly><button class="share-copy-btn" id="copySharePassword" type="button">Copy password</button></div></label><label id="shareSiteIdResult" hidden>Site ID<div class="share-copy-row"><input id="shareSiteId" readonly><button class="share-copy-btn" id="copyShareSiteId" type="button">Copy site ID</button></div></label><label id="shareUpdateKeyResult">Update key (secret)<div class="share-copy-row"><input id="shareUpdateKey" readonly><button class="share-copy-btn" id="copyUpdateKey" type="button">Copy key</button></div></label><p class="share-note" id="shareUpdateKeyNote">Keep the update key private. ht-ml.app returns it once and it is the only way to update this page later; the service has no delete. Republish this page&#39;s HTML with <code>folio-axi share &lt;file&gt; --site &lt;site id&gt; --update-key &lt;key&gt;</code>, and add <code>--private</code> to also lock it behind a new generated password.</p></div><div class="share-actions"><button class="share-cancel" id="shareCancel" type="button">Cancel</button><button class="button" id="sharePublish" type="submit">Publish</button></div></form></div>
-<div class="ended-overlay layout-gate-overlay" id="layoutGateOverlay"${layoutGateHidden}><div class="ended-card"><div class="ended-title" id="layoutGateTitle">Checking layout.<br>One moment.</div><p class="ended-copy" id="layoutGateCopy">Folio is waiting for fonts and final geometry before revealing this artifact.</p><button class="button ended-action" id="layoutGateAction" type="button">Show anyway</button><button class="button ended-action layout-gate-bypass" id="layoutGateBypass" type="button" hidden>Show anyway</button></div></div>
+<div class="ended-overlay layout-gate-overlay" id="layoutGateOverlay"${layoutGateHidden}><div class="ended-card"><div class="ended-title" id="layoutGateTitle">Checking layout.<br>One moment.</div><p class="ended-copy" id="layoutGateCopy">Folio is waiting for this artifact's fonts and first paint.</p><button class="button ended-action" id="layoutGateAction" type="button">Show anyway</button><button class="button ended-action layout-gate-bypass" id="layoutGateBypass" type="button" hidden>Show anyway</button></div></div>
 <div class="ended-overlay" id="endedOverlay" hidden><div class="ended-card"><div class="ended-title">Session ended.<br>Return to your agent to continue.</div><p class="ended-copy">${escapeHtml(session.file)}</p><p class="ended-note" id="endedNote" role="status" hidden></p><button class="button ended-action" id="endedCopyAnswers" type="button" hidden>Copy my answers</button><div class="ended-reply" id="endedReply" hidden><div class="ended-reply-label">Last reply from the agent</div><div class="ended-reply-body" id="endedReplyBody" tabindex="0" role="group" aria-label="Last reply from the agent"></div></div></div></div>
 <div class="whiteboard-overlay" id="whiteboardOverlay" hidden><div class="whiteboard-shell"><div class="whiteboard-error" id="whiteboardError" hidden></div><button class="whiteboard-close" id="whiteboardClose" type="button" aria-label="Close whiteboard"><svg width="14" height="14" viewBox="0 0 10 10" fill="none" aria-hidden="true" focusable="false"><path d="M1 1L9 9M9 1L1 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button><iframe id="whiteboardFrame" title="Excalidraw whiteboard" sandbox="allow-scripts allow-popups"></iframe></div></div>
 <script id="lavish-session" type="application/json">${sessionJson}</script>
