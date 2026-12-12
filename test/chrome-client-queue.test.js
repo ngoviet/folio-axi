@@ -6,8 +6,6 @@ import vm from "node:vm";
 import { chatEntryForPrompt } from "../src/chat-messages.js";
 import { createChromeHtml } from "../src/server.js";
 
-const sourceUrl = new URL("../src/chrome-client.js", import.meta.url);
-
 // The ids the served chrome page actually declares. The client reaches for these by id, so a page
 // that stopped declaring one would leave the corresponding feature silently dead behind an
 // `if (element)` guard - a harness that invents an element for any id would never notice.
@@ -6339,16 +6337,11 @@ test("the ending sentence is chosen again on each empty Send & End", async () =>
   ]);
 });
 
-// The agent reads these sentences, so the rule the CLI gives it has to name the exact words.
-test("the Send & End rule for agents names both sentences an empty Send & End can deliver", async () => {
+// The sentences delivered by Send & End are asserted by the behavioral tests above. The public
+// CLI guidance must describe both using the same independent user-facing contract.
+test("CLI guidance names both possible empty Send & End sentences", async () => {
   const { POLL_SEND_AND_END_RULE } = await import("../src/cli.js");
-  const source = await readFile(sourceUrl, "utf8");
-  const sentences = ["ACCEPT_REVIEW_PROMPT", "NO_FURTHER_COMMENTS_PROMPT"].map((name) => {
-    const match = source.match(new RegExp(`const ${name} = "([^"]+)";`));
-    assert.ok(match, `${name} is a string constant in chrome-client.js`);
-    return match[1];
-  });
-  assert.deepEqual(sentences, ["Review accepted. No comments.", "No further comments."]);
+  const sentences = ["Review accepted. No comments.", "No further comments."];
   for (const sentence of sentences) assert.ok(POLL_SEND_AND_END_RULE.includes(`"${sentence}"`), sentence);
 });
 
