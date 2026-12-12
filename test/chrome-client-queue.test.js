@@ -6418,6 +6418,49 @@ test("an empty Send & End ends at once when the page queued what was picked", as
   assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["Review accepted. No comments."] }]);
 });
 
+// Folio: the new document restores picked answers without events, so the chrome has to tell it they
+// are still unqueued - otherwise a Queue press on the page could not clear the warning.
+test("a reload tells the new page that what was picked is still unqueued", async () => {
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html" });
+  await flushPromises();
+  const field = { key: "q|a|radio|1", index: 0, question: "q", type: "radio", value: "1", checked: true };
+  reportPageWork(chrome, { fields: [field], unqueued: true });
+
+  await loadNextArtifactRevision(chrome);
+
+  const restore = chrome.postedToFrame
+    .filter((message) => message.type === "lavish:restoreReviewState" && message.state.fields)
+    .at(-1);
+  assert.equal(restore.state.unqueued, true);
+});
+
+// A text-range card is not restored, so after a reload there is nothing left to warn about.
+test("a card left behind by a reload no longer holds back an empty Send & End", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({
+    artifactSrc: "/artifact/abc/index.html",
+    fetchImpl: transcriptFetch(posts),
+  });
+  await flushPromises();
+  reportPageWork(chrome, { held: true });
+  await loadNextArtifactRevision(chrome);
+
+  chrome.element("sendAndEnd").click();
+  const request = chrome.postedToFrame.filter((message) => message.type === "lavish:requestSnapshot").at(-1);
+  assert.ok(request, "no warning: the ending goes straight to sending");
+  // With an artifact URL the chrome only takes messages stamped with the current load's token.
+  chrome.sendFrameMessage({
+    artifact_load_token: chrome.artifactLoadToken(),
+    type: "lavish:snapshot",
+    snapshot: "",
+    snapshot_request_id: request.snapshot_request_id,
+  });
+  await flushPromises();
+  await flushPromises();
+
+  assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["Review accepted. No comments."] }]);
+});
+
 // Folio: the synthesized acceptance is an ordinary undelivered note, so the ended card says the
 // agent has not read it yet and offers it to copy, exactly as it would for typed feedback.
 test("an empty Send & End leaves the acceptance on the ended card as unread feedback", async () => {

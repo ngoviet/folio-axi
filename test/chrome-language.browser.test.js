@@ -203,7 +203,7 @@ test(
       evaluate('() => { noteAgentReply("Done"); return "ok"; }');
       wait(200);
       assert.equal(evaluate('() => document.getElementById("panelSummary").textContent'), "Done");
-      assert.equal(evaluate("() => document.title"), "Published. Notes · Folio");
+      assert.match(evaluate("() => document.title"), /^Published\. Notes · .+ · Folio$/);
     } finally {
       run(process.execPath, ["bin/folio-axi.js", "stop", "--port", String(port)], folioEnv, 15_000);
       run("chrome-devtools-axi", ["stop"], chromeEnv);

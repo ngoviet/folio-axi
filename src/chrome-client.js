@@ -449,6 +449,8 @@ function artifactFrameSrcForLoad(load) {
 function navigateArtifactFrame(url) {
   artifactFrameLoaded = false;
   revealHeldForReplay = false;
+  // The document being left takes its card with it; a card that comes back is reported as `card`.
+  if (lastReviewState) lastReviewState.held = false;
   // `src` stays at the first load's URL, so the URL actually loaded is kept here (tests, debugging).
   frame.dataset.loadedUrl = url;
   if (frame.src && frame.contentWindow) {
@@ -5513,12 +5515,13 @@ frame.addEventListener("load", () => {
   postToFrame({ type: "lavish:setAnnotationMode", enabled: annotation && !ended });
   // Disclosures set scrollable height; restore the viewport-positioned card after scrolling. The
   // details message goes out on every load: it is what lets the SDK start reporting disclosures.
-  const { details, card, fields } = lastReviewState || {};
+  const { details, card, fields, unqueued } = lastReviewState || {};
   postToFrame({ type: "lavish:restoreReviewState", state: { details: Array.isArray(details) ? details : [] } });
   // Replay the pre-reload scroll position so hot reloads don't jump the artifact to the top.
   postToFrame({ type: "lavish:restoreScroll", x: lastScroll.x, y: lastScroll.y });
   if (card || (Array.isArray(fields) && fields.length)) {
-    postToFrame({ type: "lavish:restoreReviewState", state: { card, fields } });
+    const state = { card, fields, ...(unqueued ? { unqueued } : {}) };
+    postToFrame({ type: "lavish:restoreReviewState", state });
   }
   postQueuedAnchors(true);
   postQueuedQuestions(true);
