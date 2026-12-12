@@ -6,6 +6,8 @@ import vm from "node:vm";
 import { chatEntryForPrompt } from "../src/chat-messages.js";
 import { createChromeHtml } from "../src/server.js";
 
+const sourceUrl = new URL("../src/chrome-client.js", import.meta.url);
+
 // The ids the served chrome page actually declares. The client reaches for these by id, so a page
 // that stopped declaring one would leave the corresponding feature silently dead behind an
 // `if (element)` guard - a harness that invents an element for any id would never notice.

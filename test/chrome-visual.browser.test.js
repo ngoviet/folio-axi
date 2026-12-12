@@ -131,7 +131,7 @@ test(
       assert.equal(reading.outlineWidth, "2px");
       assert.ok(reading.targetHeight >= 44, `phone target is at least 44px: ${JSON.stringify(reading)}`);
 
-      evaluate('() => { document.getElementById("sidebarToggle").click(); return "ok"; }');
+      evaluate('() => { document.getElementById("panelToggle").click(); return "ok"; }');
       const sheetState = evaluate(`() => JSON.stringify({
         sheetOpen: document.body.classList.contains("sheet-open"),
         readingDisplay: getComputedStyle(document.getElementById("endedOverlay")).display,
