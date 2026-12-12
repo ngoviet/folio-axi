@@ -70,6 +70,20 @@ function normalizeReviewState(value) {
   return card ? { card } : null;
 }
 
+// Attachment ids named by queued notes in any stored draft. An unsent note is the only owner of
+// its image, so the sweeper has to see it until the note is sent or leaves every draft.
+export function draftAttachmentIds(session) {
+  const ids = [];
+  for (const record of Object.values(storedDrafts(session))) {
+    for (const prompt of Array.isArray(record?.queue) ? record.queue : []) {
+      for (const attachment of Array.isArray(prompt?.attachments) ? prompt.attachments : []) {
+        if (typeof attachment?.id === "string" && attachment.id) ids.push(attachment.id);
+      }
+    }
+  }
+  return ids;
+}
+
 function acknowledgedIdSet(session) {
   const ids = new Set();
   for (const entry of Array.isArray(session?.chat) ? session.chat : []) {

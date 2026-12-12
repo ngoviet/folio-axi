@@ -30,7 +30,13 @@ import {
   unstampDelivery,
 } from "./chat-messages.js";
 import { normalizeMermaidNodeTarget } from "./mermaid-node.js";
-import { applyDraftWrite, hasServableDrafts, pruneSentDrafts, storedDraftSeq } from "./review-drafts.js";
+import {
+  applyDraftWrite,
+  draftAttachmentIds,
+  hasServableDrafts,
+  pruneSentDrafts,
+  storedDraftSeq,
+} from "./review-drafts.js";
 import { EXCALIDRAW_SCENE_TARGET_TYPE, normalizeExcalidrawSceneTarget } from "./whiteboard-core.js";
 
 export const LAYOUT_WARNINGS_TARGET_TYPE = "layout-warnings";
@@ -986,7 +992,8 @@ export class SessionStore {
   // calls it from inside `runExclusive`, so self-locking would deadlock; running it
   // there keeps its snapshot atomic with the subsequent disk delete.
   // Every attachment the sweeper must not touch: those still queued on a pending
-  // prompt, plus those handed to the agent within the delivery grace window.
+  // prompt or on a note the reviewer has not sent yet (Folio's server drafts), plus
+  // those handed to the agent within the delivery grace window.
   async referencedAttachmentIds({ now = Date.now() } = {}) {
     const state = await this.readState();
     const referenced = new Set();
@@ -996,6 +1003,7 @@ export class SessionStore {
           if (attachment && attachment.id) referenced.add(`${session.key}/${attachment.id}`);
         }
       }
+      for (const id of draftAttachmentIds(session)) referenced.add(`${session.key}/${id}`);
       for (const delivered of session.delivered_attachments || []) {
         if (!delivered || !delivered.id) continue;
         if (now - Number(delivered.at) <= ATTACHMENT_DELIVERY_GRACE_MS) {

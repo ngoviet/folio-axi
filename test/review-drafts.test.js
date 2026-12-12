@@ -416,3 +416,23 @@ test("drafts of an ended page go when its record is pruned", async () => {
     assert.equal(await storedSession(stateFile, key), undefined);
   });
 });
+
+// An image pasted into a note that was queued but not sent has no other owner: without this the
+// sweeper reaps it after the TTL, and the later send is refused as a whole, image-free notes too.
+test("an image on an unsent note stays referenced until the note leaves every draft", async () => {
+  await withStore(async ({ store, key }) => {
+    const withImage = { ...note("p1"), attachments: [{ id: "abc.png" }] };
+    await store.saveDrafts(key, { tab: "tabA", seq: 1, queue: [withImage, note("p2")] });
+    assert.deepEqual([...(await store.referencedAttachmentIds())], [`${key}/abc.png`]);
+
+    // A page that ended keeps its drafts, so it keeps their images until the record is pruned.
+    await store.endSession(key, "agent");
+    assert.deepEqual([...(await store.referencedAttachmentIds())], [`${key}/abc.png`]);
+  });
+  await withStore(async ({ store, key }) => {
+    const withImage = { ...note("p1"), attachments: [{ id: "abc.png" }] };
+    await store.saveDrafts(key, { tab: "tabA", seq: 1, queue: [withImage] });
+    await store.saveDrafts(key, { tab: "tabA", seq: 2, queue: [] });
+    assert.deepEqual([...(await store.referencedAttachmentIds())], []);
+  });
+});
