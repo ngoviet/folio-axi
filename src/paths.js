@@ -66,16 +66,21 @@ function readConfigFile(dir) {
   }
 }
 
-// Folio: the two settings only the server reads have the weakness `withConfiguredHost` fixes for
-// the address. A server respawned by a waiting poll runs with that poll's environment, so
-// FOLIO_AXI_INDEX and FOLIO_AXI_STALE_OPEN_DAYS set only in some sessions' environments were lost
-// with the restart, and the page list or the stale-page sweep went back to its default.
-// `config.json` may name them as `index` and `staleOpenDays`. A value from the file is handed on
+// Folio: the settings only the server reads have the weakness `withConfiguredHost` fixes for the
+// address. A server respawned by a waiting poll runs with that poll's environment, so variables set
+// only in some sessions' environments were lost with the restart: the page list and the stale-page
+// sweep went back to their defaults, and a LAN reviewer's host name was answered with 403.
+// `config.json` may name them by the keys below. A value from the file is handed on
 // as the text the variable would hold (a JSON number is as natural as a string for a day count),
 // so it is parsed by the same resolver, with the same fallback for a value that means nothing.
 // A non-blank variable wins, typo included: a typo never falls through to a file that could
 // widen who lists the pages. Anything that is not a string or a finite number is not a setting.
-const SERVER_SETTINGS_IN_CONFIG_FILE = { index: "FOLIO_AXI_INDEX", staleOpenDays: "FOLIO_AXI_STALE_OPEN_DAYS" };
+const SERVER_SETTINGS_IN_CONFIG_FILE = {
+  index: "FOLIO_AXI_INDEX",
+  staleOpenDays: "FOLIO_AXI_STALE_OPEN_DAYS",
+  linkHost: "FOLIO_AXI_LINK_HOST",
+  allowedHosts: "FOLIO_AXI_ALLOWED_HOSTS",
+};
 
 /**
  * @param {NodeJS.ProcessEnv} env

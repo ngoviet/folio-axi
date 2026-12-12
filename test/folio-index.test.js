@@ -508,3 +508,27 @@ test("a page whose title cannot be read is listed by its file name", async () =>
     assert.match(response.body, new RegExp(`href="/session/${key}"[^>]*>\\s*<span class="title">no-title\\.html<`));
   });
 });
+
+// The same restart problem for the names a LAN reviewer uses: a server respawned by a session
+// without them answered the old link name with 403 and printed a different host.
+test("linkHost and allowedHosts in config.json survive a server started without the variables", async () => {
+  const seed = configFile(JSON.stringify({ linkHost: "folio.test", allowedHosts: "pc.test pc.test.local" }));
+  await withServer({ seed }, async ({ dir, port }) => {
+    const file = path.join(dir, "page.html");
+    await writeFile(file, "<!doctype html><title>Names</title><p>a</p>");
+    assert.equal(new URL((await openPage(port, file)).url).hostname, "folio.test");
+    for (const name of ["folio.test", "pc.test", "pc.test.local"]) {
+      assert.equal((await get("127.0.0.1", port, { host: `${name}:${port}` })).status, 200, name);
+    }
+    assert.equal((await get("127.0.0.1", port, { host: `other.test:${port}` })).status, 403);
+  });
+
+  // The environment wins, key by key.
+  const env = { FOLIO_AXI_LINK_HOST: "env.test", FOLIO_AXI_ALLOWED_HOSTS: "env-only.test" };
+  await withServer({ seed, env }, async ({ dir, port }) => {
+    const file = path.join(dir, "page.html");
+    await writeFile(file, "<!doctype html><title>Names</title><p>a</p>");
+    assert.equal(new URL((await openPage(port, file)).url).hostname, "env.test");
+    assert.equal((await get("127.0.0.1", port, { host: `pc.test:${port}` })).status, 403);
+  });
+});

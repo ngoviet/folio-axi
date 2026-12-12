@@ -79,7 +79,7 @@ To defend against DNS rebinding, the server answers only `Host` headers it knows
 | `FOLIO_AXI_STALE_OPEN_DAYS`              | 14                    | End an open page untouched this long, with nothing waiting and nobody on it; `0`/`off` disables.                   |
 | `FOLIO_AXI_DIAGNOSTIC_VIEWPORTS`         | all                   | Viewport classes the layout inbox tracks.                                                                          |
 
-`config.json` in the state directory can hold three of these as `host`, `index` and `staleOpenDays` (`FOLIO_AXI_HOST`, `FOLIO_AXI_INDEX`, `FOLIO_AXI_STALE_OPEN_DAYS`), so a server that another session restarts keeps them. The variable wins when both are set.
+`config.json` in the state directory can hold five of these as `host`, `linkHost`, `allowedHosts`, `index` and `staleOpenDays` (`FOLIO_AXI_HOST`, `FOLIO_AXI_LINK_HOST`, `FOLIO_AXI_ALLOWED_HOSTS`, `FOLIO_AXI_INDEX`, `FOLIO_AXI_STALE_OPEN_DAYS`), so a server that another session restarts keeps them. The variable wins when both are set.
 
 Attachment, export and share limits, and every other detail of the review page and server, are in the [reference](docs/reference.md).
 

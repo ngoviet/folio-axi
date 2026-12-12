@@ -79,7 +79,7 @@ agent đọc phản hồi   ◀── folio-axi poll page.html ◀────�
 | `FOLIO_AXI_STALE_OPEN_DAYS`              | 14                      | Kết thúc trang đang mở không ai đụng tới lâu như vậy, không còn gì chờ và không ai đang xem; `0`/`off` để tắt.                |
 | `FOLIO_AXI_DIAGNOSTIC_VIEWPORTS`         | tất cả                  | Các cỡ màn hình hộp lỗi bố cục theo dõi.                                                                                      |
 
-`config.json` trong thư mục trạng thái có thể giữ ba biến trên dưới tên `host`, `index` và `staleOpenDays` (`FOLIO_AXI_HOST`, `FOLIO_AXI_INDEX`, `FOLIO_AXI_STALE_OPEN_DAYS`), để server do phiên khác khởi động lại vẫn giữ đúng cấu hình. Khi có cả hai thì biến môi trường thắng.
+`config.json` trong thư mục trạng thái có thể giữ năm biến trên dưới tên `host`, `linkHost`, `allowedHosts`, `index` và `staleOpenDays` (`FOLIO_AXI_HOST`, `FOLIO_AXI_LINK_HOST`, `FOLIO_AXI_ALLOWED_HOSTS`, `FOLIO_AXI_INDEX`, `FOLIO_AXI_STALE_OPEN_DAYS`), để server do phiên khác khởi động lại vẫn giữ đúng cấu hình. Khi có cả hai thì biến môi trường thắng.
 
 Giới hạn ảnh đính kèm, xuất và chia sẻ, cùng mọi chi tiết khác của trang review và server, có trong [tài liệu tham chiếu](docs/reference.md) (tiếng Anh).
 

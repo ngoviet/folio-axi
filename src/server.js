@@ -360,13 +360,13 @@ export async function serve({
 } = {}) {
   // Keep the transport dependency off fast metadata paths such as `--version`.
   const { WebSocket, WebSocketServer } = await import("ws");
-  const extraHosts = allowedHosts ?? extraAllowedHosts(env);
   // Folio: with no FOLIO_AXI_HOST in the environment, config.json beside the state file may name
   // one, so a server respawned from a session that never had the variable keeps its address.
   const hostEnv = withConfiguredHost(env, stateFile ? path.dirname(stateFile) : "");
-  // The two settings only the server reads come from the same file for the same reason
-  // (`index`, `staleOpenDays`). The variable wins, and so does an explicit `staleOpenMs` option.
+  // The settings only the server reads come from the same file for the same reason (`index`,
+  // `staleOpenDays`, `linkHost`, `allowedHosts`). The variable wins, and so does an explicit option.
   const settingsEnv = withConfiguredServerSettings(env, stateFile ? path.dirname(stateFile) : "");
+  const extraHosts = allowedHosts ?? extraAllowedHosts(settingsEnv);
   const staleOpenMs = staleOpenMsOption === undefined ? resolveStaleOpenMs(settingsEnv) : staleOpenMsOption;
   const host = hostOption ?? bindHost(hostEnv);
   const envHost = hostEnv.FOLIO_AXI_HOST?.trim();
@@ -397,7 +397,7 @@ export async function serve({
   // failed tailnet bind is never just one log line nobody sees.
   /** @type {Map<string, Error>} */
   const pendingBinds = new Map();
-  let resolvedLinkHost = linkHostName ?? resolveLinkHost({ env, tailscale, fallbackHost: host });
+  let resolvedLinkHost = linkHostName ?? resolveLinkHost({ env: settingsEnv, tailscale, fallbackHost: host });
   // Declared before anything listens: a live-event client or /shutdown can reach these handlers
   // the moment the first listener binds, while later addresses are still retrying. Declaring them
   // after the bind loop made that window a TDZ ReferenceError that crashed restarted servers.
@@ -2493,13 +2493,13 @@ export async function serve({
     if (linkHostName != null) {
       resolvedLinkHost = linkHostName;
     } else if (tailscalePhoneReady) {
-      resolvedLinkHost = resolveLinkHost({ env, tailscale, fallbackHost: host });
+      resolvedLinkHost = resolveLinkHost({ env: settingsEnv, tailscale, fallbackHost: host });
     } else if (boundHosts.includes(listenHosts[0])) {
-      resolvedLinkHost = resolveLinkHost({ env, tailscale: null, fallbackHost: host });
+      resolvedLinkHost = resolveLinkHost({ env: settingsEnv, tailscale: null, fallbackHost: host });
     } else {
       // Session URLs must name somewhere that is actually listening, so while the requested host
       // is unbound the link host moves to loopback unless the operator named one explicitly.
-      resolvedLinkHost = resolveLinkHost({ env, tailscale: null, fallbackHost: LOOPBACK_HOST });
+      resolvedLinkHost = resolveLinkHost({ env: settingsEnv, tailscale: null, fallbackHost: LOOPBACK_HOST });
     }
     const servesHost = (candidate) => candidate !== tailscale?.ipv4 || tailscalePhoneReady;
     const nextAllowedHostnames = buildAllowedHostnames({
