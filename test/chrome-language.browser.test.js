@@ -116,7 +116,8 @@ test(
       assert.equal(page.agentReply, "Done", "the agent's words are never translated");
       assert.equal(page.toggleShows, "en", "the menu offers the other language");
       assert.equal(page.summary, "Đã lưu cho agent", "the dock's own copy is translated");
-      assert.equal(page.title, "Published. Notes · Folio", "the artifact's own title is never translated");
+      // The project name between them (0.3.1) follows the checkout folder, so only the ends are fixed.
+      assert.match(page.title, /^Published\. Notes · .+ · Folio$/, "the artifact's own title is never translated");
 
       const draft = "Bản nháp: sửa mục 2 nhé";
       evaluate(`() => { document.getElementById("chatInput").value = ${JSON.stringify(draft)}; return "ok"; }`);
