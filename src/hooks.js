@@ -35,6 +35,20 @@ export function agentSessionId(env = process.env) {
   return normalizeOwnerSessionId(env.FOLIO_SESSION_ID || env.CLAUDE_SESSION_ID || env.CLAUDE_CODE_SESSION_ID || "");
 }
 
+// Folio: the agent session's folder, as the SessionStart hook exported it. Bash gets the plain
+// variable. Claude Code does not hand a PowerShell tool call a variable whose value holds a slash
+// or backslash, so there only the hex-encoded copy arrives. "" when neither holds a usable folder.
+export function agentSessionCwd(env = process.env) {
+  if (env.FOLIO_SESSION_CWD) return env.FOLIO_SESSION_CWD;
+  const encoded = String(env.FOLIO_SESSION_CWD_HEX || "");
+  if (!/^(?:[0-9a-f]{2})+$/i.test(encoded)) return "";
+  const bytes = Buffer.from(encoded, "hex");
+  const folder = bytes.toString("utf8");
+  // A value that is not the UTF-8 of an absolute path is not ours: the caller falls back.
+  if (!Buffer.from(folder, "utf8").equals(bytes) || /\p{Cc}/u.test(folder) || !path.isAbsolute(folder)) return "";
+  return folder;
+}
+
 export function parseHookInput(text) {
   try {
     const value = JSON.parse(String(text || "").trim() || "{}");
@@ -95,7 +109,7 @@ export function createSessionStartContext({ sessions, cwd, sessionId }) {
     }
     lines.push(line);
   }
-  if (hidden > 0) lines.push(`- ...and ${hidden} more (run \`folio-axi\`)`);
+  if (hidden > 0) lines.push(`- ...and ${hidden} more (run \`folio-axi --all\`)`);
   lines.push(
     "Read waiting feedback with `folio-axi poll <file>` (add --takeover for a page owned by another session). Usage: `folio-axi --help`.",
   );
@@ -270,12 +284,20 @@ export async function runHookEvent(
     if (sessionId && env.CLAUDE_ENV_FILE) {
       try {
         // Folio: the session folder names the project of a page outside any project (a scratchpad).
-        // Single quotes keep every character literal when Claude Code sources this file in bash.
-        const quotedCwd = `'${String(cwd).replaceAll("'", "'\\''")}'`;
-        await appendFile(
-          env.CLAUDE_ENV_FILE,
-          `export FOLIO_SESSION_ID=${sessionId}\nexport FOLIO_SESSION_CWD=${quotedCwd}\n`,
-        );
+        // Every line must stay a plain assignment (`export NAME=value`, the value made of unquoted
+        // safe characters, single-quoted text and double-quoted text): Claude Code hands a
+        // PowerShell tool call none of this file's variables otherwise, FOLIO_SESSION_ID included.
+        // Single quotes keep every character literal in bash, and an apostrophe goes in double
+        // quotes ('"'"'), because the usual '\'' is not such a value. A folder name with a control
+        // character cannot be one line, and the server refuses it anyway.
+        const lines = [`export FOLIO_SESSION_ID=${sessionId}`];
+        if (!/\p{Cc}/u.test(String(cwd))) {
+          lines.push(`export FOLIO_SESSION_CWD='${String(cwd).replaceAll("'", `'"'"'`)}'`);
+          // PowerShell never receives a value holding a slash or backslash, so the folder also goes
+          // out as hex, which `agentSessionCwd` decodes.
+          lines.push(`export FOLIO_SESSION_CWD_HEX=${Buffer.from(String(cwd), "utf8").toString("hex")}`);
+        }
+        await appendFile(env.CLAUDE_ENV_FILE, `${lines.join("\n")}\n`);
       } catch {
         // Without the env file, `open`/`poll` still work; they just carry no session id.
       }
@@ -415,6 +437,29 @@ function isFolioHook(hook) {
   return match[2]
     ? /^(?:node|node\.exe)$/.test(first) && /^(?:folio-axi|folio-axi\.cmd|folio-axi\.js)$/.test(executable(match[2]))
     : /^(?:folio-axi|folio-axi\.cmd|folio-axi\.js)$/.test(first);
+}
+
+// The script a Folio hook command runs, or "" when it names `folio-axi` on PATH.
+function hookEntryPath(command) {
+  const tokens = (command.trim().match(/"[^"]+"|'[^']+'|\S+/g) || []).map((token) => token.replace(/^["']|["']$/g, ""));
+  const first = tokens[0] || "";
+  const entry = /^(?:node|node\.exe)$/i.test(first.split(/[\\/]/).at(-1)) ? tokens[1] || "" : first;
+  return /[\\/]/.test(entry) ? entry : "";
+}
+
+/**
+ * Folio: which Folio hook a Claude Code settings object holds for each event, for `folio-axi
+ * doctor`. Read-only: `command` is "" when the event has none, `entry` is the script it runs.
+ * @returns {{ event: string, command: string, entry: string }[]}
+ */
+export function installedFolioHooks(settings) {
+  return Object.entries(HOOK_EVENTS).map(([name, event]) => {
+    const groups = Array.isArray(settings?.hooks?.[event]) ? settings.hooks[event] : [];
+    const hook = groups
+      .flatMap((group) => (Array.isArray(group?.hooks) ? group.hooks : []))
+      .find((candidate) => isFolioHook(candidate) && candidate.command.trim().toLowerCase().endsWith(` ${name}`));
+    return { event, command: hook?.command ?? "", entry: hook ? hookEntryPath(hook.command) : "" };
+  });
 }
 
 /**

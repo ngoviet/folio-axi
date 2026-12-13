@@ -19,7 +19,7 @@ const servedChromeIds = new Set(
 
 const SERVED_TAB_ICON = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>";
 
-/** @typedef {{ key: string, file: string, layoutGateEnabled?: boolean, layoutGateMaxHoldMs?: number, modeToggleHotkeyKey?: string, initialChat?: any[], initialChatAckIds?: string[], initialChatRevision?: number, initialLayoutWarnings?: any[], chromeLoadToken?: string, initialArtifactRevision?: number, initialArtifactLoadToken?: string, initialArtifactLoadSequence?: number, attachmentMaxBytes?: number, attachmentMaxCount?: number, attachmentAcceptedMime?: string[], initialEnded?: boolean, initialEndedBy?: string | null, initialOwnerClosed?: boolean, revisionPalette?: { hex: string, borderStyle: string, pattern: string }[] }} HarnessSessionData */
+/** @typedef {{ key: string, file: string, layoutGateEnabled?: boolean, layoutGateMaxHoldMs?: number, modeToggleHotkeyKey?: string, initialChat?: any[], initialChatAckIds?: string[], initialChatRevision?: number, initialLayoutWarnings?: any[], chromeLoadToken?: string, initialArtifactRevision?: number, initialArtifactLoadToken?: string, initialArtifactLoadSequence?: number, attachmentMaxBytes?: number, attachmentMaxCount?: number, attachmentAcceptedMime?: string[], initialEnded?: boolean, initialEndedBy?: string | null, initialOwnerClosed?: boolean, initialDrafts?: any[], draftMaxPrompts?: number, revisionPalette?: { hex: string, borderStyle: string, pattern: string }[] }} HarnessSessionData */
 /** @type {HarnessSessionData} */
 const defaultSessionData = {
   key: "abc",
@@ -73,7 +73,7 @@ function identicalProjectionNote(offset) {
 }
 
 const UNSENT_OWNERSHIP_COPY =
-  "Unsent answers stay in the tab or window where you entered them; taking over in another window does not bring them along.";
+  "Unsent notes are saved with this review, so opening it again in a new tab, window or device brings them back.";
 
 async function createChromeHarness({
   userAgent = "Mozilla/5.0 Chrome/156.0.0.0 Safari/537.36",
@@ -89,6 +89,12 @@ async function createChromeHarness({
   localStorageThrows = false,
   beginLoadResponses = [],
   handoffResponses = [],
+  draftResponses = [],
+  // How the browser reports this page load (`performance.getEntriesByType("navigation")`). Left
+  // unset, the window has no `performance`, as in a browser without Navigation Timing.
+  navigationType = "",
+  // Models a full sessionStorage: `setItem` throws a QuotaExceededError for each key it matches.
+  sessionStorageRefuses = /** @type {(key: string) => boolean} */ (() => false),
   storedQueue = null,
   // Opt-in frozen clock. `reloadChromeAfterServerRestart` waits on wall-clock deadlines, so a
   // test that needs one to expire has to own `Date.now()` rather than sleep through it.
@@ -122,6 +128,7 @@ async function createChromeHarness({
   const srcLoads = [];
   const beginRequests = [];
   const artifactBeginRequests = [];
+  const draftRequests = [];
   const focusLog = [];
   const clipboardWrites = [];
   let activeElement = null;
@@ -337,18 +344,30 @@ async function createChromeHarness({
   element("lavish-session").textContent = JSON.stringify(sessionData);
   const frame = element("artifact");
   frame.dataset.artifactSrc = artifactSrc;
+  // Like a real iframe, `src` reports the attribute, while `location.replace` navigates the frame
+  // without changing it. `documentSrc` is the URL of the document the frame currently holds.
+  let documentSrc = "";
+  function navigateFrame(src, via) {
+    documentSrc = src;
+    srcLoads.push({ src, via, hadMessageListener: windowListeners.has("message") });
+  }
   Object.defineProperty(frame, "src", {
     get() {
       return this.currentSrc || "";
     },
     set(value) {
       this.currentSrc = String(value);
-      srcLoads.push({ src: this.currentSrc, hadMessageListener: windowListeners.has("message") });
+      navigateFrame(this.currentSrc, "src");
     },
   });
   frame.contentWindow = {
     postMessage(message) {
       postedToFrame.push(message);
+    },
+    location: {
+      replace(url) {
+        navigateFrame(String(url), "replace");
+      },
     },
   };
   // The served chrome nests these inside the composer, and drag handling reads
@@ -373,6 +392,13 @@ async function createChromeHarness({
   };
 
   const harnessFetch = async (url, init) => {
+    // The server-side mirror of unsent notes is written on every queue change. It is recorded
+    // apart from `fetchImpl` so tests about Send see only the requests Send makes.
+    if (String(url).endsWith("/drafts")) {
+      draftRequests.push({ url, init, body: JSON.parse(init.body) });
+      if (draftResponses.length > 0) return draftResponses.shift();
+      return { ok: true, json: async () => ({ status: "saved" }) };
+    }
     if (String(url).includes("/chrome-loads/begin")) {
       beginRequests.push({ url, init });
       if (handoffResponses.length > 0) return handoffResponses.shift();
@@ -399,9 +425,13 @@ async function createChromeHarness({
   let clockNow = Date.now();
   const context = {
     AbortController,
+    TextEncoder,
     clearTimeout: fakeClearTimeout,
     console,
     ...(fakeClock ? { Date: { now: () => clockNow, parse: Date.parse } } : {}),
+    ...(navigationType
+      ? { performance: { getEntriesByType: (type) => (type === "navigation" ? [{ type: navigationType }] : []) } }
+      : {}),
     fetch: harnessFetch,
     location: {
       protocol: "http:",
@@ -458,6 +488,7 @@ async function createChromeHarness({
     document: {
       // The tab as the server served it: the artifact's title and its icon link.
       title: "Plan \u00b7 Folio",
+      visibilityState: "visible",
       body: element("body"),
       head: { appendChild: (link) => (tabIcon = link) },
       querySelector: (selector) => (selector === 'link[rel~="icon"]' ? tabIcon : null),
@@ -480,6 +511,9 @@ async function createChromeHarness({
         el.attrs = {};
         el.setAttribute = (name, value) => (el.attrs[name] = String(value));
         el.getAttribute = (name) => (name in el.attrs ? el.attrs[name] : null);
+        el.removeAttribute = (name) => {
+          delete el.attrs[name];
+        };
         el.replaceWith = (next) => {
           if (tabIcon === el) tabIcon = next;
         };
@@ -494,6 +528,7 @@ async function createChromeHarness({
         return storage.has(key) ? storage.get(key) : null;
       },
       setItem(key, value) {
+        if (sessionStorageRefuses(key)) throw new Error("QuotaExceededError");
         storage.set(key, String(value));
       },
       removeItem(key) {
@@ -544,7 +579,7 @@ async function createChromeHarness({
   if (artifactSrc) frame.dispatch("load");
 
   function frameLoadToken() {
-    const match = String(frame.src).match(/[?&]artifact_load_token=([^&]+)/);
+    const match = documentSrc.match(/[?&]artifact_load_token=([^&]+)/);
     return match ? decodeURIComponent(match[1]) : "";
   }
 
@@ -683,8 +718,15 @@ async function createChromeHarness({
       clockNow += ms;
     },
     srcLoads,
+    artifactDocumentSrc: () => documentSrc,
     beginRequests,
     artifactBeginRequests,
+    draftRequests,
+    windowListeners,
+    setVisibility(state) {
+      context.document.visibilityState = state;
+      for (const { handler } of documentListeners.get("visibilitychange") || []) handler({});
+    },
     artifactLoadToken: frameLoadToken,
     mediaQueries,
     setMobile(matches) {
@@ -3990,6 +4032,42 @@ test("chrome client registers message listener before loading the artifact ifram
   assert.equal(chrome.srcLoads[0].hadMessageListener, true);
 });
 
+// Folio: an ended page stays readable, also when it is opened after the end (F5, the link again).
+test("a page that had already ended still loads its artifact for reading", async () => {
+  const chrome = await createChromeHarness({
+    artifactSrc: "/artifact/abc/index.html",
+    sessionData: { ...defaultSessionData, initialEnded: true },
+  });
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.srcLoads.length, 1);
+  assert.match(chrome.srcLoads[0].src, /^\/artifact\/abc\/index\.html/);
+});
+
+// Assigning `src` to a loaded iframe adds a tab history entry, so every live reload made the
+// reviewer press Back once more to leave the page, and grew `history.length` until Chromium
+// refused `window.close()` on the review tab (upstream #426).
+test("live reloads replace the artifact frame's location instead of reassigning src", async () => {
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html" });
+  await flushPromises();
+  const firstSrc = chrome.frame.src;
+
+  for (let i = 0; i < 3; i += 1) {
+    chrome.eventSource().listeners.get("reload")();
+    await flushPromises();
+    await flushPromises();
+  }
+
+  assert.deepEqual(
+    chrome.srcLoads.map((load) => load.via),
+    ["src", "replace", "replace", "replace"],
+  );
+  assert.equal(chrome.frame.src, firstSrc);
+  assert.match(chrome.artifactDocumentSrc(), /artifact_load_token=harness-load-4$/);
+  assert.equal(chrome.artifactLoadToken(), "harness-load-4");
+});
+
 // The embedded load token in a freshly served chrome page may already be retired: the previous tab's
 // begin-load is what issued it. Navigating to it first commits the 409 "no longer current" page, and
 // Chrome can then drop the begin-load's navigation, leaving the review stuck on that page (#451).
@@ -4043,6 +4121,162 @@ test("the layout gate reveals after a completed pass with no findings", async ()
   assert.equal(chrome.element("body").classList.contains("layout-gate-active"), false);
   assert.equal(posts[0].url, "/api/abc/layout-diagnostics");
   assert.deepEqual(posts[0].body.findings, []);
+});
+
+// Upstream #370: the audit only feeds the passive inbox, so the gate releases as soon as the
+// artifact has painted and the audit's quiescence waits run behind an already-visible page.
+test("the layout gate reveals on reveal-ready, before any diagnostic pass, and the inbox still fills", async () => {
+  const { posts, fetchImpl } = diagnosticsHarness([[warningPayload()]]);
+  const chrome = await createChromeHarness({ fetchImpl });
+  assert.equal(chrome.element("layoutGateOverlay").hidden, false);
+
+  chrome.sendFrameMessage({ type: "lavish:revealReady", artifact_revision: 1 });
+  await flushPromises();
+
+  assert.equal(chrome.element("layoutGateOverlay").hidden, true, "the user sees the artifact");
+  assert.equal(chrome.element("body").classList.contains("layout-gate-active"), false);
+  assert.equal(posts.length, 0, "the reveal waits on no diagnostic round-trip");
+
+  chrome.sendFrameMessage({
+    type: "lavish:layoutDiagnostics",
+    complete: true,
+    viewport_width: 720,
+    findings: [{ selector: "html", kind: "page-horizontal-overflow", overflowPx: 18, severity: "error" }],
+  });
+  await flushPromises();
+
+  assert.equal(posts[0].url, "/api/abc/layout-diagnostics");
+  assert.equal(chrome.element("warningsWrap").hidden, false, "the later audit still lands in the inbox");
+  assert.equal(chrome.element("layoutGateOverlay").hidden, true);
+});
+
+test("an incomplete diagnostic pass cannot hold a page that already signalled reveal-ready", async () => {
+  const { fetchImpl } = diagnosticsHarness([[]]);
+  const chrome = await createChromeHarness({ fetchImpl });
+
+  chrome.sendFrameMessage({ type: "lavish:revealReady", artifact_revision: 1 });
+  chrome.sendFrameMessage({ type: "lavish:layoutDiagnostics", complete: false, viewport_width: 720, findings: [] });
+  await flushPromises();
+
+  assert.equal(chrome.element("layoutGateOverlay").hidden, true);
+});
+
+test("a stale prior-document reveal-ready cannot reveal the new gate", async () => {
+  const chrome = await createChromeHarness({
+    sessionData: { key: "abc", file: "/tmp/artifact.html", layoutGateMaxHoldMs: 25 },
+    artifactSrc: "/artifact/abc/index.html",
+  });
+
+  const oldToken = chrome.artifactLoadToken();
+  chrome.runTimers(25);
+  chrome.eventSource().listeners.get("reload")();
+  await flushPromises();
+  assert.equal(chrome.element("layoutGateOverlay").hidden, false);
+
+  chrome.sendFrameMessage({ artifact_load_token: oldToken, type: "lavish:revealReady", artifact_revision: 1 });
+  await flushPromises();
+  assert.equal(chrome.element("layoutGateOverlay").hidden, false);
+
+  chrome.sendFrameMessage({
+    artifact_load_token: chrome.artifactLoadToken(),
+    type: "lavish:revealReady",
+    artifact_revision: 2,
+  });
+  await flushPromises();
+  assert.equal(chrome.element("layoutGateOverlay").hidden, true);
+});
+
+// A sticky card owns the copy, never the reveal: the page behind it painted, so it is shown, the
+// same as when a completed pass arrives under that card.
+test("reveal-ready releases the visual gate under a sticky failure card and keeps its copy", async () => {
+  const chrome = await createChromeHarness({
+    artifactSrc: "/artifact/abc/index.html",
+    fakeClock: true,
+    fetchImpl: async (url) => {
+      if (String(url) === "/health") throw new Error("connection refused");
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.eventSource().listeners.get("chrome-reload")();
+  await flushPromises();
+  chrome.advanceClock(61000);
+  for (let i = 0; i < 3; i += 1) {
+    chrome.runTimers(100);
+    await flushPromises();
+  }
+  assert.equal(chrome.element("layoutGateTitle").textContent, "Folio is not running.");
+  assert.equal(chrome.element("layoutGateOverlay").hidden, false);
+
+  chrome.sendFrameMessage({ artifact_load_token: chrome.artifactLoadToken(), type: "lavish:revealReady" });
+
+  assert.equal(chrome.element("layoutGateOverlay").hidden, true);
+  assert.equal(chrome.element("layoutGateTitle").textContent, "Folio is not running.");
+  assert.equal(chrome.element("layoutGateBypass").hidden, false, "the card keeps its Show anyway bypass");
+});
+
+// Folio replays the reviewer's scroll, disclosures and open draft when the frame's load event
+// fires. Reveal-ready can come first, while images are still loading, and revealing then would
+// show a reloaded page at the top and move it a moment later.
+async function reloadedScrolledChrome() {
+  const chrome = await createChromeHarness({
+    artifactSrc: "/artifact/abc/index.html",
+    sessionData: { key: "abc", file: "/tmp/artifact.html", layoutGateMaxHoldMs: 25 },
+  });
+  chrome.frame.dispatch("load");
+  chrome.sendFrameMessage({ artifact_load_token: chrome.artifactLoadToken(), type: "lavish:revealReady" });
+  assert.equal(chrome.element("layoutGateOverlay").hidden, true, "a first open has nothing to replay");
+  chrome.sendFrameMessage({ artifact_load_token: chrome.artifactLoadToken(), type: "lavish:scroll", x: 0, y: 900 });
+  chrome.eventSource().listeners.get("reload")();
+  await flushPromises();
+  assert.equal(chrome.element("layoutGateOverlay").hidden, false, "the reload masks the artifact again");
+  chrome.postedToFrame.length = 0;
+  return chrome;
+}
+
+test("on a reload, reveal-ready that beats the frame's load event waits for the scroll replay", async () => {
+  const chrome = await reloadedScrolledChrome();
+
+  chrome.sendFrameMessage({ artifact_load_token: chrome.artifactLoadToken(), type: "lavish:revealReady" });
+  assert.equal(chrome.element("layoutGateOverlay").hidden, false, "the page is not shown at the top first");
+
+  chrome.frame.dispatch("load");
+  assert.equal(chrome.postedToFrame.find((message) => message.type === "lavish:restoreScroll").y, 900);
+  assert.equal(chrome.element("layoutGateOverlay").hidden, true, "it is shown once its scroll was replayed");
+});
+
+test("on a reload, reveal-ready after the frame's load event reveals at once", async () => {
+  const chrome = await reloadedScrolledChrome();
+
+  chrome.frame.dispatch("load");
+  assert.equal(chrome.element("layoutGateOverlay").hidden, false);
+  chrome.sendFrameMessage({ artifact_load_token: chrome.artifactLoadToken(), type: "lavish:revealReady" });
+  assert.equal(chrome.element("layoutGateOverlay").hidden, true);
+});
+
+test("a reveal held for the replay still fails open: the hold timer and Show anyway both reveal", async () => {
+  const timedOut = await reloadedScrolledChrome();
+  timedOut.sendFrameMessage({ artifact_load_token: timedOut.artifactLoadToken(), type: "lavish:revealReady" });
+  timedOut.runTimers(25);
+  assert.equal(timedOut.element("layoutGateOverlay").hidden, true);
+
+  const bypassed = await reloadedScrolledChrome();
+  bypassed.sendFrameMessage({ artifact_load_token: bypassed.artifactLoadToken(), type: "lavish:revealReady" });
+  bypassed.element("layoutGateAction").onclick();
+  assert.equal(bypassed.element("layoutGateOverlay").hidden, true);
+});
+
+// A reveal held for one document must not carry over to the next one's load event.
+test("a reveal held for the replay is dropped when another reload replaces the document", async () => {
+  const chrome = await reloadedScrolledChrome();
+  chrome.sendFrameMessage({ artifact_load_token: chrome.artifactLoadToken(), type: "lavish:revealReady" });
+
+  chrome.eventSource().listeners.get("reload")();
+  await flushPromises();
+  chrome.frame.dispatch("load");
+
+  assert.equal(chrome.element("layoutGateOverlay").hidden, false, "the new document has not painted yet");
+  chrome.sendFrameMessage({ artifact_load_token: chrome.artifactLoadToken(), type: "lavish:revealReady" });
+  assert.equal(chrome.element("layoutGateOverlay").hidden, true);
 });
 
 // The gate used to hold the artifact hostage until an agent repaired the finding. Triage is the
@@ -4160,18 +4394,18 @@ test("a failed begin-load keeps the previous frame until a retry succeeds", asyn
     },
   });
 
-  const previousSrc = chrome.frame.src;
+  const previousSrc = chrome.artifactDocumentSrc();
   beginLoadResponses.push(
     { ok: false, status: 503 },
     { ok: true, json: async () => ({ artifact_revision: 2, artifact_load_token: "retry-load" }) },
   );
   chrome.eventSource().listeners.get("reload")();
   await flushPromises();
-  assert.equal(chrome.frame.src, previousSrc);
+  assert.equal(chrome.artifactDocumentSrc(), previousSrc);
 
   chrome.runTimers(100);
   await flushPromises();
-  assert.match(chrome.frame.src, /artifact_load_token=retry-load/);
+  assert.match(chrome.artifactDocumentSrc(), /artifact_load_token=retry-load/);
   assert.equal(
     posts.some((post) => post.url === "/api/abc/artifact-failures"),
     false,
@@ -4190,7 +4424,7 @@ test("exhausted begin-load retries preserve the previous frame without waking th
     },
   });
 
-  const previousSrc = chrome.frame.src;
+  const previousSrc = chrome.artifactDocumentSrc();
   const previousToken = chrome.artifactLoadToken();
   beginLoadResponses.push({ ok: false, status: 503 }, { ok: false, status: 503 }, { ok: false, status: 503 });
   chrome.eventSource().listeners.get("reload")();
@@ -4200,7 +4434,7 @@ test("exhausted begin-load retries preserve the previous frame without waking th
   chrome.runTimers(300);
   await flushPromises();
 
-  assert.equal(chrome.frame.src, previousSrc);
+  assert.equal(chrome.artifactDocumentSrc(), previousSrc);
   assert.equal(chrome.artifactLoadToken(), previousToken);
   assert.equal(
     posts.some((post) => post.url === "/api/abc/artifact-failures"),
@@ -5047,9 +5281,109 @@ function retiredDraftNotes(chrome) {
   );
 }
 
+// The load replays disclosure state on its own message first; only a card or answers is a draft.
+function draftRestores(messages) {
+  return messages.filter(
+    (message) => message.type === "lavish:restoreReviewState" && (message.state?.card || message.state?.fields),
+  );
+}
+
+function reportDetails(chrome, details) {
+  chrome.sendFrameMessage({
+    artifact_load_token: chrome.artifactLoadToken(),
+    type: "lavish:reviewState",
+    state: { details },
+  });
+}
+
+// The replay messages a load posted, in order, compared by value.
+function replayAfter(chrome, start) {
+  return JSON.parse(
+    JSON.stringify(
+      chrome.postedToFrame
+        .slice(start)
+        .filter((message) => message.type === "lavish:restoreReviewState" || message.type === "lavish:restoreScroll"),
+    ),
+  );
+}
+
+// Reset disclosures change the height above the remembered scroll, so they go back first; the
+// card is positioned against the viewport, so it still comes back after the scroll (upstream #469).
+test("a live reload replays disclosures, then scroll, then the draft and answers", async () => {
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html" });
+  reportDetails(chrome, [{ id: "summary", open: true }]);
+  reportDraft(chrome, "#hero", "needs a shorter headline");
+  chrome.sendFrameMessage({ artifact_load_token: chrome.artifactLoadToken(), type: "lavish:scroll", x: 0, y: 900 });
+  await flushPromises();
+
+  const start = chrome.postedToFrame.length;
+  await loadNextArtifactRevision(chrome);
+
+  assert.deepEqual(replayAfter(chrome, start), [
+    { type: "lavish:restoreReviewState", state: { details: [{ id: "summary", open: true }] } },
+    { type: "lavish:restoreScroll", x: 0, y: 900 },
+    {
+      type: "lavish:restoreReviewState",
+      state: { card: { selector: "#hero", text: "needs a shorter headline" }, fields: [] },
+    },
+  ]);
+});
+
+// The SDK reports no disclosure state until the chrome has offered a replay, so a load that has
+// nothing to replay must still say so, or a fresh review would never record a toggle.
+test("every artifact load offers the disclosure replay, even with nothing stored", async () => {
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html" });
+
+  assert.deepEqual(replayAfter(chrome, 0), [
+    { type: "lavish:restoreReviewState", state: { details: [] } },
+    { type: "lavish:restoreScroll", x: 0, y: 0 },
+  ]);
+});
+
+// A toggle reports disclosure state alone. Taking that as the whole state would drop the stored
+// draft, and resetting the recorded miss would let a vanished anchor's draft live forever.
+test("a details report keeps the stored draft and its recorded miss", async () => {
+  const storage = new Map();
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html", storage });
+  reportDraft(chrome, "#hero", "needs a shorter headline");
+  reportUnrestorable(chrome, "#hero");
+  reportDetails(chrome, [{ id: "summary", open: false }]);
+  await flushPromises();
+  assert.equal((await restoredDraft(storage)).length, 1);
+
+  await loadNextArtifactRevision(chrome);
+  reportUnrestorable(chrome, "#hero");
+  await flushPromises();
+
+  assert.deepEqual(await restoredDraft(storage), []);
+  // Retiring the draft leaves the reader's disclosures stored for the next page load.
+  const next = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html", storage });
+  assert.deepEqual(replayAfter(next, 0)[0].state, { details: [{ id: "summary", open: false }] });
+});
+
+// Disclosure choices are the reader's own state, like a draft: a full reload of the review page
+// replays them, and a card or answer report that carries none leaves them stored.
+test("disclosure state alone survives a full page reload and later card reports", async () => {
+  const storage = new Map();
+  const first = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html", storage });
+  reportDetails(first, [{ id: "summary", open: true }]);
+  first.sendFrameMessage({
+    artifact_load_token: first.artifactLoadToken(),
+    type: "lavish:reviewState",
+    state: { card: null, fields: [] },
+  });
+  await flushPromises();
+
+  const second = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html", storage });
+  assert.deepEqual(replayAfter(second, 0), [
+    { type: "lavish:restoreReviewState", state: { details: [{ id: "summary", open: true }] } },
+    { type: "lavish:restoreScroll", x: 0, y: 0 },
+  ]);
+});
+
 async function restoredDraft(storage) {
   const next = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html", storage });
-  return next.postedToFrame.filter((message) => message.type === "lavish:restoreReviewState");
+  return draftRestores(next.postedToFrame);
 }
 
 // A draft whose anchor the agent removed can never be replayed, so it must not be retried against
@@ -5281,7 +5615,7 @@ test("an unrestorable report for a different anchor leaves the stored draft alon
   await flushPromises();
 
   const next = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html", storage });
-  const restored = next.postedToFrame.filter((message) => message.type === "lavish:restoreReviewState");
+  const restored = draftRestores(next.postedToFrame);
   assert.equal(restored.length, 1);
   assert.equal(restored[0].state.card.text, "needs a shorter headline");
 });
@@ -5367,7 +5701,7 @@ test("an unsent annotation draft survives a full page reload", async () => {
 
   // The page is torn down and booted again in the same tab, which is what a reload is.
   const second = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html", storage });
-  const restored = second.postedToFrame.filter((message) => message.type === "lavish:restoreReviewState");
+  const restored = draftRestores(second.postedToFrame);
   assert.equal(restored.length, 1, "the reloaded chrome replays the draft into the new document");
   assert.equal(restored[0].state.card.text, "needs a shorter headline");
   assert.equal(restored[0].state.card.selector, "#hero");
@@ -5392,10 +5726,7 @@ test("a queued or cancelled card leaves no draft behind for the next page load",
   await flushPromises();
 
   const second = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html", storage });
-  assert.deepEqual(
-    second.postedToFrame.filter((message) => message.type === "lavish:restoreReviewState"),
-    [],
-  );
+  assert.deepEqual(draftRestores(second.postedToFrame), []);
 });
 
 test("a draft never leaks from one artifact into another", async () => {
@@ -5414,10 +5745,7 @@ test("a draft never leaks from one artifact into another", async () => {
     sessionData: { ...defaultSessionData, key: "def" },
     storage,
   });
-  assert.deepEqual(
-    other.postedToFrame.filter((message) => message.type === "lavish:restoreReviewState"),
-    [],
-  );
+  assert.deepEqual(draftRestores(other.postedToFrame), []);
 });
 
 test("a current load token accepts artifact messages before the frame load event", async () => {
@@ -5513,10 +5841,7 @@ test("stale artifact messages are ignored until the current frame load", async (
     false,
   );
   chrome.frame.dispatch("load");
-  assert.equal(
-    chrome.postedToFrame.some((message) => message.type === "lavish:restoreReviewState"),
-    false,
-  );
+  assert.deepEqual(draftRestores(chrome.postedToFrame), []);
   const restoredScroll = chrome.postedToFrame.filter((message) => message.type === "lavish:restoreScroll").at(-1);
   assert.equal(restoredScroll.x, 0);
   assert.equal(restoredScroll.y, 0);
@@ -5710,7 +6035,14 @@ test("chrome client strips the internal queue key before posting prompts", async
 
   chrome.sendFrameMessage({
     type: "lavish:queuePrompt",
-    prompt: { prompt: "Use plan B", selector: "input#plan-b", tag: "choice", text: "Plan B", _lavishQueueKey: "plan" },
+    prompt: {
+      prompt: "Use plan B",
+      selector: "input#plan-b",
+      tag: "choice",
+      text: "Plan B",
+      _lavishQueueKey: "plan",
+      _lavishQuestionKey: "question:deployment-plan",
+    },
   });
   chrome.element("send").onclick();
   assert.equal(chrome.postedToFrame.at(-1).type, "lavish:requestSnapshot");
@@ -5853,28 +6185,344 @@ test("chrome send and end carries the end intent with queued prompts", async () 
   assert.equal(chrome.element("chatInput").disabled, true);
 });
 
-test("chrome send and end with an empty composer nudges instead of ending", async () => {
+const ACCEPTANCE_PROMPT = {
+  uid: "",
+  prompt: "Review accepted. No comments.",
+  selector: "",
+  tag: "message",
+  text: "Freeform message",
+};
+
+function stripAcceptanceMarker(prompt) {
+  const rest = { ...prompt };
+  delete rest._lavishAcceptance;
+  return rest;
+}
+
+// Upstream #484: a reviewer with nothing to add had to type something, or find End session in the
+// More menu, before Send & End would end the review.
+test("chrome send and end with an empty composer accepts the review and ends", async () => {
   const posts = [];
   const chrome = await createChromeHarness({
     fetchImpl: async (url, init = {}) => {
       posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
-      return { ok: true };
+      return { ok: true, status: 200, json: async () => ({}) };
     },
   });
-  chrome.element("sendHint").hidden = true;
 
-  chrome.element("sendAndEnd").onclick();
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
   await flushPromises();
 
-  assert.equal(posts.length, 0);
-  assert.equal(chrome.postedToFrame.length, 0);
-  assert.equal(chrome.element("sendHint").hidden, false);
-  assert.match(chrome.element("sendHint").textContent, /End session/);
-  assert.equal(chrome.element("chatInput").focused, true);
-  assert.equal(chrome.element("chatInput").disabled, false);
+  const submitted = posts.filter((post) => String(post.url).endsWith("/prompts"));
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].body.endSession, true);
+  assert.equal(submitted[0].body.prompts.length, 1);
+  assertPromptIdentity(submitted[0].body.prompts[0].prompt_id);
+  assert.deepEqual(publicPostedBody(submitted[0].body).prompts, [ACCEPTANCE_PROMPT]);
+  assert.equal(
+    posts.some((post) => String(post.url).endsWith("/end")),
+    false,
+    "the end rides on the batch, like any other Send & End",
+  );
+  assert.equal(chrome.queued().length, 0);
+  assert.equal(chrome.element("chatInput").disabled, true);
+  assert.equal(chrome.element("endedOverlay").hidden, false);
 });
 
-test("chrome send and end nudges toward End session when preparation leaves the queue empty", async () => {
+// What the real `/prompts` route answers: the transcript with each accepted note on it, not yet
+// read by an agent. `posts` collects the request bodies.
+function transcriptFetch(posts, chat = []) {
+  return async (url, init = {}) => {
+    if (!String(url).endsWith("/prompts")) return { ok: true, status: 200, json: async () => ({}) };
+    const body = JSON.parse(init.body);
+    posts.push(body);
+    for (const prompt of body.prompts) {
+      chat.push({
+        role: "user",
+        kind: "message",
+        text: prompt.prompt,
+        at: "2026-11-22T01:00:00.000Z",
+        prompt_id: prompt.prompt_id,
+      });
+    }
+    return { ok: true, status: 200, json: async () => ({ chat: chat.slice(), chat_revision: posts.length }) };
+  };
+}
+
+function postedSummary(posts) {
+  return posts.map((post) => ({ end: post.endSession === true, prompts: post.prompts.map((prompt) => prompt.prompt) }));
+}
+
+// Folio: the acceptance means "this page is fine as it is". Next to a change request the agent has
+// not received yet, the same batch would say both "fix this" and "accepted".
+test("an empty Send & End does not accept the review while a sent note is still unread", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({ fetchImpl: transcriptFetch(posts) });
+
+  chrome.element("chatInput").value = "Fix the header";
+  chrome.element("send").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+
+  assert.deepEqual(postedSummary(posts), [
+    { end: false, prompts: ["Fix the header"] },
+    { end: true, prompts: ["No further comments."] },
+  ]);
+  assert.equal(chrome.element("endedOverlay").hidden, false);
+});
+
+test("an empty Send & End accepts the review once the agent has read every sent note", async () => {
+  const posts = [];
+  const chat = [];
+  const chrome = await createChromeHarness({ fetchImpl: transcriptFetch(posts, chat) });
+
+  chrome.element("chatInput").value = "Fix the header";
+  chrome.element("send").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+  chat[0].delivered_at = "2026-11-22T01:01:00.000Z";
+  chrome.eventSource().listeners.get("chat-sync")({ data: JSON.stringify({ chat, chat_revision: 2 }) });
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+
+  assert.deepEqual(postedSummary(posts), [
+    { end: false, prompts: ["Fix the header"] },
+    { end: true, prompts: ["Review accepted. No comments."] },
+  ]);
+});
+
+// The sentence is chosen when Send & End is clicked, from the transcript as it is then: a note
+// that was unread at an earlier, failed attempt does not decide a later one.
+test("the ending sentence is chosen again on each empty Send & End", async () => {
+  const posts = [];
+  const chat = [
+    { role: "user", kind: "message", text: "Fix the header", at: "2026-11-22T01:00:00.000Z", prompt_id: "sent-1" },
+  ];
+  let rejectNext = true;
+  const accept = transcriptFetch(posts, chat);
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialChat: chat.slice(), initialChatRevision: 1 },
+    fetchImpl: async (url, init = {}) => {
+      if (String(url).endsWith("/prompts") && rejectNext) {
+        rejectNext = false;
+        posts.push(JSON.parse(init.body));
+        return { ok: false, status: 413, json: async () => ({}) };
+      }
+      return accept(url, init);
+    },
+  });
+
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+  chat[0].delivered_at = "2026-11-22T01:01:00.000Z";
+  chrome.eventSource().listeners.get("chat-sync")({ data: JSON.stringify({ chat, chat_revision: 2 }) });
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+
+  assert.deepEqual(postedSummary(posts), [
+    { end: true, prompts: ["No further comments."] },
+    { end: true, prompts: ["Review accepted. No comments."] },
+  ]);
+});
+
+// The sentences delivered by Send & End are asserted by the behavioral tests above. The public
+// CLI guidance must describe both using the same independent user-facing contract.
+test("CLI guidance names both possible empty Send & End sentences", async () => {
+  const { POLL_SEND_AND_END_RULE } = await import("../src/cli.js");
+  const sentences = ["Review accepted. No comments.", "No further comments."];
+  for (const sentence of sentences) assert.ok(POLL_SEND_AND_END_RULE.includes(`"${sentence}"`), sentence);
+});
+
+function reportPageWork(chrome, state) {
+  chrome.sendFrameMessage({
+    artifact_load_token: chrome.artifactLoadToken(),
+    type: "lavish:reviewState",
+    state: { card: null, fields: [], ...state },
+  });
+}
+
+async function clickSendAndEnd(chrome) {
+  chrome.element("sendAndEnd").click();
+  if (chrome.element("sendAndEnd").disabled) chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+}
+
+// Folio: an empty Send & End approves the page. Text on an open card, or an answer picked on the
+// page and never queued, is the reviewer saying something else, so the first click only warns.
+for (const [name, work] of [
+  ["an answer picked on the page but not queued", { unqueued: true }],
+  ["an annotation card that still holds something", { held: true }],
+  ["a typed card draft", { card: { selector: "h1", text: "Fix the numbers" } }],
+]) {
+  test(`an empty Send & End warns before it drops ${name}`, async () => {
+    const posts = [];
+    const chrome = await createChromeHarness({ fetchImpl: transcriptFetch(posts) });
+    reportPageWork(chrome, work);
+
+    await clickSendAndEnd(chrome);
+
+    assert.deepEqual(postedSummary(posts), []);
+    assert.equal(chrome.element("chatInput").disabled, false, "the review stays open");
+    assert.equal(chrome.element("sendHint").hidden, false);
+    assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+    assert.match(chrome.element("sendHint").textContent, /not queued yet/);
+
+    // The second click is the reviewer's answer: end without it.
+    await clickSendAndEnd(chrome);
+
+    assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["Review accepted. No comments."] }]);
+    assert.equal(chrome.element("chatInput").disabled, true, "the review ended");
+  });
+}
+
+test("new work on the page asks again before an empty Send & End ends the review", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({ fetchImpl: transcriptFetch(posts) });
+  reportPageWork(chrome, { unqueued: true });
+  await clickSendAndEnd(chrome);
+  reportPageWork(chrome, { unqueued: true });
+
+  await clickSendAndEnd(chrome);
+
+  assert.deepEqual(postedSummary(posts), []);
+});
+
+test("an empty Send & End ends at once when the page queued what was picked", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({ fetchImpl: transcriptFetch(posts) });
+  reportPageWork(chrome, { unqueued: true });
+  reportPageWork(chrome, { unqueued: false });
+
+  await clickSendAndEnd(chrome);
+
+  assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["Review accepted. No comments."] }]);
+});
+
+// Folio: the new document restores picked answers without events, so the chrome has to tell it they
+// are still unqueued - otherwise a Queue press on the page could not clear the warning.
+test("a reload tells the new page that what was picked is still unqueued", async () => {
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html" });
+  await flushPromises();
+  const field = { key: "q|a|radio|1", index: 0, question: "q", type: "radio", value: "1", checked: true };
+  reportPageWork(chrome, { fields: [field], unqueued: true });
+
+  await loadNextArtifactRevision(chrome);
+
+  const restore = chrome.postedToFrame
+    .filter((message) => message.type === "lavish:restoreReviewState" && message.state.fields)
+    .at(-1);
+  assert.equal(restore.state.unqueued, true);
+});
+
+// A text-range card is not restored, so after a reload there is nothing left to warn about.
+test("a card left behind by a reload no longer holds back an empty Send & End", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({
+    artifactSrc: "/artifact/abc/index.html",
+    fetchImpl: transcriptFetch(posts),
+  });
+  await flushPromises();
+  reportPageWork(chrome, { held: true });
+  await loadNextArtifactRevision(chrome);
+
+  chrome.element("sendAndEnd").click();
+  const request = chrome.postedToFrame.filter((message) => message.type === "lavish:requestSnapshot").at(-1);
+  assert.ok(request, "no warning: the ending goes straight to sending");
+  // With an artifact URL the chrome only takes messages stamped with the current load's token.
+  chrome.sendFrameMessage({
+    artifact_load_token: chrome.artifactLoadToken(),
+    type: "lavish:snapshot",
+    snapshot: "",
+    snapshot_request_id: request.snapshot_request_id,
+  });
+  await flushPromises();
+  await flushPromises();
+
+  assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["Review accepted. No comments."] }]);
+});
+
+// Folio: the synthesized acceptance is an ordinary undelivered note, so the ended card says the
+// agent has not read it yet and offers it to copy, exactly as it would for typed feedback.
+test("an empty Send & End leaves the acceptance on the ended card as unread feedback", async () => {
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      if (!String(url).endsWith("/prompts")) return { ok: true, status: 200, json: async () => ({}) };
+      const [prompt] = JSON.parse(init.body).prompts;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          chat: [
+            {
+              role: "user",
+              kind: "message",
+              text: prompt.prompt,
+              at: "2026-11-21T01:00:00.000Z",
+              prompt_id: prompt.prompt_id,
+            },
+          ],
+          chat_revision: 1,
+        }),
+      };
+    },
+  });
+
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.element("endedOverlay").hidden, false);
+  assert.equal(chrome.element("endedNote").hidden, false);
+  assert.match(chrome.element("endedNote").textContent, /has not read your last answers yet/);
+  assert.equal(chrome.element("endedCopyAnswers").hidden, false);
+  await chrome.element("endedCopyAnswers").onclick();
+  assert.match(chrome.clipboardWrites[0], /1\. Review accepted\. No comments\./);
+});
+
+// The marker that lets a rejected acceptance be withdrawn is the chrome's own. A page that sets it
+// on a prompt it queues would have that prompt silently dropped by the next rejected Send & End.
+test("an artifact cannot mark its own prompt as a synthesized acceptance", async () => {
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) return { ok: false, status: 413, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Keep me", selector: "h1", tag: "element", text: "Heading", _lavishAcceptance: true },
+  });
+
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Keep me"],
+  );
+  assert.equal(chrome.queued()[0]._lavishAcceptance, undefined);
+  assert.match(chrome.element("sendHint").textContent, /too large/i);
+});
+
+test("chrome send and end accepts the review when preparation leaves the queue empty", async () => {
   const posts = [];
   let finishPreparation = () => {};
   const preparation = new Promise((resolve) => {
@@ -5899,15 +6547,351 @@ test("chrome send and end nudges toward End session when preparation leaves the 
   chrome.element("sendAndEnd").click();
   finishPreparation();
   await flushPromises();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+
+  const submitted = posts.filter((post) => String(post.url).endsWith("/prompts"));
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].body.endSession, true);
+  assert.deepEqual(publicPostedBody(submitted[0].body).prompts, [ACCEPTANCE_PROMPT]);
+});
+
+test("a rejected empty Send & End leaves no acceptance for the reviewer's next message", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      if (String(url).endsWith("/prompts")) {
+        posts.push(JSON.parse(init.body));
+        if (posts.length === 1) {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({ warnings: [warningPayload({ status: "recurring", status_label: "Still present" })] }),
+          };
+        }
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+
+  assert.deepEqual(publicQueued(chrome), []);
+  assert.equal(chrome.element("sendAndEnd").disabled, false);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /nothing was sent/i);
+  assert.doesNotMatch(chrome.element("sendHint").textContent, /still queued/i);
+
+  chrome.element("chatInput").value = "Fix the header";
+  chrome.element("send").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(posts.length, 2);
+  assert.deepEqual(
+    posts[1].prompts.map((prompt) => prompt.prompt),
+    ["Fix the header"],
+    "the synthesized acceptance must not ride along with the next message",
+  );
+  assert.equal(posts[1].endSession, undefined);
+  assert.doesNotMatch(chrome.element("sendHint").textContent, /nothing was sent/i);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), false);
+});
+
+// Folio: the reviewer typed nothing, so a failed empty Send & End has nothing of theirs to keep.
+// Holding the generated sentence as the terminal batch left Send & End as the only control, with
+// the acceptance as the only thing it could send.
+function assertReviewControlsRestored(chrome) {
+  assert.deepEqual(publicQueued(chrome), [], "the generated sentence is withdrawn");
+  assert.equal(chrome.storage.has("folio-axi:queued:abc"), false);
+  assert.equal(chrome.storage.has("folio-axi:terminal:abc"), false);
+  for (const id of ["send", "sendAndEnd", "chatInput", "chatAttach", "annotation", "end"]) {
+    assert.equal(chrome.element(id).disabled, false, `${id} is usable again`);
+  }
+  assert.equal(chrome.frame.inert, false);
+}
+
+for (const [name, answer] of /** @type {[string, () => Promise<any>][]} */ ([
+  [
+    "gets no answer",
+    async () => {
+      throw new TypeError("Failed to fetch");
+    },
+  ],
+  ["gets a server error (HTTP 500)", async () => ({ ok: false, status: 500, json: async () => ({}) })],
+  ["finds no session (HTTP 404)", async () => ({ ok: false, status: 404, json: async () => ({}) })],
+])) {
+  test(`an empty Send & End that ${name} withdraws its sentence and gives the review back`, async () => {
+    const posts = [];
+    let failing = true;
+    const chrome = await createChromeHarness({
+      fetchImpl: async (url, init = {}) => {
+        if (!String(url).endsWith("/prompts")) return { ok: true, status: 200, json: async () => ({}) };
+        posts.push(JSON.parse(init.body));
+        if (failing) return answer();
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    chrome.element("sendAndEnd").click();
+    chrome.sendSnapshot("");
+    await flushPromises();
+    await flushPromises();
+
+    assert.equal(posts.length, 1);
+    assertReviewControlsRestored(chrome);
+    const hint = chrome.element("sendHint");
+    assert.equal(hint.hidden, false);
+    assert.equal(hint.classList.contains("persistent"), true);
+    assert.match(hint.textContent, /could not end the review/i);
+    assert.match(hint.textContent, /click Send & End to try again/i);
+    // No answer proves nothing about what the server stored, and nothing of the reviewer's is queued.
+    assert.doesNotMatch(hint.textContent, /nothing was sent|still queued|same batch/i);
+
+    failing = false;
+    chrome.element("chatInput").value = "Fix the header";
+    chrome.element("send").click();
+    chrome.sendSnapshot("");
+    await flushPromises();
+    await flushPromises();
+
+    assert.equal(posts.length, 2);
+    assert.deepEqual(
+      posts[1].prompts.map((prompt) => prompt.prompt),
+      ["Fix the header"],
+    );
+    assert.equal(posts[1].endSession, undefined);
+    assert.equal(hint.classList.contains("persistent"), false);
+  });
+}
+
+// The other half of the rule: words the reviewer wrote are never withdrawn by a failure.
+test("a failed Send & End keeps a batch the reviewer wrote for the retry", async () => {
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (!String(url).endsWith("/prompts")) return { ok: true, status: 200, json: async () => ({}) };
+      throw new TypeError("Failed to fetch");
+    },
+  });
+
+  chrome.element("chatInput").value = "Fix the header";
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Fix the header"],
+  );
+  assert.equal(chrome.storage.get("folio-axi:terminal:abc"), "true");
+  assert.equal(chrome.element("send").disabled, true);
+  assert.equal(chrome.element("sendAndEnd").disabled, false);
+  assert.match(chrome.element("sendHint").textContent, /click Send & End to retry the same batch/i);
+});
+
+// The server refuses the whole batch once the session has ended (a stale-page sweep, an agent's
+// `end`). The sentence was never sent and the reviewer never wrote it, so the ended card must not
+// count it among "your last answers" or offer it to copy.
+test("an empty Send & End refused because the session already ended leaves nothing unread", async () => {
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (!String(url).endsWith("/prompts")) return { ok: true, status: 200, json: async () => ({}) };
+      return {
+        ok: false,
+        status: 409,
+        json: async () => ({ status: "ended", error: "session already ended", ended_by: "agent" }),
+      };
+    },
+  });
+
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.element("endedOverlay").hidden, false);
+  assert.deepEqual(publicQueued(chrome), []);
+  assert.equal(chrome.element("queuedLog").innerHTML, "");
+  assert.equal(chrome.storage.has("folio-axi:queued:abc"), false);
+  assert.equal(chrome.element("endedNote").hidden, true);
+  assert.equal(chrome.element("endedCopyAnswers").hidden, true);
+});
+
+for (const [name, answer] of /** @type {[string, () => Promise<any>][]} */ ([
+  [
+    "gets no answer",
+    async () => {
+      throw new TypeError("Failed to fetch");
+    },
+  ],
+  [
+    "is refused (HTTP 409)",
+    async () => ({ ok: false, status: 409, json: async () => ({ status: "ended", error: "session already ended" }) }),
+  ],
+])) {
+  test(`an empty Send & End that ${name} after the session ended elsewhere leaves nothing unread`, async () => {
+    /** @type {(value?: unknown) => void} */
+    let answerPost = () => {};
+    const chrome = await createChromeHarness({
+      fetchImpl: async (url) => {
+        if (!String(url).endsWith("/prompts")) return { ok: true, status: 200, json: async () => ({}) };
+        await new Promise((resolve) => {
+          answerPost = resolve;
+        });
+        return answer();
+      },
+    });
+
+    chrome.element("sendAndEnd").click();
+    chrome.sendSnapshot("");
+    await flushPromises();
+    chrome.eventSource().listeners.get("ended")({ data: JSON.stringify({ ended_by: "agent" }) });
+    // While the batch is in flight its sentence is in the queue, and still not the reviewer's.
+    assert.deepEqual(publicQueued(chrome).map(stripAcceptanceMarker), [ACCEPTANCE_PROMPT]);
+    assert.equal(chrome.element("endedNote").hidden, true);
+    assert.equal(chrome.element("endedCopyAnswers").hidden, true);
+
+    answerPost();
+    await flushPromises();
+    await flushPromises();
+
+    assert.deepEqual(publicQueued(chrome), []);
+    assert.equal(chrome.element("queuedLog").innerHTML, "");
+    assert.equal(chrome.storage.has("folio-axi:queued:abc"), false);
+    assert.equal(chrome.element("endedNote").hidden, true);
+    assert.equal(chrome.element("endedCopyAnswers").hidden, true);
+    assert.equal(chrome.element("sendHint").classList.contains("persistent"), false);
+  });
+}
+
+// A reload while the batch is in flight brings the reservation back from sessionStorage. Restored
+// with only the generated sentence it would be the same dead end by another door, so it is
+// dropped: the reviewer clicks Send & End again and the sentence is chosen afresh.
+test("a reload does not restore a Send & End reservation that holds only the generated sentence", async () => {
+  const storage = new Map([
+    ["folio-axi:terminal:abc", "true"],
+    [
+      "folio-axi:queued:abc",
+      JSON.stringify([{ ...ACCEPTANCE_PROMPT, prompt_id: "generated-1", _lavishAcceptance: true }]),
+    ],
+  ]);
+  const posts = [];
+  const reloaded = await createChromeHarness({
+    storage,
+    fetchImpl: async (url, init = {}) => {
+      if (String(url).endsWith("/prompts")) posts.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  assertReviewControlsRestored(reloaded);
+  assert.equal(reloaded.element("queuedHint").hidden, true);
+  assert.equal(reloaded.element("sendHint").classList.contains("persistent"), false);
+  assert.equal(posts.length, 0, "nothing is sent on the reviewer's behalf by a reload");
+});
+
+test("a reload still restores a Send & End reservation that holds the reviewer's words", async () => {
+  const storage = new Map([
+    ["folio-axi:terminal:abc", "true"],
+    [
+      "folio-axi:queued:abc",
+      JSON.stringify([{ uid: "", prompt: "Fix the header", selector: "", tag: "message", text: "Freeform message" }]),
+    ],
+  ]);
+  const reloaded = await createChromeHarness({ storage });
+
+  assert.deepEqual(
+    reloaded.queued().map((prompt) => prompt.prompt),
+    ["Fix the header"],
+  );
+  assert.equal(storage.get("folio-axi:terminal:abc"), "true");
+  assert.equal(reloaded.element("send").disabled, true);
+  assert.equal(reloaded.element("sendAndEnd").disabled, false);
+});
+
+for (const status of [413, 400]) {
+  test(`a rejected empty Send & End shows no failure hint once the session already ended (HTTP ${status})`, async () => {
+    /** @type {(value?: unknown) => void} */
+    let answerPost = () => {};
+    const posts = [];
+    const chrome = await createChromeHarness({
+      fetchImpl: async (url, init = {}) => {
+        if (String(url).endsWith("/prompts")) {
+          posts.push(JSON.parse(init.body));
+          await new Promise((resolve) => {
+            answerPost = resolve;
+          });
+          return {
+            ok: false,
+            status,
+            json: async () => ({ rejected: [{ reason: "not-found" }], caps: {} }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+    chrome.element("sendHint").hidden = true;
+
+    chrome.element("sendAndEnd").click();
+    chrome.sendSnapshot("");
+    await flushPromises();
+    assert.equal(posts.length, 1);
+
+    chrome.eventSource().listeners.get("ended")({ data: JSON.stringify({ ended_by: "agent" }) });
+    answerPost();
+    await flushPromises();
+    await flushPromises();
+
+    assert.equal(chrome.element("sendHint").hidden, true);
+    assert.equal(chrome.element("sendHint").classList.contains("persistent"), false);
+    assert.doesNotMatch(chrome.element("sendHint").textContent, /nothing was sent|could not send/i);
+    assert.equal(chrome.element("endedOverlay").hidden, false);
+  });
+}
+
+test("an empty Send & End does not accept over a visible layout preparation failure", async () => {
+  let failPreparation = () => {};
+  const preparation = new Promise((_, reject) => {
+    failPreparation = () => reject(new Error("preparation unavailable"));
+  });
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/layout-warnings/queue")) return preparation;
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.eventSource().listeners.get("layout-warnings")({
+    data: JSON.stringify({ warnings: [warningPayload()] }),
+  });
+  const [row] = chrome.warningRows();
+  row.children[0].checked = true;
+  row.children[0].dispatch("change");
+
+  chrome.element("warningsQueueButton").click();
+  chrome.element("sendAndEnd").click();
+  failPreparation();
+  await flushPromises();
+  await flushPromises();
+
+  const snapshotRequests = () => chrome.postedToFrame.filter((message) => message.type === "lavish:requestSnapshot");
+  const snapshotRequestsBefore = snapshotRequests().length;
+  chrome.element("sendAndEnd").click();
+  await flushPromises();
   await flushPromises();
 
   assert.equal(
-    posts.some((post) => String(post.url).endsWith("/prompts")),
-    false,
+    snapshotRequests().length,
+    snapshotRequestsBefore,
+    "an empty accept-and-end must not start a terminal submission over the failed layout fixes",
   );
-  assert.equal(chrome.element("sendHint").hidden, false);
-  assert.match(chrome.element("sendHint").textContent, /End session/);
-  assert.equal(chrome.element("sendAndEnd").disabled, false);
+  assert.equal(chrome.queued().length, 0);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
 });
 
 test("an oversized terminal snapshot retries once without optional DOM context", async () => {
@@ -6092,6 +7076,228 @@ test("a queued Send refused because the session already ended marks the chrome r
   assert.equal(chrome.element("endedOverlay").hidden, false);
   // The rejected batch is not silently lost - it stays queued rather than looking delivered.
   assert.equal(chrome.queued().length, 1);
+});
+
+// ---- An ended page stays readable (upstream #508) ----
+
+function endSessionFromServer(chrome, endedBy = "user") {
+  chrome.eventSource().listeners.get("ended")({ data: JSON.stringify({ ended_by: endedBy }) });
+}
+
+// The control that tucks the ended card away. The client builds it, because it exists only once a
+// session has ended.
+function endedToggle(chrome) {
+  const toggle = chrome.element("endedOverlay").children.find((child) => child.id === "endedToggle");
+  assert.ok(toggle, "the ended overlay carries its reading toggle");
+  return toggle;
+}
+
+// The switch was only disabled on a live end, so it kept showing "on" (dimmed) while annotation
+// was actually off in the artifact.
+test("the Annotate switch reports off once the session ends and cannot be turned back on", async () => {
+  const chrome = await createChromeHarness();
+  chrome.sendFrameMessage({
+    type: "lavish:annotationMode",
+    artifact_load_token: chrome.artifactLoadToken(),
+    enabled: true,
+  });
+  assert.equal(chrome.element("annotation")["aria-pressed"], "true");
+
+  endSessionFromServer(chrome);
+  assert.equal(chrome.element("annotation")["aria-pressed"], "false");
+  assert.equal(chrome.element("annotation").disabled, true);
+
+  chrome.element("annotation").click();
+  chrome.dispatchDocumentKeydown({ key: "i", metaKey: true });
+  endedToggle(chrome).click();
+  chrome.element("annotation").click();
+  assert.equal(chrome.element("annotation")["aria-pressed"], "false");
+  assert.equal(
+    chrome.postedToFrame.filter((message) => message.type === "lavish:setAnnotationMode").at(-1).enabled,
+    false,
+  );
+
+  const reloaded = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialEnded: true, initialEndedBy: "user" },
+  });
+  assert.equal(reloaded.element("annotation")["aria-pressed"], "false");
+});
+
+test("an ended page can be read: the card tucks away, and comes back", async () => {
+  const chrome = await createChromeHarness();
+  const overlay = chrome.element("endedOverlay");
+  assert.equal(overlay.children.length, 0, "a live review has no reading toggle");
+
+  endSessionFromServer(chrome);
+  const toggle = endedToggle(chrome);
+  // By default the card covers the review, so nothing behind it takes focus.
+  assert.equal(toggle.textContent, "Read the page");
+  assert.equal(toggle.attrs["aria-expanded"], "true");
+  assert.equal(overlay.classList.contains("is-reading"), false);
+  assert.equal(chrome.frame.inert, true);
+  assert.equal(chrome.element("panelScroll").inert, true);
+
+  toggle.click();
+  assert.equal(overlay.hidden, false, "the ended card stays one click away");
+  assert.equal(overlay.classList.contains("is-reading"), true);
+  assert.equal(toggle.textContent, "Session ended · Show details");
+  assert.equal(toggle.attrs["aria-expanded"], "false");
+  assert.equal(chrome.frame.inert, false, "the artifact can be scrolled and read");
+  assert.equal(chrome.element("panelScroll").inert, false, "the conversation can be scrolled and read");
+  assert.equal(chrome.element("chatComposer").inert, true, "the composer stays out of reach");
+  for (const id of ["send", "sendAndEnd", "chatInput", "chatAttach", "annotation", "end", "moreButton"]) {
+    assert.equal(chrome.element(id).disabled, true, `${id} stays disabled while reading`);
+  }
+  assert.equal(
+    chrome.postedToFrame.filter((message) => message.type === "lavish:setAnnotationMode").at(-1).enabled,
+    false,
+    "reading never turns annotation back on in the artifact",
+  );
+
+  toggle.click();
+  assert.equal(overlay.classList.contains("is-reading"), false);
+  assert.equal(toggle.textContent, "Read the page");
+  assert.equal(toggle.attrs["aria-expanded"], "true");
+  assert.equal(chrome.frame.inert, true);
+  assert.equal(chrome.element("panelScroll").inert, true);
+});
+
+// With the artifact reachable again, its own controls work: a `data-lavish-question` form or a
+// `window.lavish.queuePrompt` button would otherwise queue notes nobody can send.
+test("a control on the page queues nothing once the session has ended", async () => {
+  const chrome = await createChromeHarness();
+  endSessionFromServer(chrome);
+  endedToggle(chrome).click();
+
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Use plan B", selector: "form#plan", tag: "choice", text: "B" },
+  });
+
+  assert.equal(chrome.queued().length, 0);
+  assert.equal(chrome.element("queuedLog").innerHTML, "");
+  assert.equal(chrome.element("queuedHint").hidden, true);
+});
+
+// Dropping it silently looked like a broken button. In reading mode the composer is inert and
+// the ended card is tucked away, so the card comes back: its status line is the one notice the
+// chrome has that is in reach at every width once a session has ended.
+test("a control used while reading an ended page brings the ended card back with the reason", async () => {
+  const sentUnread = { role: "user", text: "Fix the title", at: "2026-11-22T01:00:00.000Z" };
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialChat: [sentUnread] },
+  });
+  endSessionFromServer(chrome);
+  const overlay = chrome.element("endedOverlay");
+  const note = chrome.element("endedNote");
+  const toggle = endedToggle(chrome);
+  assert.match(note.textContent, /has not read your last answers yet/);
+
+  toggle.click();
+  assert.equal(overlay.classList.contains("is-reading"), true);
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Use plan B", selector: "form#plan", tag: "choice", text: "B" },
+  });
+
+  assert.equal(chrome.queued().length, 0, "still nothing is queued");
+  assert.equal(overlay.classList.contains("is-reading"), false, "the ended card is back over the page");
+  assert.equal(chrome.frame.inert, true);
+  assert.equal(note.hidden, false);
+  assert.equal(note.textContent, "The session has ended, so this was not queued.");
+  assert.equal(chrome.focusLog.at(-1), toggle.id, "focus lands on the one control in reach");
+  assert.equal(toggle.attrs["aria-describedby"], "endedNote", "the focused control is described by the line");
+  // Announced politely: the line is the card's status region in the served page.
+  assert.match(
+    createChromeHtml({ key: "abc", file: "/tmp/artifact.html" }),
+    /<p class="ended-note" id="endedNote" role="status" hidden>/,
+  );
+
+  // Going back to reading retires the line; the card then says what it said before.
+  toggle.click();
+  assert.equal(toggle.attrs["aria-describedby"], undefined);
+  toggle.click();
+  assert.match(note.textContent, /has not read your last answers yet/);
+});
+
+test("the not-queued line shows only for a control used in reading mode", async () => {
+  const chrome = await createChromeHarness();
+  endSessionFromServer(chrome);
+  const note = chrome.element("endedNote");
+  const focusBefore = chrome.focusLog.length;
+
+  // Behind the card the artifact is inert: only a script could send this, and it must not be
+  // able to rewrite the card or pull focus, over and over.
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Use plan B", selector: "form#plan", tag: "choice", text: "B" },
+  });
+  assert.equal(note.hidden, true);
+  assert.equal(chrome.focusLog.length, focusBefore);
+
+  // With nothing unread, the line is all the card adds, and it goes again with the next read.
+  const toggle = endedToggle(chrome);
+  toggle.click();
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Use plan B", selector: "form#plan", tag: "choice", text: "B" },
+  });
+  assert.equal(note.hidden, false);
+  assert.equal(note.textContent, "The session has ended, so this was not queued.");
+  toggle.click();
+  toggle.click();
+  assert.equal(note.hidden, true);
+});
+
+test("a note left queued by a refused send cannot be removed once the page is read-only", async () => {
+  const chrome = await createChromeHarness({
+    fetchImpl: async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({ status: "ended", error: "session already ended", ended_by: "agent" }),
+    }),
+  });
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Too late", selector: "button#ship", tag: "choice", text: "Ship" },
+  });
+  chrome.element("send").onclick();
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+  await flushPromises();
+  assert.equal(chrome.queued().length, 1);
+
+  endedToggle(chrome).click();
+  const remove = chrome.element("queued-remove-0");
+  assert.equal(remove.disabled, true);
+  remove.dispatch("click", { stopPropagation() {} });
+  chrome.element("queuedLog").dispatch("click", {
+    target: { closest: (selector) => (selector === ".bubble.queued" ? { dataset: { index: "0" } } : null) },
+  });
+  assert.equal(chrome.queued().length, 1, "the unsent note is kept for Copy my answers");
+  assert.doesNotMatch(chrome.element("queuedLog").innerHTML, /queued-edit-input/);
+});
+
+test("on a phone an ended page in reading mode gives the dock back and the raised sheet can be read", async () => {
+  const chrome = await createChromeHarness({ mobile: true });
+  endSessionFromServer(chrome);
+  assert.equal(sheetState(chrome).scrollInert, true);
+
+  endedToggle(chrome).click();
+  assert.equal(chrome.frame.inert, false);
+  assert.equal(sheetState(chrome).scrollInert, true, "the docked half of the sheet is still off screen");
+
+  chrome.element("panelHead").dispatch("click", {});
+  const raised = sheetState(chrome);
+  assert.equal(raised.open, true);
+  assert.equal(raised.scrollInert, false, "the conversation can be read");
+  assert.equal(raised.composerInert, true, "the composer stays out of reach");
+  assert.equal(raised.summary, "Session ended");
+  assert.equal(chrome.frame.inert, true, "a raised sheet still covers the artifact");
+
+  chrome.setMobile(false);
+  assert.equal(chrome.element("panelScroll").inert, false);
+  assert.equal(chrome.element("chatComposer").inert, true);
 });
 
 for (const enabled of [true, false]) {
@@ -6828,6 +8034,41 @@ test("an artifact that speaks late retires the silent artifact notice", async ()
   assert.equal(chrome.element("artifactSilentNotice").hidden, true);
 });
 
+// Reveal-ready is the first thing a healthy artifact says now, so it has to count as speaking: the
+// frame is not silent, and the empty-frame notice is for a frame that never says anything.
+test("an artifact whose only message is reveal-ready is never probed or called silent", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({
+    artifactSrc: "/artifact/abc/index.html",
+    fetchImpl: async (url, init) => {
+      posts.push({ url, body: init && init.body ? JSON.parse(init.body) : null });
+      return { ok: true, status: 200, json: async () => ({ warnings: [] }) };
+    },
+  });
+
+  chrome.element("artifact").dispatch("load");
+  chrome.sendFrameMessage({ artifact_load_token: chrome.artifactLoadToken(), type: "lavish:revealReady" });
+  assert.equal(chrome.element("layoutGateOverlay").hidden, true);
+  chrome.runTimers(8000);
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(
+    posts.some((post) => String(post.url).includes("probe=1")),
+    false,
+  );
+  assert.equal(chrome.element("artifactSilentNotice").hidden, true);
+});
+
+test("a late reveal-ready retires the silent artifact notice", async () => {
+  const chrome = await silentArtifactChrome();
+  assert.equal(chrome.element("artifactSilentNotice").hidden, false);
+
+  chrome.sendFrameMessage({ artifact_load_token: chrome.artifactLoadToken(), type: "lavish:revealReady" });
+  assert.equal(chrome.element("artifactSilentNotice").hidden, true);
+  assert.equal(chrome.element("layoutGateOverlay").hidden, true);
+});
+
 test("an artifact that speaks while the probe is in flight never shows the silent notice", async () => {
   let answerProbe = () => {};
   const chrome = await createChromeHarness({
@@ -7428,6 +8669,238 @@ test("the dock summarizes what the user should know while the sheet is down", as
   chrome.eventSource().listeners.get("agent-reply")({ data: JSON.stringify({ text: "Done." }) });
   chrome.element("panelHead").dispatch("click", {});
   assert.equal(sheetState(chrome).summary, "Agent is working…");
+});
+
+// Regression (upstream PR 486): on a phone the conversation is a closed sheet, and "Could not send"
+// or "Folio was stopped" lived only inside it - the visible dock just read "1 queued", so the page
+// looked fine while the note was stranded.
+test("the closed dock shows a failed send and a stopped server, not just the queue count", async () => {
+  const chrome = await createChromeHarness({
+    mobile: true,
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) throw new TypeError("Failed to fetch");
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Call this Payment method", selector: "h2", tag: "element", text: "Payment" },
+  });
+  assert.equal(sheetState(chrome).summary, "1 queued");
+
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 body");
+  for (let i = 0; i < 4; i += 1) await flushPromises();
+  let state = sheetState(chrome);
+  assert.equal(state.open, false, "the sheet stays closed");
+  assert.equal(state.summary, "Could not send · 1 queued");
+  assert.match(state.summaryClass, /is-alert/);
+  assert.doesNotMatch(state.summaryClass, /is-accent/);
+  assert.match(String(chrome.element("panelHead").classList), /has-alert/);
+  assert.match(String(chrome.element("panelHead").classList), /is-fresh/, "a new problem pulses the dock");
+  assert.match(chrome.element("queuedLog").innerHTML, /<small>Queued /, "the note itself reads Queued, not Sending");
+  chrome.element("panelHead").classList.remove("is-fresh");
+  chrome.eventSource().listeners.get("agent-presence")({ data: JSON.stringify({ state: "listening" }) });
+  assert.equal(sheetState(chrome).summary, "Could not send · 1 queued");
+  assert.doesNotMatch(String(chrome.element("panelHead").classList), /is-fresh/, "the same problem pulses once");
+
+  // The server going away outranks the failed send: it is why the send failed.
+  chrome.eventSource().listeners.get("chrome-outdated")({ data: JSON.stringify({ reason: "stop" }) });
+  state = sheetState(chrome);
+  assert.equal(state.summary, "Folio stopped · 1 queued");
+  assert.match(state.summaryClass, /is-alert/);
+
+  // Dismissing the banner inside the sheet brings back the send failure it was covering.
+  chrome.element("outdatedDismiss").onclick();
+  assert.equal(sheetState(chrome).summary, "Could not send · 1 queued");
+
+  // Raising the sheet shows the full message, so the edge on the dock is no longer owed.
+  chrome.element("panelHead").dispatch("click", {});
+  assert.match(chrome.element("sendHint").textContent, /Could not send\. Your feedback is still queued/);
+});
+
+// Regression: a stalled send that then went through cleared the stall flag before the hint, so the
+// dock briefly read "Could not send" and pulsed for a send that succeeded.
+test("a stalled send that succeeds never flashes a send failure on the closed dock", async () => {
+  let resolvePost = (_value) => {};
+  const chrome = await createChromeHarness({
+    mobile: true,
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) return new Promise((resolve) => (resolvePost = resolve));
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Call this Payment method", selector: "h2", tag: "element", text: "Payment" },
+  });
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+  chrome.runTimers(10_000);
+  let state = sheetState(chrome);
+  assert.equal(state.summary, "Still sending… · 1 queued");
+  assert.match(state.summaryClass, /is-warn/);
+  const summaries = [];
+  const summary = chrome.element("panelSummary");
+  let current = summary.textContent;
+  Object.defineProperty(summary, "textContent", {
+    configurable: true,
+    get: () => current,
+    set: (value) => {
+      current = value;
+      summaries.push(value);
+    },
+  });
+
+  chrome.element("panelHead").classList.remove("is-fresh");
+  resolvePost({ ok: true, json: async () => ({}) });
+  for (let i = 0; i < 4; i += 1) await flushPromises();
+  state = sheetState(chrome);
+  assert.equal(chrome.queued().length, 0);
+  assert.doesNotMatch(state.summaryClass, /is-alert|is-warn/);
+  assert.ok(summaries.length > 0, "the dock re-rendered after the send");
+  assert.equal(
+    summaries.some((text) => /Could not send/.test(text)),
+    false,
+    "the dock never claims the delivered send failed",
+  );
+  assert.doesNotMatch(String(chrome.element("panelHead").classList), /is-fresh|has-alert/);
+});
+
+test("the closed dock says why the server was replaced", async () => {
+  const chrome = await createChromeHarness({ mobile: true });
+  sendChromeOutdated(chrome, "upgrade");
+  let state = sheetState(chrome);
+  assert.equal(state.summary, "Folio updated · reload");
+  assert.match(state.summaryClass, /is-warn/);
+
+  sendChromeOutdated(chrome, "local-build");
+  state = sheetState(chrome);
+  assert.equal(state.summary, "Folio restarted · reload", "a local build is a restart, not an update");
+  assert.match(state.summaryClass, /is-warn/);
+  assert.doesNotMatch(String(chrome.element("panelHead").classList), /has-alert|is-fresh/, "a warning does not pulse");
+});
+
+test("the closed dock says when the live connection to Folio is lost", async () => {
+  const chrome = await createChromeHarness({ mobile: true });
+  for (let failure = 0; failure < 5; failure += 1) {
+    const socket = chrome.webSocketAt(chrome.webSocketCount() - 1);
+    socket.protocolListeners.get("close")({});
+    chrome.runTimers();
+  }
+  let state = sheetState(chrome);
+  assert.equal(state.summary, "Folio unreachable");
+  assert.match(state.summaryClass, /is-alert/);
+
+  // Dismissing the banner does not make the dock claim all is well while it is still down.
+  chrome.element("outdatedDismiss").onclick();
+  assert.equal(sheetState(chrome).summary, "Folio unreachable");
+
+  const socket = chrome.webSocketAt(chrome.webSocketCount() - 1);
+  socket.protocolListeners.get("open")({});
+  state = sheetState(chrome);
+  assert.equal(state.summary, "Saved for the agent");
+  assert.doesNotMatch(state.summaryClass, /is-alert/);
+  assert.doesNotMatch(String(chrome.element("panelHead").classList), /has-alert/);
+});
+
+test("the closed dock says when another tab took the review over", async () => {
+  const chrome = await createChromeHarness({
+    mobile: true,
+    artifactSrc: "/artifact/abc/index.html",
+    sessionData: {
+      ...defaultSessionData,
+      chromeLoadToken: "old-handoff",
+      initialArtifactRevision: 4,
+      initialArtifactLoadToken: "live-load",
+    },
+    beginLoadResponses: [{ ok: false, status: 409, json: async () => ({ status: "superseded" }) }],
+  });
+  await flushPromises();
+  await flushPromises();
+  assert.equal(chrome.element("handoffBanner").hidden, false);
+  const state = sheetState(chrome);
+  assert.equal(state.summary, "Open in another tab");
+  assert.match(state.summaryClass, /is-warn/);
+});
+
+// Folio differs from upstream here on purpose: a sent note nobody has read yet is the normal state
+// between agent turns (hooks deliver it when the session is next active), so the dock keeps saying
+// it is saved instead of warning that no agent is listening.
+test("the closed dock does not treat a saved, unread note as trouble", async () => {
+  const chrome = await createChromeHarness({
+    mobile: true,
+    sessionData: {
+      ...defaultSessionData,
+      initialChat: [
+        { role: "user", kind: "message", text: "Ship it", at: "2026-11-09T10:00:00.000Z", prompt_id: "n1" },
+      ],
+      initialChatRevision: 1,
+    },
+  });
+  let state = sheetState(chrome);
+  assert.equal(state.summary, "Saved for the agent");
+  assert.doesNotMatch(state.summaryClass, /is-alert|is-warn/);
+
+  chrome.eventSource().listeners.get("agent-session")({ data: JSON.stringify({ closed: true }) });
+  state = sheetState(chrome);
+  assert.equal(state.summary, "Agent session closed");
+  assert.doesNotMatch(state.summaryClass, /is-alert|is-warn/);
+});
+
+test("a collapsed desktop panel marks its toggle when a send fails", async () => {
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) throw new TypeError("Failed to fetch");
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.element("sidebarToggle").dispatch("click", {});
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Tighten", selector: "h2", tag: "element", text: "Payment" },
+  });
+  const toggle = chrome.element("sidebarToggle");
+  assert.equal(toggle["aria-label"], "Show conversation (1 queued)");
+  assert.doesNotMatch(String(toggle.classList), /is-alert/);
+
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 body");
+  for (let i = 0; i < 4; i += 1) await flushPromises();
+  assert.match(String(toggle.classList), /is-alert/);
+  assert.equal(toggle["aria-label"], "Show conversation (Could not send · 1 queued)");
+  assert.equal(toggle.title, toggle["aria-label"]);
+  assert.equal(chrome.element("sidebarToggleCount").textContent, "1", "the count stays beside the alert");
+
+  // Showing the panel puts the full message on screen, so the toggle goes quiet.
+  toggle.dispatch("click", {});
+  assert.doesNotMatch(String(toggle.classList), /is-alert/);
+  assert.equal(toggle["aria-label"], "Hide conversation");
+});
+
+test("an ended session shows no trouble on the dock or the toggle", async () => {
+  const chrome = await createChromeHarness({
+    mobile: true,
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) throw new TypeError("Failed to fetch");
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Call this Payment method", selector: "h2", tag: "element", text: "Payment" },
+  });
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 body");
+  for (let i = 0; i < 4; i += 1) await flushPromises();
+  assert.equal(sheetState(chrome).summary, "Could not send · 1 queued");
+
+  chrome.eventSource().listeners.get("ended")({ data: JSON.stringify({ ended_by: "agent" }) });
+  const state = sheetState(chrome);
+  assert.equal(state.summary, "Session ended");
+  assert.doesNotMatch(state.summaryClass, /is-alert|is-warn/);
+  assert.doesNotMatch(String(chrome.element("panelHead").classList), /has-alert/);
 });
 
 test("the dock reports an ended session", async () => {
@@ -8924,6 +10397,119 @@ test("the artifact learns which elements carry a queued note, never the note its
   assert.deepEqual(JSON.parse(JSON.stringify(anchors)), { type: "lavish:queuedAnchors", selectors: ["main > h2"] });
 });
 
+// Upstream #336: the artifact marks a `data-lavish-question` wrapper whose answer is waiting to be
+// sent. The chrome owns the queue, so the artifact is told which questions those are and nothing
+// else; it never decides this from its own `queuePrompt` call.
+function queuedQuestionPosts(chrome) {
+  return chrome.postedToFrame
+    .filter((message) => message.type === "lavish:queuedQuestions")
+    .map((message) => [...message.keys]);
+}
+
+function queueAnswer(chrome, text, extra = {}) {
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: text, selector: "form#plan", tag: "choice", text, ...extra },
+  });
+}
+
+test("the chrome tells the artifact which questions have an answer in the queue", async () => {
+  const chrome = await createChromeHarness();
+  assert.deepEqual(queuedQuestionPosts(chrome), [], "nothing is said while nothing is queued");
+
+  queueAnswer(chrome, "Use plan A", { _lavishQueueKey: "question:plan" });
+  // A page that chose its own queueKey inside a question wrapper still names the question.
+  queueAnswer(chrome, "Keep audit logs", { _lavishQueueKey: "audit", _lavishQuestionKey: "question:audit-logs" });
+  // Neither a custom key on its own nor an annotation says anything about a question.
+  queueAnswer(chrome, "Ship on Friday", { _lavishQueueKey: "ship-date" });
+  queueAnswer(chrome, "Make this heading bigger");
+
+  assert.deepEqual(queuedQuestionPosts(chrome).at(-1), ["question:plan", "question:audit-logs"]);
+  assert.equal(queuedQuestionPosts(chrome).length, 2, "notes that answer no question post nothing new");
+});
+
+test("a re-answer under the same key keeps the question listed once", async () => {
+  const chrome = await createChromeHarness();
+  queueAnswer(chrome, "Use plan A", { _lavishQueueKey: "question:plan" });
+  queueAnswer(chrome, "Use plan B", { _lavishQueueKey: "question:plan" });
+
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Use plan B"],
+  );
+  assert.deepEqual(queuedQuestionPosts(chrome), [["question:plan"]], "one question, told once");
+});
+
+test("removing a queued answer takes its question off the artifact's list", async () => {
+  const chrome = await createChromeHarness();
+  queueAnswer(chrome, "Use plan A", { _lavishQueueKey: "question:plan" });
+
+  chrome.element("queued-remove-0").dispatch("click", { stopPropagation() {} });
+
+  assert.deepEqual(chrome.queued(), []);
+  assert.deepEqual(queuedQuestionPosts(chrome), [["question:plan"], []]);
+});
+
+test("a sent answer leaves the artifact's list once the server has accepted it", async () => {
+  const chrome = await createChromeHarness({ fetchImpl: async () => ({ ok: true }) });
+  queueAnswer(chrome, "Use plan A", { _lavishQueueKey: "question:plan" });
+
+  chrome.element("send").onclick();
+  assert.deepEqual(queuedQuestionPosts(chrome).at(-1), ["question:plan"], "still queued while the send is in flight");
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+
+  assert.equal(chrome.queued().length, 0);
+  assert.deepEqual(queuedQuestionPosts(chrome), [["question:plan"], []]);
+});
+
+// A live reload replaces the artifact document, and with it everything the SDK knew.
+test("a reloaded artifact is told again which questions are queued", async () => {
+  const storage = new Map([
+    [
+      "folio-axi:queued:abc",
+      JSON.stringify([
+        { prompt: "Use plan A", selector: "form#plan", tag: "choice", text: "A", _lavishQueueKey: "question:plan" },
+      ]),
+    ],
+  ]);
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html", storage });
+
+  chrome.postedToFrame.length = 0;
+  chrome.frame.dispatch("load");
+
+  assert.deepEqual(queuedQuestionPosts(chrome), [["question:plan"]]);
+});
+
+// A refused send can leave a note in the queue of a page that has ended. It can never be sent, so
+// the page must not go on saying the answer is queued.
+test("an ended page lists no queued questions, whatever is left in its queue", async () => {
+  const chrome = await createChromeHarness();
+  queueAnswer(chrome, "Use plan A", { _lavishQueueKey: "question:plan" });
+  assert.deepEqual(queuedQuestionPosts(chrome).at(-1), ["question:plan"]);
+
+  endSessionFromServer(chrome);
+  assert.equal(chrome.queued().length, 1);
+  assert.deepEqual(queuedQuestionPosts(chrome).at(-1), []);
+
+  endedToggle(chrome).click();
+  queueAnswer(chrome, "Use plan B", { _lavishQueueKey: "question:plan" });
+  chrome.frame.dispatch("load");
+  assert.deepEqual(queuedQuestionPosts(chrome).at(-1), [], "reading an ended page marks nothing as queued");
+});
+
+// The artifact walks the list newest first, so a selector a newer note carries again must sit at
+// that newer note, after a selector queued in between; otherwise the in-between note would win.
+test("the artifact's queued-anchor list places each selector at its newest note", async () => {
+  const chrome = await createChromeHarness();
+  queueHeadingNote(chrome, "Make this heading bigger", "main > h2");
+  queueHeadingNote(chrome, "Make this heading blue", "main > h2:nth-of-type(2)");
+  queueHeadingNote(chrome, "Make this heading bold", "main > h2");
+
+  const anchors = chrome.postedToFrame.filter((message) => message.type === "lavish:queuedAnchors").at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(anchors.selectors)), ["main > h2:nth-of-type(2)", "main > h2"]);
+});
+
 test("clicking an annotated element in the artifact opens its queued note", async () => {
   const chrome = await createChromeHarness();
   queueHeadingNote(chrome, "First thought");
@@ -9276,6 +10862,31 @@ test("whiteboard init flags libraries that changed between the libraries and sou
   });
   assert.equal(failed.librariesUnavailable, true);
   assert.equal(JSON.stringify(failed.libraries), "[]");
+});
+
+// A selector past the 240/300-char caps that table-cell.js and layout-warnings.js put on
+// their own target fields still anchors in full: the queued-anchor list and the reopen lookup
+// use `prompt.selector`, which the chrome never shortens.
+test("a queued note with a very long selector is announced and reopened by its full selector", async () => {
+  const chrome = await createChromeHarness();
+  const selector = "html > body > " + Array.from({ length: 120 }, () => "div").join(" > ") + " > td";
+  assert.ok(selector.length > 512);
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: {
+      prompt: "Fix this cell",
+      selector,
+      tag: "td",
+      text: "42",
+      target: { type: "table-cell", selector: selector.slice(0, 240), rowLabel: "", columnLabel: "", text: "42" },
+    },
+  });
+
+  const anchors = chrome.postedToFrame.filter((message) => message.type === "lavish:queuedAnchors").at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(anchors)).selectors, [selector]);
+
+  chrome.sendFrameMessage({ type: "lavish:editQueuedAnchor", selector });
+  assert.match(chrome.element("queuedLog").innerHTML, /class="queued-edit-input"[^>]*>Fix this cell</);
 });
 
 // ---- Desktop conversation panel collapse ----
@@ -9667,4 +11278,657 @@ test("the ended card escapes an agent reply that carries no rendered html", asyn
     '<div class="bubble-text">&lt;script&gt;x&lt;/script&gt;</div>',
   );
   assert.equal(chrome.element("endedCopyAnswers").hidden, true);
+});
+// Unsent notes used to live only in the tab's sessionStorage: closing the tab (or an in-app
+// browser that discards it) lost them, and reopening the link showed an empty queue (upstream
+// #323, PR 485). The chrome now mirrors them to the server, and a tab opened later adopts them.
+test("queued notes are mirrored to the server as they change", async () => {
+  const chrome = await createChromeHarness();
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Shorter headline", selector: "h1", tag: "h1", text: "Plan" },
+  });
+  await flushPromises();
+  const saved = chrome.draftRequests.at(-1);
+  assert.equal(saved.init.method, "PUT");
+  assert.equal(saved.url, "/api/abc/drafts");
+  assert.equal(saved.init.keepalive, true, "a save started as the tab closes still lands");
+  assertPromptIdentity(saved.body.tab);
+  assert.equal(chrome.storage.get("folio-axi:draft-tab:abc"), saved.body.tab, "a reload keeps the same record");
+  assert.deepEqual(
+    saved.body.queue.map((prompt) => prompt.prompt),
+    ["Shorter headline"],
+  );
+  assert.equal(saved.body.queue[0].prompt_id, chrome.queued()[0].prompt_id);
+
+  const [removeButton] = chrome.element("queuedLog").querySelectorAll(".queued-remove");
+  removeButton.click({ stopPropagation() {}, preventDefault() {} });
+  await flushPromises();
+  await flushPromises();
+  assert.deepEqual(chrome.draftRequests.at(-1).body.queue, []);
+});
+
+test("a draft save made while another is in flight is sent after it, never dropped", async () => {
+  /** @type {() => void} */
+  let release = () => {};
+  const chrome = await createChromeHarness({
+    draftResponses: [new Promise((resolve) => (release = () => resolve({ ok: true, json: async () => ({}) })))],
+  });
+  chrome.sendFrameMessage({ type: "lavish:queuePrompt", prompt: { prompt: "One", selector: "h1", tag: "h1" } });
+  chrome.sendFrameMessage({ type: "lavish:queuePrompt", prompt: { prompt: "Two", selector: "p", tag: "p" } });
+  await flushPromises();
+  assert.equal(chrome.draftRequests.length, 1);
+  release();
+  await flushPromises();
+  await flushPromises();
+  assert.equal(chrome.draftRequests.length, 2);
+  assert.deepEqual(
+    chrome.draftRequests[1].body.queue.map((prompt) => prompt.prompt),
+    ["One", "Two"],
+  );
+});
+
+test("a new tab adopts the unsent notes an earlier tab left on the server", async () => {
+  const earlier = {
+    tab: "closedTab",
+    queue: [
+      { prompt: "Shorter headline", selector: "h1", tag: "h1", text: "Plan", prompt_id: "note-1" },
+      { prompt: "Already sent", selector: "p", tag: "p", prompt_id: "note-sent" },
+      { prompt: "Plan B", selector: "#b", tag: "choice", _lavishQueueKey: "plan", prompt_id: "note-2" },
+    ],
+    review_state: { card: { selector: "h2", text: "Half-written thought" } },
+    seq: 41,
+    updated_at: "2026-11-09T10:00:00.000Z",
+  };
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialDrafts: [earlier], initialChatAckIds: ["note-sent"] },
+    artifactSrc: "/artifact/abc/index.html",
+  });
+  await flushPromises();
+
+  assert.deepEqual(
+    chrome.queued().map((prompt) => [prompt.prompt, prompt.prompt_id]),
+    [
+      ["Shorter headline", "note-1"],
+      ["Plan B", "note-2"],
+    ],
+    "identity is kept, so a note the other tab also sends settles here instead of sending twice",
+  );
+  assert.match(chrome.element("queuedLog").innerHTML, /Shorter headline/);
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.equal(chrome.element("sendHint").textContent, "Restored 2 unsent notes saved with this review.");
+
+  const adoption = chrome.draftRequests.at(-1).body;
+  assert.deepEqual(
+    adoption.adopted,
+    [{ tab: "closedTab", seq: 41, review_state: true }],
+    "the earlier tab's record is retired in the same write, at the seq this tab was served",
+  );
+  assert.notEqual(adoption.tab, "closedTab");
+  assert.deepEqual(
+    adoption.queue.map((prompt) => prompt.prompt_id),
+    ["note-1", "note-2"],
+  );
+
+  // The open card's text comes back too, through the same replay a reload uses.
+  chrome.frame.dispatch("load");
+  const restore = chrome.postedToFrame.findLast((message) => message.type === "lavish:restoreReviewState");
+  assert.equal(restore?.state?.card?.text, "Half-written thought");
+
+  // Once confirmed, the adopted record is not named again.
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Third", selector: "p", tag: "p" },
+    artifact_load_token: chrome.artifactLoadToken(),
+  });
+  for (let i = 0; i < 4; i += 1) await flushPromises();
+  assert.equal(chrome.draftRequests.at(-1).body.queue.length, 3);
+  assert.equal(chrome.draftRequests.at(-1).body.adopted, undefined);
+});
+
+test("two tabs: this tab's own answer wins over an adopted one with the same replace-key", async () => {
+  const chrome = await createChromeHarness({
+    storedQueue: [{ prompt: "Plan A", selector: "#a", tag: "choice", _lavishQueueKey: "plan", prompt_id: "mine" }],
+    sessionData: {
+      ...defaultSessionData,
+      initialDrafts: [
+        {
+          tab: "otherTab",
+          queue: [{ prompt: "Plan B", selector: "#b", tag: "choice", _lavishQueueKey: "plan", prompt_id: "theirs" }],
+          review_state: null,
+          updated_at: "2026-11-09T10:00:00.000Z",
+        },
+      ],
+    },
+  });
+  await flushPromises();
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Plan A"],
+  );
+  assert.deepEqual(chrome.draftRequests.at(-1).body.adopted, [{ tab: "otherTab", seq: 0, review_state: true }]);
+});
+
+test("annotation-card typing is saved after a pause and flushed when the page is hidden", async () => {
+  const chrome = await createChromeHarness();
+  const card = { card: { selector: "h1", text: "Half a thought" }, fields: [] };
+  chrome.sendFrameMessage({ type: "lavish:reviewState", state: card });
+  await flushPromises();
+  assert.equal(chrome.draftRequests.length, 0, "typing is debounced");
+
+  chrome.setVisibility("hidden");
+  await flushPromises();
+  assert.equal(chrome.draftRequests.length, 1);
+  assert.equal(chrome.draftRequests[0].init.keepalive, true);
+  assert.deepEqual(chrome.draftRequests[0].body.review_state, { card: card.card });
+
+  // Nothing changed since the server confirmed it, so hiding again sends nothing.
+  chrome.setVisibility("hidden");
+  for (const handler of chrome.windowListeners.get("pagehide") || []) handler({});
+  await flushPromises();
+  assert.equal(chrome.draftRequests.length, 1);
+
+  // Opening a disclosure is review state too, but not the reviewer's words: nothing to save.
+  chrome.sendFrameMessage({ type: "lavish:reviewState", state: { details: ["#more"] } });
+  chrome.runTimers(400);
+  await flushPromises();
+  assert.equal(chrome.draftRequests.length, 1);
+
+  // A further edit is saved by the debounce timer.
+  chrome.sendFrameMessage({ type: "lavish:reviewState", state: { card: { selector: "h1", text: "A whole thought" } } });
+  chrome.runTimers(400);
+  await flushPromises();
+  assert.equal(chrome.draftRequests.at(-1).body.review_state.card.text, "A whole thought");
+});
+
+test("an ended review shows the saved drafts read-only, for Copy my answers, and never writes them", async () => {
+  const chrome = await createChromeHarness({
+    sessionData: {
+      ...defaultSessionData,
+      initialEnded: true,
+      initialDrafts: [
+        {
+          tab: "otherTab",
+          queue: [{ prompt: "Late thought", selector: "h1", tag: "h1", prompt_id: "late" }],
+          review_state: { card: { selector: "p", text: "Never restored on an ended page" } },
+          seq: 3,
+          updated_at: "2026-11-09T10:00:00.000Z",
+        },
+      ],
+    },
+  });
+  chrome.setVisibility("hidden");
+  for (const handler of chrome.windowListeners.get("pagehide") || []) handler({});
+  await flushPromises();
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Late thought"],
+  );
+  assert.equal(chrome.draftRequests.length, 0, "an ended page neither saves nor retires a draft");
+  assert.equal(chrome.element("send").disabled, true);
+  assert.equal(chrome.element("endedCopyAnswers").hidden, false);
+  chrome.element("endedCopyAnswers").click();
+  await flushPromises();
+  assert.match(chrome.clipboardWrites.at(-1) || "", /1\. \[[^\]]*\] Late thought/);
+});
+
+test("the chrome's own ending sentence is never saved as the reviewer's draft", async () => {
+  const chrome = await createChromeHarness({
+    fetchImpl: async () => new Promise(() => {}),
+    // The boot write that retires another tab's record fails, so the retirement is still owed and
+    // queueing the sentence makes the chrome write its drafts again.
+    draftResponses: [{ ok: false, status: 500, json: async () => ({}) }],
+    sessionData: {
+      ...defaultSessionData,
+      initialChatAckIds: ["sent-1"],
+      initialDrafts: [
+        {
+          tab: "otherTab",
+          queue: [{ prompt: "Sent already", selector: "h1", tag: "h1", prompt_id: "sent-1" }],
+          review_state: null,
+          seq: 2,
+          updated_at: "2026-11-09T10:00:00.000Z",
+        },
+      ],
+    },
+  });
+  await flushPromises();
+  const bootWrites = chrome.draftRequests.length;
+  chrome.element("sendAndEnd").click();
+  for (let i = 0; i < 4; i += 1) await flushPromises();
+  assert.ok(
+    chrome.queued().some((prompt) => prompt.prompt === "Review accepted. No comments."),
+    "Send & End queued its sentence",
+  );
+  assert.ok(chrome.draftRequests.length > bootWrites, "the queue change was mirrored");
+  for (const request of chrome.draftRequests) {
+    assert.deepEqual(request.body.queue, []);
+    assert.doesNotMatch(JSON.stringify(request.body), /Review accepted|_lavishAcceptance/);
+  }
+});
+
+test("two tabs: a restored note another tab sends settles here and is never sent from here", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/prompts")) posts.push(init);
+      return { ok: true, json: async () => ({}) };
+    },
+    sessionData: {
+      ...defaultSessionData,
+      initialDrafts: [
+        {
+          tab: "otherTab",
+          queue: [{ prompt: "Shared note", selector: "h1", tag: "h1", prompt_id: "shared-1" }],
+          review_state: null,
+          seq: 7,
+          updated_at: "2026-11-09T10:00:00.000Z",
+        },
+      ],
+    },
+  });
+  await flushPromises();
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt_id),
+    ["shared-1"],
+  );
+  // The other tab, still open on another device, sends the note first.
+  liveEvent(chrome, "chat-sync", {
+    chat: [{ role: "user", text: "Shared note", prompt_id: "shared-1", at: "2026-11-09T10:01:00.000Z" }],
+    chat_revision: 1,
+  });
+  for (let i = 0; i < 4; i += 1) await flushPromises();
+  assert.deepEqual(chrome.queued(), [], "settled by the transcript, by identity");
+  assert.equal(posts.length, 0, "this tab sent nothing");
+  assert.deepEqual(chrome.draftRequests.at(-1).body.queue, [], "and its saved copy no longer holds it");
+});
+
+test("a draft write refused because the page ended makes the page read-only", async () => {
+  const chrome = await createChromeHarness({
+    draftResponses: [{ ok: false, status: 409, json: async () => ({ status: "ended", ended_by: "agent" }) }],
+  });
+  chrome.sendFrameMessage({ type: "lavish:queuePrompt", prompt: { prompt: "One", selector: "h1", tag: "h1" } });
+  for (let i = 0; i < 4; i += 1) await flushPromises();
+  assert.equal(chrome.element("send").disabled, true);
+  assert.equal(chrome.element("endedOverlay").hidden, false);
+  assert.equal(chrome.element("draftSaveBanner").hidden, true, "the page ended; the save did not fail");
+  assert.equal(chrome.queued().length, 1, "the note stays readable for Copy my answers");
+});
+
+test("a booting tab with its own open card does not retire another tab's card text", async () => {
+  const mine = { card: { selector: "h1", text: "My own thought" } };
+  const theirs = { card: { selector: "h2", text: "Their half-written thought" } };
+  const chrome = await createChromeHarness({
+    storage: new Map([["folio-axi:review-state:abc", JSON.stringify(mine)]]),
+    sessionData: {
+      ...defaultSessionData,
+      initialDrafts: [
+        {
+          tab: "cardTab",
+          queue: [{ prompt: "Their note", selector: "p", tag: "p", prompt_id: "their-note" }],
+          review_state: theirs,
+          updated_at: "2026-11-09T10:01:00.000Z",
+        },
+        {
+          tab: "queueTab",
+          queue: [{ prompt: "Other note", selector: "h3", tag: "h3", prompt_id: "other-note" }],
+          review_state: null,
+          updated_at: "2026-11-09T10:00:00.000Z",
+        },
+      ],
+    },
+  });
+  await flushPromises();
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt_id),
+    ["their-note", "other-note"],
+  );
+  const write = chrome.draftRequests.at(-1).body;
+  assert.deepEqual(
+    write.adopted,
+    [
+      { tab: "cardTab", seq: 0, review_state: false },
+      { tab: "queueTab", seq: 0, review_state: true },
+    ],
+    "the queue is taken from both; the card text this tab could not take stays",
+  );
+  assert.deepEqual(write.review_state, mine);
+});
+
+test("a hide flush that overlaps an in-flight save is sent with a newer sequence", async () => {
+  /** @type {(value: any) => void} */
+  let release = () => {};
+  const chrome = await createChromeHarness({
+    draftResponses: [new Promise((resolve) => (release = resolve))],
+  });
+  chrome.sendFrameMessage({ type: "lavish:queuePrompt", prompt: { prompt: "One", selector: "h1", tag: "h1" } });
+  await flushPromises();
+  chrome.sendFrameMessage({
+    type: "lavish:reviewState",
+    state: { card: { selector: "p", text: "Typing" }, fields: [] },
+  });
+  chrome.setVisibility("hidden");
+  await flushPromises();
+  assert.equal(chrome.draftRequests.length, 2, "the flush does not wait for the in-flight save");
+  const [first, flush] = chrome.draftRequests.map((request) => request.body);
+  assert.ok(Number.isSafeInteger(first.seq) && first.seq > 0);
+  assert.ok(flush.seq > first.seq, "the server refuses the older body if it lands last");
+  assert.equal(flush.review_state.card.text, "Typing");
+
+  // The older save confirming late does not mark the newer body as the one the server holds.
+  release({ ok: true, json: async () => ({}) });
+  for (let i = 0; i < 4; i += 1) await flushPromises();
+  const sent = chrome.draftRequests.length;
+  chrome.setVisibility("hidden");
+  await flushPromises();
+  assert.equal(chrome.draftRequests.length, sent, "the flush itself was confirmed");
+});
+
+test("a reload keeps the tab's draft record; a duplicated tab gets its own and adopts the original's", async () => {
+  const stored = {
+    tab: "originalTab",
+    queue: [{ prompt: "Original note", selector: "h1", tag: "h1", prompt_id: "orig-1" }],
+  };
+  const record = { ...stored, review_state: null, updated_at: "2026-11-09T10:00:00.000Z" };
+
+  const reloaded = await createChromeHarness({
+    navigationType: "reload",
+    storage: new Map([["folio-axi:draft-tab:abc", "originalTab"]]),
+    storedQueue: stored.queue,
+    sessionData: { ...defaultSessionData, initialDrafts: [record] },
+  });
+  await flushPromises();
+  assert.equal(reloaded.draftRequests.length, 0, "the server already holds what this tab holds");
+  reloaded.sendFrameMessage({ type: "lavish:queuePrompt", prompt: { prompt: "More", selector: "p", tag: "p" } });
+  await flushPromises();
+  assert.equal(reloaded.draftRequests.at(-1).body.tab, "originalTab");
+  assert.equal(reloaded.draftRequests.at(-1).body.adopted, undefined);
+
+  // Duplicating a tab copies its sessionStorage, tab id included. Writing under that shared id
+  // would overwrite the original's record, so the duplicate mints its own and adopts the original.
+  for (const navigationType of ["navigate", ""]) {
+    const duplicate = await createChromeHarness({
+      navigationType,
+      storage: new Map([["folio-axi:draft-tab:abc", "originalTab"]]),
+      storedQueue: stored.queue,
+      sessionData: { ...defaultSessionData, initialDrafts: [record] },
+    });
+    await flushPromises();
+    const write = duplicate.draftRequests.at(-1).body;
+    assert.notEqual(write.tab, "originalTab");
+    assert.equal(duplicate.storage.get("folio-axi:draft-tab:abc"), write.tab);
+    assert.deepEqual(write.adopted, [{ tab: "originalTab", seq: 0, review_state: true }]);
+    assert.deepEqual(
+      write.queue.map((prompt) => prompt.prompt_id),
+      ["orig-1"],
+    );
+  }
+});
+
+test("a tab whose notes never reached the server saves them as soon as it boots", async () => {
+  // A tab opened before this Folio version held its queue only in sessionStorage. Reloading it
+  // must not wait for the next change to put those notes on the server.
+  const chrome = await createChromeHarness({
+    storedQueue: [{ prompt: "Only in this tab", selector: "h1", tag: "h1", prompt_id: "local-1" }],
+  });
+  await flushPromises();
+  assert.deepEqual(
+    chrome.draftRequests.at(-1)?.body.queue.map((prompt) => prompt.prompt_id),
+    ["local-1"],
+  );
+});
+
+test("a reload whose local save failed restores its own server copy", async () => {
+  const storage = new Map();
+  // Storage is full: the small tab id was stored, but the queue and card text were not.
+  /** @type {(key: string) => boolean} */
+  const refuses = (key) => key === "folio-axi:queued:abc" || key === "folio-axi:review-state:abc";
+  const first = await createChromeHarness({ storage, sessionStorageRefuses: refuses });
+  first.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Only on the server", selector: "h1", tag: "h1" },
+  });
+  first.sendFrameMessage({
+    type: "lavish:reviewState",
+    state: { card: { selector: "p", text: "Card only on the server" }, fields: [] },
+  });
+  await flushPromises();
+  first.setVisibility("hidden");
+  await flushPromises();
+  const saved = first.draftRequests.at(-1).body;
+  assert.equal(saved.review_state.card.text, "Card only on the server");
+  assert.equal(storage.has("folio-axi:queued:abc"), false);
+
+  const reloaded = await createChromeHarness({
+    navigationType: "reload",
+    storage,
+    sessionData: {
+      ...defaultSessionData,
+      initialDrafts: [{ ...saved, updated_at: "2026-11-09T10:00:00.000Z" }],
+    },
+  });
+  await flushPromises();
+  assert.deepEqual(
+    reloaded.queued().map((prompt) => prompt.prompt),
+    ["Only on the server"],
+  );
+  assert.equal(reloaded.draftRequests.length, 0, "the server already holds exactly this");
+  reloaded.frame.dispatch("load");
+  const restore = reloaded.postedToFrame.findLast((message) => message.type === "lavish:restoreReviewState");
+  assert.equal(restore?.state?.card?.text, "Card only on the server");
+  reloaded.sendFrameMessage({ type: "lavish:queuePrompt", prompt: { prompt: "Next", selector: "p", tag: "p" } });
+  await flushPromises();
+  const write = reloaded.draftRequests.at(-1).body;
+  assert.equal(write.tab, saved.tab, "the reload still owns its record");
+  assert.equal(write.adopted, undefined, "its own record is replaced by its write, not adopted");
+  assert.equal(write.review_state.card.text, "Card only on the server");
+});
+
+test("a draft save too large for keepalive by encoded bytes goes as an ordinary request", async () => {
+  const chrome = await createChromeHarness();
+  // 25,000 CJK characters are 75,000 UTF-8 bytes: under a 60,000 count of characters, over the
+  // browser's 64 KiB keepalive budget.
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "\u4e2d".repeat(25_000), selector: "h1", tag: "h1" },
+  });
+  await flushPromises();
+  assert.equal(chrome.draftRequests.at(-1).init.keepalive, false);
+});
+
+test("a booting tab never retires a record whose notes it could not all hold", async () => {
+  const notes = (prefix, count) =>
+    Array.from({ length: count }, (_, i) => ({
+      prompt: `${prefix} ${i}`,
+      selector: "p",
+      tag: "p",
+      prompt_id: `${prefix}${i}`,
+    }));
+  const chrome = await createChromeHarness({
+    sessionData: {
+      ...defaultSessionData,
+      draftMaxPrompts: 5,
+      initialDrafts: [
+        { tab: "tabA", seq: 3, queue: notes("a", 3), review_state: null, updated_at: "2026-11-09T10:01:00.000Z" },
+        { tab: "tabB", seq: 4, queue: notes("b", 3), review_state: null, updated_at: "2026-11-09T10:00:00.000Z" },
+      ],
+    },
+  });
+  await flushPromises();
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt_id),
+    ["a0", "a1", "a2"],
+    "tab B's notes do not all fit, so none of them is copied",
+  );
+  assert.deepEqual(
+    chrome.draftRequests.at(-1).body.adopted,
+    [{ tab: "tabA", seq: 3, review_state: true }],
+    "tab B's record stays whole on the server",
+  );
+});
+
+test("a failed draft save says the notes are only in this tab until a save is confirmed", async () => {
+  const chrome = await createChromeHarness({
+    draftResponses: [
+      { ok: false, status: 413, json: async () => ({}) },
+      // Rejects only when the save awaits it, like a fetch that fails offline.
+      { then: (_resolve, reject) => reject(new Error("offline")) },
+      { ok: true, json: async () => ({}) },
+    ],
+  });
+  const banner = chrome.element("draftSaveBanner");
+  chrome.sendFrameMessage({ type: "lavish:queuePrompt", prompt: { prompt: "One", selector: "h1", tag: "h1" } });
+  for (let i = 0; i < 4; i += 1) await flushPromises();
+  assert.equal(banner.hidden, false, "a 413 leaves the newest notes only in this tab");
+  assert.match(chrome.element("panelSummary").textContent, /^Unsent notes not saved/, "the closed dock says so too");
+
+  chrome.sendFrameMessage({ type: "lavish:queuePrompt", prompt: { prompt: "Two", selector: "p", tag: "p" } });
+  for (let i = 0; i < 4; i += 1) await flushPromises();
+  assert.equal(banner.hidden, false, "a network failure keeps the note up");
+
+  // The live connection coming back retries without waiting for another change.
+  chrome.webSocket().listeners.get("open")({});
+  for (let i = 0; i < 4; i += 1) await flushPromises();
+  assert.equal(chrome.draftRequests.length, 3, "each change, and the reconnect, retries");
+  assert.equal(banner.hidden, true, "a confirmed save clears it");
+});
+
+test("a question page's form fields do not stop another tab's card text from coming back (review F2)", async () => {
+  // The SDK reports every question control in `fields`, answered or not, so a page with a question
+  // form always has fields. Only an open card of this tab's own counts as holding a card.
+  const fields = [{ key: "question:plan", index: 0, type: "radio", value: "a", checked: false }];
+  const chrome = await createChromeHarness({
+    storage: new Map([["folio-axi:review-state:abc", JSON.stringify({ fields })]]),
+    artifactSrc: "/artifact/abc/index.html",
+    sessionData: {
+      ...defaultSessionData,
+      initialDrafts: [
+        {
+          tab: "cardTab",
+          queue: [],
+          review_state: { card: { selector: "h2", text: "Their half-written thought" } },
+          seq: 4,
+          updated_at: "2026-11-09T10:00:00.000Z",
+        },
+      ],
+    },
+  });
+  await flushPromises();
+  const write = chrome.draftRequests.at(-1).body;
+  assert.deepEqual(write.adopted, [{ tab: "cardTab", seq: 4, review_state: true }]);
+  assert.deepEqual(write.review_state, { card: { selector: "h2", text: "Their half-written thought" } });
+  assert.equal("fields" in write.review_state, false, "question fields never go to the server");
+  chrome.frame.dispatch("load");
+  const restore = chrome.postedToFrame.findLast((message) => message.type === "lavish:restoreReviewState");
+  assert.equal(restore?.state?.card?.text, "Their half-written thought");
+  assert.equal(JSON.stringify(restore?.state?.fields), JSON.stringify(fields), "this tab's own answers are kept");
+});
+
+test("notes adopted from another tab never join a Send & End batch restored on reload (review F3)", async () => {
+  const storage = new Map([["folio-axi:terminal:abc", "true"]]);
+  const local = { prompt: "Final word", selector: "", tag: "message", text: "Freeform message", prompt_id: "mine-1" };
+  const sessionData = {
+    ...defaultSessionData,
+    initialDrafts: [
+      {
+        tab: "otherTab",
+        queue: [{ prompt: "From another tab", selector: "h1", tag: "h1", prompt_id: "theirs-1" }],
+        review_state: null,
+        seq: 3,
+        updated_at: "2026-11-09T10:00:00.000Z",
+      },
+    ],
+  };
+  for (let reload = 0; reload < 2; reload += 1) {
+    const posts = [];
+    const chrome = await createChromeHarness({
+      storage,
+      storedQueue: [local],
+      sessionData,
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith("/prompts")) posts.push(JSON.parse(init.body));
+        return new Promise(() => {});
+      },
+    });
+    await flushPromises();
+    assert.deepEqual(
+      chrome.queued().map((prompt) => prompt.prompt_id),
+      ["mine-1"],
+      `reload ${reload + 1}: the committed batch is what the reviewer committed`,
+    );
+    chrome.element("sendAndEnd").click();
+    chrome.sendSnapshot("uid=1 page");
+    for (let i = 0; i < 4; i += 1) await flushPromises();
+    assert.deepEqual(
+      posts.at(-1)?.prompts.map((prompt) => prompt.prompt_id),
+      ["mine-1"],
+    );
+  }
+  assert.deepEqual(
+    JSON.parse(storage.get("folio-axi:queued:abc")).map((prompt) => prompt.prompt_id),
+    ["mine-1"],
+  );
+});
+
+test("a save the server reports stale is not taken as saved; the tab continues above its seq (review F4)", async () => {
+  const stored = Date.now() + 10_000_000;
+  const chrome = await createChromeHarness({
+    draftResponses: [{ ok: true, json: async () => ({ status: "stale", seq: stored }) }],
+  });
+  chrome.sendFrameMessage({ type: "lavish:queuePrompt", prompt: { prompt: "One", selector: "h1", tag: "h1" } });
+  for (let i = 0; i < 6; i += 1) await flushPromises();
+  assert.equal(chrome.draftRequests.length, 2, "the refused save is sent again");
+  assert.ok(chrome.draftRequests[1].body.seq > stored);
+  assert.deepEqual(
+    chrome.draftRequests[1].body.queue.map((prompt) => prompt.prompt),
+    ["One"],
+  );
+  assert.equal(chrome.element("draftSaveBanner").hidden, true);
+  // Confirmed now: hiding the page has nothing left to send.
+  chrome.setVisibility("hidden");
+  await flushPromises();
+  assert.equal(chrome.draftRequests.length, 2);
+});
+
+test("a reload keeps this tab's local queue over its own older server copy", async () => {
+  // The reviewer removed "Removed" and reloaded before that removal reached the server (a failed
+  // save, a 413, a server restarting).
+  const chrome = await createChromeHarness({
+    navigationType: "reload",
+    storage: new Map([
+      ["folio-axi:draft-tab:abc", "thisTab"],
+      ["folio-axi:draft-local-saved:abc", "true"],
+    ]),
+    storedQueue: [{ prompt: "Kept", selector: "h1", tag: "h1", prompt_id: "kept" }],
+    sessionData: {
+      ...defaultSessionData,
+      initialDrafts: [
+        {
+          tab: "thisTab",
+          seq: 5,
+          queue: [
+            { prompt: "Kept", selector: "h1", tag: "h1", prompt_id: "kept" },
+            { prompt: "Removed", selector: "p", tag: "p", prompt_id: "removed" },
+          ],
+          review_state: { card: { selector: "h1", text: "Discarded card" } },
+          updated_at: "2026-11-09T10:00:00.000Z",
+        },
+      ],
+    },
+  });
+  await flushPromises();
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt_id),
+    ["kept"],
+  );
+  chrome.frame.dispatch("load");
+  const restore = chrome.postedToFrame.findLast((message) => message.type === "lavish:restoreReviewState");
+  assert.notEqual(restore?.state?.card?.text, "Discarded card");
+  const write = chrome.draftRequests.at(-1).body;
+  assert.deepEqual(
+    write.queue.map((prompt) => prompt.prompt_id),
+    ["kept"],
+    "the removal reaches the server now",
+  );
+  assert.equal(write.review_state, null);
 });

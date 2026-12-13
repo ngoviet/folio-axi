@@ -161,8 +161,15 @@ function createElement(tag) {
     click() {},
     scrollIntoView() {},
     attachShadow() {
-      element.shadowRoot = createElement("shadow-root");
-      return element.shadowRoot;
+      const shadowRoot = /** @type {any} */ (createElement("shadow-root"));
+      // A new Reveal drops the previous marker by querying the shadow root for its class, so that
+      // query answers with the markers actually appended there.
+      shadowRoot.querySelectorAll = (selector) =>
+        selector === ".lavish-reveal-marker"
+          ? shadowRoot.children.filter((child) => child.className === "lavish-reveal-marker")
+          : [];
+      element.shadowRoot = shadowRoot;
+      return shadowRoot;
     },
   };
   return element;
@@ -178,6 +185,62 @@ function cell(tag, text) {
   return element;
 }
 
+function descendants(element) {
+  return element.children.flatMap((child) => [child, ...descendants(child)]);
+}
+
+function details(id, open) {
+  const element = createElement("details");
+  if (id) element.id = id;
+  element.open = open;
+  return element;
+}
+
+// The SDK runs in its own realm, so its objects are compared by value.
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
+function stateReports(posted) {
+  return posted.filter((message) => message.type === "lavish:reviewState");
+}
+
+// Resolves the `tag#id:nth-of-type(n) > ...` chains `selector()` emits against the stub tree, so a
+// test can ask the SDK how many elements its own selector matches.
+function queryChildChain(root, selectorText) {
+  const parts = String(selectorText)
+    .split(">")
+    .map((part) => part.trim());
+  const parsed = parts.map((part) => {
+    const match = /^([a-z0-9-]+)(?:#([^:]+))?(?::nth-of-type\((\d+)\))?$/i.exec(part);
+    return match ? { tag: match[1].toUpperCase(), id: match[2], nth: match[3] ? Number(match[3]) : null } : null;
+  });
+  if (parsed.some((part) => !part)) return [];
+  const matchesPart = (node, part) => {
+    if (!node || node.tagName !== part.tag) return false;
+    if (part.id !== undefined && node.id !== part.id) return false;
+    if (part.nth !== null) {
+      const same = (node.parentElement?.children || []).filter((x) => x.tagName === node.tagName);
+      if (same.indexOf(node) + 1 !== part.nth) return false;
+    }
+    return true;
+  };
+  const results = [];
+  const visit = (node) => {
+    let current = node;
+    let ok = true;
+    for (let index = parsed.length - 1; index >= 0; index -= 1) {
+      if (!matchesPart(current, parsed[index])) {
+        ok = false;
+        break;
+      }
+      current = current.parentElement;
+    }
+    if (ok) results.push(node);
+    for (const child of node.children) visit(child);
+  };
+  visit(root);
+  return results;
+}
+
 function bootSdk({
   runAnimationFrames = false,
   revisionsScript = null,
@@ -185,11 +248,15 @@ function bootSdk({
   htmlAnnotate = null,
   platform = "Linux",
   locationHref = undefined,
+  structuralQueries = false,
+  hash = "",
+  onScrollTo = /** @type {(x: number, y: number) => void} */ (() => {}),
 } = {}) {
   const posted = [];
   const documentListeners = [];
   mutationObservers.length = 0;
   const resizeObservers = [];
+  const resizeObserved = [];
   // Deferred work the SDK schedules, run only when a test asks for it: the draft-anchor settle
   // re-query is a real timer, and asserting on it means running it rather than assuming it.
   const timers = [];
@@ -229,7 +296,11 @@ function bootSdk({
       constructor() {
         resizeObservers.push(this);
       }
-      observe() {}
+      observe(element) {
+        resizeObserved.push(element);
+        this.disconnected = false;
+      }
+      unobserve() {}
       disconnect() {
         this.disconnected = true;
       }
@@ -240,7 +311,8 @@ function bootSdk({
       }
       static revokeObjectURL() {}
     },
-    getComputedStyle: () => ({}),
+    // A stub may carry the computed style the SDK should read for it.
+    getComputedStyle: (element) => element?.computedStyle || {},
     setTimeout: scheduleTimer,
     clearTimeout: cancelTimer,
     requestAnimationFrame: (fn) => (runAnimationFrames ? scheduleTimer(fn, 0) : 0),
@@ -251,13 +323,21 @@ function bootSdk({
       body,
       activeElement: body,
       baseURI: "http://127.0.0.1/artifact/abc/index.html",
-      addEventListener: (type, handler) => documentListeners.push({ type, handler }),
+      addEventListener: (type, handler, options) =>
+        documentListeners.push({ type, handler, capture: options === true || options?.capture === true }),
       removeEventListener() {},
       createElement,
       getElementById: () => null,
       querySelector: (selector) =>
         selector === "script[data-lavish-revisions]" ? revisionsScript : documentQuery(selector),
-      querySelectorAll: (selector) => (selector === "[data-lavish-revision]" ? revisionMarkElements : []),
+      querySelectorAll: (selector) => {
+        if (selector === "[data-lavish-revision]") return revisionMarkElements;
+        if (selector === "[id]") return descendants(body).filter((element) => element.id);
+        if (selector === "details[id]") {
+          return descendants(body).filter((element) => element.tagName === "DETAILS" && element.id);
+        }
+        return structuralQueries ? queryChildChain(documentElement, selector) : [];
+      },
       getSelection: () => selection,
     },
   };
@@ -277,7 +357,8 @@ function bootSdk({
     innerHeight: 800,
     scrollX: 0,
     scrollY: 0,
-    location: { origin: "http://127.0.0.1", ...(locationHref ? { href: locationHref } : {}) },
+    location: { origin: "http://127.0.0.1", hash, ...(locationHref ? { href: locationHref } : {}) },
+    scrollTo: (x, y) => onScrollTo(x, y),
     URL: sandbox.URL,
   };
   sandbox.globalThis = sandbox;
@@ -285,11 +366,18 @@ function bootSdk({
   vm.runInNewContext(createSdkJs("abc", 3, "load-token"), sandbox);
 
   return {
+    document: sandbox.document,
+    Element: sandbox.Element,
     posted,
     opened,
     body,
     resizeObservers,
+    resizeObserved,
     api: sandbox.window.lavish,
+    // The SDK checks `instanceof Element`, so a stub that must pass that check takes this prototype.
+    asElement(stub) {
+      return Object.setPrototypeOf(stub, sandbox.Element.prototype);
+    },
     // Returns the dispatched event so a test can tell whether the SDK swallowed the click.
     click(target, modifiers = {}) {
       const listener = documentListeners.find((entry) => entry.type === "click");
@@ -332,10 +420,38 @@ function bootSdk({
     setDocumentQuery(query) {
       documentQuery = query;
     },
+    // A control's `change`/`input`: capture listeners, then whatever the page's own handler
+    // does, then the bubbling listeners - the order a browser runs them in.
+    edit(type, target, pageHandler = () => {}) {
+      const listeners = documentListeners.filter((entry) => entry.type === type);
+      for (const entry of listeners.filter((listener) => listener.capture)) entry.handler({ target });
+      pageHandler();
+      for (const entry of listeners.filter((listener) => !listener.capture)) entry.handler({ target });
+    },
+    // `toggle` does not bubble, so only a capture-phase document listener sees it.
+    toggle(target) {
+      for (const entry of documentListeners.filter((listener) => listener.type === "toggle" && listener.capture)) {
+        entry.handler({ target });
+      }
+    },
+    // Runs only the timers shorter than `ms` until none are left: animation frames and other
+    // immediate work, but none of the layout audit's settle or quiescence waits.
+    async runTimersBelow(ms) {
+      for (let round = 0; round < 100; round += 1) {
+        await Promise.resolve();
+        await Promise.resolve();
+        const due = timers.filter((timer) => !timer.cancelled && !timer.ran && timer.ms < ms);
+        if (due.length === 0) return;
+        for (const timer of due) {
+          timer.ran = true;
+          timer.fn();
+        }
+      }
+    },
     runTimers() {
       const pending = timers.splice(0, timers.length);
       for (const timer of pending) {
-        if (!timer.cancelled) timer.fn();
+        if (!timer.cancelled && !timer.ran) timer.fn();
       }
     },
     async runAllTimers() {
@@ -349,10 +465,36 @@ function bootSdk({
           continue;
         }
         for (const timer of pending) {
-          if (!timer.cancelled) timer.fn();
+          if (!timer.cancelled && !timer.ran) timer.fn();
         }
       }
       assert.fail("the SDK timer queue did not settle");
+    },
+    // Runs only the queued animation frames (the harness schedules them as 0 ms timers), leaving
+    // longer timers such as the reveal marker's removal queued.
+    runFrames() {
+      const pending = timers.filter((timer) => timer.ms === 0 && !timer.ran && !timer.cancelled);
+      for (const timer of pending) {
+        timer.ran = true;
+        timer.fn();
+      }
+    },
+    // Runs the queued timers of exactly `ms` milliseconds.
+    runTimersOf(ms) {
+      for (const timer of timers.filter((entry) => entry.ms === ms && !entry.ran && !entry.cancelled)) {
+        timer.ran = true;
+        timer.fn();
+      }
+    },
+    queuedMarks() {
+      return documentElement.children
+        .flatMap((child) => child.shadowRoot?.children || [])
+        .filter((child) => child.className === "lavish-queued-mark");
+    },
+    revealMarkers() {
+      return documentElement.children
+        .flatMap((child) => child.shadowRoot?.children || [])
+        .filter((child) => child.className === "lavish-reveal-marker");
     },
     // The chrome is the only legitimate sender, so its messages arrive with `source: parent`.
     sendChromeMessage(data) {
@@ -435,6 +577,58 @@ test("the chrome can turn annotation on and off after a page declares off", () =
   assert.equal(state.state.card, null, "turning annotation off closes the active card");
 });
 
+// Reveal scrolls smoothly, so the target's rect only reaches its final place once the scroll
+// settles. This target reports its pre-scroll rect until the test says the scroll has settled.
+function bootRevealTarget() {
+  const sdk = bootSdk({ runAnimationFrames: true });
+  const scroll = { settled: false, reads: 0 };
+  const target = sdk.asElement(appendTo(sdk.body, cell("section", "Revised block")));
+  const calls = [];
+  target.scrollIntoView = (options) => calls.push(options);
+  target.getBoundingClientRect = () =>
+    ++scroll.reads && scroll.settled
+      ? { left: 40, top: 300, right: 640, bottom: 420, width: 600, height: 120 }
+      : { left: 40, top: 2200, right: 640, bottom: 2320, width: 600, height: 120 };
+  sdk.setDocumentQuery((selector) => (selector === "#revised" ? target : null));
+  return { sdk, scroll, calls };
+}
+
+function assertMarkerAtSettledRect(sdk) {
+  const markers = sdk.revealMarkers();
+  assert.equal(markers.length, 1);
+  assert.deepEqual(
+    { left: markers[0].style.left, top: markers[0].style.top, width: markers[0].style.width },
+    { left: "40px", top: "300px", width: "600px" },
+    "the marker sits on the settled rect, not the pre-scroll one",
+  );
+}
+
+test("reveal keeps the smooth scroll and moves the marker to the settled rect frame by frame", () => {
+  const { sdk, scroll, calls } = bootRevealTarget();
+  sdk.sendChromeMessage({ type: "lavish:revealElement", selector: "#revised" });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].behavior, "smooth");
+  scroll.settled = true;
+  sdk.runFrames();
+  assertMarkerAtSettledRect(sdk);
+});
+
+test("a reveal marker stops tracking once it is removed or replaced", () => {
+  const { sdk, scroll } = bootRevealTarget();
+  sdk.sendChromeMessage({ type: "lavish:revealElement", selector: "#revised" });
+  sdk.sendChromeMessage({ type: "lavish:revealElement", selector: "#revised" });
+  assert.equal(sdk.revealMarkers().length, 1, "a new reveal replaces the previous marker at once");
+  const readsBeforeFrame = scroll.reads;
+  sdk.runFrames();
+  assert.equal(scroll.reads - readsBeforeFrame, 1, "a new reveal stops the previous one's frame loop");
+  sdk.runTimersOf(2400);
+  assert.equal(sdk.revealMarkers().length, 0);
+  const readsAtRemoval = scroll.reads;
+  sdk.runFrames();
+  sdk.runFrames();
+  assert.equal(scroll.reads, readsAtRemoval, "no frame re-reads the target after the marker is gone");
+});
+
 function buildTable(sdk) {
   const table = appendTo(sdk.body, createElement("table"));
   const thead = appendTo(table, createElement("thead"));
@@ -465,6 +659,72 @@ test("a requested layout diagnostic publishes even when the result is unchanged"
   assert.equal(diagnostics.length, 2);
   assert.equal(diagnostics[1].artifact_pass_sequence, diagnostics[0].artifact_pass_sequence + 1);
   assert.deepEqual(diagnostics[1].findings, diagnostics[0].findings);
+});
+
+// Upstream #370: the chrome's gate releases on this signal, so it must not wait for the audit's
+// settle, quiescence, or stable-sample timers - those only feed the passive inbox.
+test("the SDK signals reveal-ready after a painted frame, before the layout audit settles", async () => {
+  const sdk = bootSdk({ runAnimationFrames: true });
+
+  await sdk.runTimersBelow(50);
+  const ready = sdk.posted.filter((message) => message.type === "lavish:revealReady");
+  assert.equal(ready.length, 1);
+  assert.equal(ready[0].artifact_revision, 3);
+  assert.equal(ready[0].artifact_load_token, "load-token");
+  assert.equal(
+    sdk.posted.some((message) => message.type === "lavish:layoutDiagnostics"),
+    false,
+    "the audit is still waiting for geometry when the artifact is revealed",
+  );
+
+  await sdk.runAllTimers();
+  assert.equal(
+    sdk.posted.filter((message) => message.type === "lavish:layoutDiagnostics").length,
+    1,
+    "the audit still runs after the reveal and publishes its pass",
+  );
+  assert.equal(sdk.posted.filter((message) => message.type === "lavish:revealReady").length, 1);
+});
+
+test("the layout settle wait never observes SVG interiors", async () => {
+  const sdk = bootSdk({ runAnimationFrames: true });
+  const before = appendTo(sdk.body, cell("p", "Before the figure"));
+  const svg = appendTo(sdk.body, createElement("svg"));
+  const group = appendTo(svg, createElement("g"));
+  const rect = appendTo(group, createElement("rect"));
+  const foreign = appendTo(svg, createElement("foreignObject"));
+  const foreignText = appendTo(foreign, cell("p", "inside the figure"));
+  const after = appendTo(sdk.body, cell("p", "After the figure"));
+  const all = [before, svg, group, rect, foreign, foreignText, after];
+  /** @type {any} */ (sdk.body).querySelectorAll = (selector) => (selector === "*" ? all : []);
+
+  await sdk.runAllTimers();
+
+  assert.ok(sdk.resizeObserved.includes(before));
+  assert.ok(sdk.resizeObserved.includes(svg), "the figure's own box still counts as geometry");
+  assert.ok(sdk.resizeObserved.includes(after));
+  for (const interior of [group, rect, foreign, foreignText]) {
+    assert.equal(sdk.resizeObserved.includes(interior), false, `${interior.tagName} is inside the svg`);
+  }
+});
+
+// The 800-element cap is applied to what the audit can inspect. A figure's hundreds of shapes are
+// skipped by every audit already, so they must not use up the cap ahead of real page content.
+test("the layout audit caps its elements after dropping diagram interiors", async () => {
+  const sdk = bootSdk({ runAnimationFrames: true });
+  const svg = sdk.asElement(appendTo(sdk.body, createElement("svg")));
+  const shapes = Array.from({ length: 900 }, () => sdk.asElement(appendTo(svg, createElement("circle"))));
+  const late = sdk.asElement(appendTo(sdk.body, cell("p", "Content after the figure")));
+  let measured = 0;
+  late.getBoundingClientRect = () => {
+    measured += 1;
+    return { left: 10, top: 10, right: 110, bottom: 40, width: 100, height: 30 };
+  };
+  /** @type {any} */ (sdk.body).querySelectorAll = (selector) => (selector === "*" ? [svg, ...shapes, late] : []);
+
+  await sdk.runAllTimers();
+
+  assert.ok(measured > 0, "the element after a 900-shape figure is still audited");
 });
 
 test("the served SDK echoes the snapshot request id", () => {
@@ -505,7 +765,7 @@ test("the served SDK bundle reports the artifact's own revision registry and mar
 });
 
 test("the served SDK bundle queues a table-cell annotation without a missing-helper ReferenceError", () => {
-  const sdk = bootSdk();
+  const sdk = bootSdk({ structuralQueries: true });
   const { evidence } = buildTable(sdk);
 
   sdk.click(evidence);
@@ -526,7 +786,7 @@ test("the served SDK bundle queues a table-cell annotation without a missing-hel
 });
 
 test("the served SDK bundle keeps the clicked element's own identity inside a table cell", () => {
-  const sdk = bootSdk();
+  const sdk = bootSdk({ structuralQueries: true });
   const { badge } = buildTable(sdk);
 
   sdk.click(badge);
@@ -715,7 +975,193 @@ test("the served SDK bundle reports nothing when there is no draft to restore", 
   sdk.sendChromeMessage({ type: "lavish:restoreReviewState", state: { card: { selector: "#hero", text: "  " } } });
   sdk.runTimers();
 
-  assert.equal(sdk.posted.length, before);
+  // The replay opportunity is answered with the page's disclosure state, and nothing else.
+  assert.deepEqual(plain(sdk.posted.slice(before).map((message) => message.state)), [{ details: [] }]);
+});
+
+// A live reload resets every <details> to the new file's default, which also changes the height
+// above the remembered scroll. Identified sections go back first, so the scroll lands where it was
+// (upstream #469).
+test("identified details are restored by exact id before the scroll replay", () => {
+  const order = [];
+  const sdk = bootSdk({ onScrollTo: (x, y) => order.push(`scroll ${x},${y}`) });
+  const summary = appendTo(sdk.body, details("summary", false));
+  const inner = appendTo(summary, details("inner", false));
+  const evidence = appendTo(sdk.body, details("evidence", true));
+  const anonymous = appendTo(sdk.body, details("", false));
+  const shared = appendTo(sdk.body, details("shared", false));
+  const sharedSpan = appendTo(sdk.body, createElement("span"));
+  sharedSpan.id = "shared";
+  for (const element of [summary, inner, evidence, shared]) {
+    let open = element.open;
+    Object.defineProperty(element, "open", {
+      get: () => open,
+      set: (next) => {
+        order.push(`${element.id} ${next}`);
+        open = next;
+      },
+    });
+  }
+
+  sdk.sendChromeMessage({
+    type: "lavish:restoreReviewState",
+    state: {
+      details: [
+        { id: "evidence", open: false },
+        { id: "summary", open: true },
+        { id: "inner", open: false },
+        { id: "shared", open: true },
+        { id: "removed", open: true },
+        { id: "summary", open: false },
+        { id: 7, open: true },
+        { id: "inner", open: "true" },
+      ],
+    },
+  });
+  sdk.sendChromeMessage({ type: "lavish:restoreScroll", x: 0, y: 900 });
+
+  // Only the sections whose state differs are assigned, an ambiguous id is skipped, a nested
+  // section is restored on its own, and nothing is clicked or coerced.
+  assert.deepEqual(order, ["evidence false", "summary true", "scroll 0,900"]);
+  assert.equal(anonymous.open, false);
+  assert.equal(inner.open, false);
+});
+
+// The parser fires `toggle` for sections authored open. Reporting those before the chrome has
+// replayed would store the new file's defaults over what the reader chose.
+test("disclosure state is reported only after the chrome's replay opportunity", () => {
+  const sdk = bootSdk();
+  const summary = appendTo(sdk.body, details("summary", true));
+  appendTo(sdk.body, details("evidence", false));
+
+  sdk.toggle(summary);
+  sdk.runTimers();
+  assert.deepEqual(stateReports(sdk.posted), []);
+
+  // A card closed before the replay reports the card alone, never the file's disclosure defaults.
+  sdk.click(appendTo(sdk.body, cell("p", "Decision board")));
+  sdk.card().querySelector(".lavish-cancel").onclick();
+  sdk.runTimers();
+  assert.deepEqual(
+    stateReports(sdk.posted).map((message) => "details" in message.state),
+    [false],
+  );
+
+  sdk.sendChromeMessage({ type: "lavish:restoreReviewState", state: { details: [] } });
+  sdk.runTimers();
+  summary.open = false;
+  sdk.toggle(summary);
+  sdk.runTimers();
+
+  const reports = stateReports(sdk.posted).slice(1);
+  assert.deepEqual(plain(reports.at(0).state), {
+    details: [
+      { id: "summary", open: true },
+      { id: "evidence", open: false },
+    ],
+  });
+  assert.deepEqual(plain(reports.at(-1).state), {
+    details: [
+      { id: "summary", open: false },
+      { id: "evidence", open: false },
+    ],
+  });
+  assert.equal(reports.at(-1).artifact_load_token, "load-token");
+});
+
+test("details reports retain absent saved ids and prefer present live state across reloads", () => {
+  const sdk = bootSdk();
+  const summary = appendTo(sdk.body, details("summary", false));
+  const shared = appendTo(sdk.body, details("shared", false));
+  const sharedSpan = appendTo(sdk.body, createElement("span"));
+  sharedSpan.id = shared.id;
+  const replaced = appendTo(sdk.body, createElement("span"));
+  replaced.id = "replaced";
+  sdk.sendChromeMessage({
+    type: "lavish:restoreReviewState",
+    state: {
+      details: [
+        { id: "late-open", open: true },
+        { id: "late-closed", open: false },
+        { id: "summary", open: true },
+        { id: "shared", open: true },
+        { id: "replaced", open: true },
+      ],
+    },
+  });
+  sdk.runTimers();
+  const expected = [
+    { id: "late-open", open: true },
+    { id: "late-closed", open: false },
+    { id: "summary", open: true },
+  ];
+  assert.deepEqual(plain(stateReports(sdk.posted).at(-1).state.details), expected);
+
+  summary.open = false;
+  sdk.toggle(summary);
+  sdk.runTimers();
+  expected[2].open = false;
+  assert.deepEqual(plain(stateReports(sdk.posted).at(-1).state), { details: expected });
+
+  sdk.click(appendTo(sdk.body, cell("p", "Decision board")));
+  sdk.card().querySelector(".lavish-cancel").onclick();
+  sdk.runTimers();
+  const state = plain(stateReports(sdk.posted).at(-1).state);
+  assert.equal(state.card, null);
+  assert.deepEqual(state.details, expected);
+
+  const reloaded = bootSdk();
+  const lateOpen = appendTo(reloaded.body, details("late-open", false));
+  const lateClosed = appendTo(reloaded.body, details("late-closed", true));
+  const live = appendTo(reloaded.body, details("summary", true));
+  reloaded.sendChromeMessage({ type: "lavish:restoreReviewState", state });
+  assert.equal(lateOpen.open, true);
+  assert.equal(lateClosed.open, false);
+  assert.equal(live.open, false);
+});
+
+// A details report that also said `card: null` would retire a draft whose anchor has not rendered
+// yet, so a toggle reports disclosure state alone.
+test("a details toggle never reports over a draft still waiting for its anchor", () => {
+  const sdk = bootSdk();
+  const summary = appendTo(sdk.body, details("summary", false));
+  sdk.sendChromeMessage({
+    type: "lavish:restoreReviewState",
+    state: { card: { selector: "#hero", text: "needs a shorter headline" }, fields: [] },
+  });
+  summary.open = true;
+  sdk.toggle(summary);
+  sdk.runTimers();
+
+  assert.ok(stateReports(sdk.posted).length > 0);
+  assert.equal(
+    stateReports(sdk.posted).some((message) => "card" in message.state),
+    false,
+  );
+});
+
+// Folio deliberately leaves out upstream PR 475's fragment fallback, which skips the whole replay
+// while the artifact URL has a fragment: one click on an in-page link would stop every later
+// reload from bringing back the reader's place, sections, draft and answers.
+test("a fragment in the artifact URL does not stop the replay", () => {
+  const scrolls = [];
+  const sdk = bootSdk({ hash: "#evidence", onScrollTo: (x, y) => scrolls.push([x, y]) });
+  const summary = appendTo(sdk.body, details("summary", false));
+  const target = appendTo(sdk.body, cell("h1", "Headline"));
+  sdk.setDocumentQuery((selector) => (selector === "h1" ? target : null));
+
+  sdk.sendChromeMessage({ type: "lavish:restoreReviewState", state: { details: [{ id: "summary", open: true }] } });
+  sdk.sendChromeMessage({ type: "lavish:restoreScroll", x: 0, y: 900 });
+  sdk.sendChromeMessage({
+    type: "lavish:restoreReviewState",
+    state: { card: { selector: "h1", text: "needs a shorter headline" }, fields: [] },
+  });
+  sdk.runTimers();
+
+  assert.equal(summary.open, true);
+  assert.deepEqual(scrolls, [[0, 900]]);
+  assert.equal(sdk.card().querySelector("textarea").value, "needs a shorter headline");
+  assert.deepEqual(plain(stateReports(sdk.posted).at(0).state), { details: [{ id: "summary", open: true }] });
 });
 
 // `showAnnotationCard` closes whatever card is open before it draws, so a late restore landing on
@@ -851,6 +1297,56 @@ test("a note queued from a diagram node's label opens again from the node's shap
   const message = sdk.posted.at(-1);
   assert.equal(message.type, "lavish:editQueuedAnchor");
   assert.equal(message.selector, queued.prompt.target.selector);
+});
+
+// The chrome hands a click on a node whose note is already sending back as `annotateElement` with
+// the node's own selector, so a note can be queued from the `<g>` itself. A click on any of its
+// shapes still finds that note: the node is one target however deep the click lands.
+test("a note queued on a diagram node itself opens again from the node's shape", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  const { label, shape } = buildMermaidNode(sdk);
+  const node = label.parentElement;
+  sdk.setDocumentQuery((selector) => (selector === "g#flowchart-A-0" ? node : null));
+  sdk.sendChromeMessage({ type: "lavish:annotateElement", selector: "g#flowchart-A-0" });
+  const queued = sdk.queue("Rename this step");
+  assert.equal(queued.prompt.selector, queued.prompt.target.selector);
+  sdk.sendChromeMessage({ type: "lavish:queuedAnchors", selectors: [queued.prompt.selector] });
+  const cardsBefore = sdk.cards().length;
+
+  sdk.click(shape);
+
+  assert.equal(sdk.cards().length, cardsBefore);
+  const message = sdk.posted.at(-1);
+  assert.equal(message.type, "lavish:editQueuedAnchor");
+  assert.equal(message.selector, queued.prompt.selector);
+});
+
+// Every note inside a diagram node also answers to the node's selector, and the chrome opens the
+// newest note carrying the selector it is given. A click on an element with its own note must
+// name that note's selector, not the node's, or it would open a later note on another shape.
+test("a click inside a diagram node reopens the clicked element's own note before the node's", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  const { label, shape } = buildMermaidNode(sdk);
+  const otherShape = appendTo(label.parentElement, createElement("path"));
+  const notes = [];
+  for (const [element, text] of [
+    [shape, "Recolour this box"],
+    [label, "Rename this step"],
+    [otherShape, "Thicken this border"],
+  ]) {
+    sdk.click(element);
+    notes.push(sdk.queue(text).prompt);
+  }
+  sdk.sendChromeMessage({
+    type: "lavish:queuedAnchors",
+    selectors: [...new Set(notes.flatMap((prompt) => [prompt.selector, prompt.target.selector]))],
+  });
+
+  sdk.click(label);
+
+  const message = sdk.posted.at(-1);
+  assert.equal(message.type, "lavish:editQueuedAnchor");
+  assert.equal(message.selector, notes[1].selector);
 });
 
 test("a click inside a table cell opens only the note on the exact element clicked", () => {
@@ -1080,6 +1576,358 @@ test("a link's card translates its Open link button and hint", () => {
   assert.equal(card.querySelector(".lavish-link-hint").textContent, "Ctrl+bấm hoặc bấm chuột giữa để mở thẳng link");
 });
 
+// #445: two structurally identical elements deeper than five levels used to share one selector,
+// so clicking the second reopened the first one's queued note.
+test("structurally identical deep elements get distinct selectors and their own notes", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  const images = [];
+  for (let index = 0; index < 2; index += 1) {
+    let node = appendTo(sdk.body, createElement("section"));
+    for (let depth = 0; depth < 4; depth += 1) node = appendTo(node, createElement("div"));
+    images.push(appendTo(node, createElement("img")));
+  }
+
+  sdk.click(images[0]);
+  const first = sdk.queue("Swap this photo");
+  sdk.sendChromeMessage({ type: "lavish:queuedAnchors", selectors: [first.prompt.selector] });
+  const cardsBefore = sdk.cards().length;
+
+  sdk.click(images[1]);
+
+  assert.equal(sdk.cards().length, cardsBefore + 1, "the second image opens a fresh card");
+  assert.notEqual(sdk.posted.at(-1)?.type, "lavish:editQueuedAnchor");
+  const second = sdk.queue("Crop this one");
+  assert.notEqual(second.prompt.selector, first.prompt.selector);
+  assert.deepEqual(queryChildChain(sdk.body.parentElement, first.prompt.selector), [images[0]]);
+  assert.deepEqual(queryChildChain(sdk.body.parentElement, second.prompt.selector), [images[1]]);
+});
+
+// An id only stops the climb when it names one element: generated pages repeat ids.
+test("a repeated id does not stop the selector climb", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  const images = [];
+  for (let index = 0; index < 2; index += 1) {
+    const section = appendTo(sdk.body, createElement("section"));
+    const card = appendTo(section, createElement("div"));
+    card.id = "card";
+    images.push(appendTo(card, createElement("img")));
+  }
+
+  sdk.click(images[0]);
+  const first = sdk.queue("Swap this photo");
+  sdk.click(images[1]);
+  const second = sdk.queue("Crop this one");
+
+  assert.notEqual(second.prompt.selector, first.prompt.selector);
+  assert.deepEqual(queryChildChain(sdk.body.parentElement, first.prompt.selector), [images[0]]);
+  assert.deepEqual(queryChildChain(sdk.body.parentElement, second.prompt.selector), [images[1]]);
+});
+
+// A chain that matches nothing in the document (here a detached subtree) is not unique either.
+test("a selector matching no element keeps climbing", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  const detached = createElement("main");
+  const images = [];
+  for (let index = 0; index < 2; index += 1) {
+    let node = appendTo(detached, createElement("section"));
+    for (let depth = 0; depth < 4; depth += 1) node = appendTo(node, createElement("div"));
+    images.push(appendTo(node, createElement("img")));
+  }
+
+  sdk.click(images[0]);
+  const first = sdk.queue("Swap this photo");
+  sdk.click(images[1]);
+  const second = sdk.queue("Crop this one");
+
+  assert.notEqual(second.prompt.selector, first.prompt.selector);
+});
+
+// In an HTML document a type selector matches an SVG element only in its own case, so a chain
+// through `<foreignObject>` (Mermaid wraps every node label in one) must keep that case to name
+// anything. The stubbed query below answers the way a browser does for the lowercased tag.
+test("a selector through an SVG foreignObject keeps its case and names the clicked element", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  const svg = appendTo(appendTo(sdk.body, createElement("section")), createElement("svg"));
+  const foreignObject = appendTo(svg, createElement("foreignObject"));
+  foreignObject.localName = "foreignObject";
+  const label = appendTo(
+    appendTo(appendTo(foreignObject, createElement("div")), createElement("p")),
+    createElement("span"),
+  );
+  const query = sdk.document.querySelectorAll;
+  sdk.document.querySelectorAll = (selector) => (String(selector).includes("foreignobject") ? [] : query(selector));
+
+  sdk.click(label);
+  const queued = sdk.queue("Rename this step");
+
+  assert.deepEqual(sdk.document.querySelectorAll(queued.prompt.selector), [label]);
+});
+
+// A queued note made before a structurally identical branch appeared must still
+// reopen when its element is clicked, though that element's fresh selector is now longer.
+test("a queued note reopens after an identical branch is added beside it", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  const build = () => {
+    let node = appendTo(sdk.body, createElement("section"));
+    for (let depth = 0; depth < 4; depth += 1) node = appendTo(node, createElement("div"));
+    return appendTo(node, createElement("img"));
+  };
+  const original = build();
+  sdk.click(original);
+  const queued = sdk.queue("Swap this photo");
+  const twin = build();
+  sdk.sendChromeMessage({ type: "lavish:queuedAnchors", selectors: [queued.prompt.selector] });
+  const cardsBefore = sdk.cards().length;
+
+  sdk.click(original);
+
+  assert.equal(sdk.cards().length, cardsBefore);
+  const message = sdk.posted.at(-1);
+  assert.equal(message.type, "lavish:editQueuedAnchor");
+  assert.equal(message.selector, queued.prompt.selector);
+
+  // The new twin is not the element the note resolves to, so it opens a fresh card.
+  sdk.click(twin);
+  assert.equal(sdk.cards().length, cardsBefore + 1);
+});
+
+// `snapshot()` reads only uid/tag/text, so it must not build selectors, whose
+// uniqueness checks query the whole document once per element.
+test("snapshot does not query the document for selector uniqueness", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  for (let index = 0; index < 3; index += 1) {
+    let node = appendTo(sdk.body, createElement("section"));
+    for (let depth = 0; depth < 4; depth += 1) node = appendTo(node, createElement("div"));
+  }
+  // The stub Element class matches nothing; let snapshot()'s walk see the stub elements.
+  Object.defineProperty(sdk.Element, Symbol.hasInstance, { value: (value) => Boolean(value?.tagName) });
+  const queries = [];
+  const realQuery = sdk.document.querySelectorAll;
+  sdk.document.querySelectorAll = (selector) => {
+    queries.push(selector);
+    return realQuery(selector);
+  };
+
+  sdk.sendChromeMessage({ type: "lavish:requestSnapshot", snapshot_request_id: "s-1" });
+
+  const response = sdk.posted.at(-1);
+  assert.equal(response.type, "lavish:snapshot");
+  assert.match(response.snapshot, /section/);
+  assert.deepEqual(queries, []);
+});
+
+// An identical branch inserted *before* the annotated one makes the queued selector's
+// first match the new copy. The note must still follow the element it was queued from.
+test("a queued note follows its element when an identical branch is inserted before it", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  const build = () => {
+    const section = appendTo(sdk.body, createElement("section"));
+    let node = section;
+    for (let depth = 0; depth < 4; depth += 1) node = appendTo(node, createElement("div"));
+    return { section, img: appendTo(node, createElement("img")) };
+  };
+  const original = build().img;
+  sdk.click(original);
+  const queued = sdk.queue("Swap this photo");
+  const copy = build();
+  sdk.body.children.splice(sdk.body.children.indexOf(copy.section), 1);
+  sdk.body.children.unshift(copy.section);
+  sdk.sendChromeMessage({ type: "lavish:queuedAnchors", selectors: [queued.prompt.selector] });
+  const cardsBefore = sdk.cards().length;
+
+  sdk.click(copy.img);
+  assert.equal(sdk.cards().length, cardsBefore + 1);
+  assert.notEqual(sdk.posted.at(-1)?.type, "lavish:editQueuedAnchor");
+
+  sdk.click(original);
+  const message = sdk.posted.at(-1);
+  assert.equal(message.type, "lavish:editQueuedAnchor");
+  assert.equal(message.selector, queued.prompt.selector);
+});
+
+// Two notes on one element whose selector changed between them: the chrome lists selectors oldest
+// note first and opens the newest note carrying the selector it gets, so a click must name the
+// newer note's selector, as it did when the click sent the element's fresh selector.
+test("a click reopens the newer of two notes queued on one element whose selector changed", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  const paragraph = appendTo(sdk.body, cell("p", "Just prose"));
+  sdk.api.queuePrompt("Reword this", { element: paragraph, queueKey: "" });
+  const older = sdk.posted.at(-1).prompt;
+  const inserted = cell("p", "Inserted above");
+  inserted.parentElement = sdk.body;
+  sdk.body.children.unshift(inserted);
+  sdk.api.queuePrompt("Shorten this", { element: paragraph, queueKey: "" });
+  const newer = sdk.posted.at(-1).prompt;
+  assert.notEqual(newer.selector, older.selector);
+  sdk.sendChromeMessage({ type: "lavish:queuedAnchors", selectors: [older.selector, newer.selector] });
+
+  sdk.click(paragraph);
+
+  const message = sdk.posted.at(-1);
+  assert.equal(message.type, "lavish:editQueuedAnchor");
+  assert.equal(message.selector, newer.selector);
+});
+
+// A note the chrome cannot open (it is Sending) answers the reopen click with
+// `lavish:annotateElement` and the note's stored selector. The fresh card must open on the
+// element the note was queued from, not on the inserted copy that selector now matches first.
+test("a fresh card for a note that cannot open lands on its element, not the copy its selector now names first", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  sdk.setDocumentQuery((selector) => queryChildChain(sdk.body.parentElement, selector)[0] ?? null);
+  const build = () => {
+    const section = appendTo(sdk.body, createElement("section"));
+    let node = section;
+    for (let depth = 0; depth < 4; depth += 1) node = appendTo(node, createElement("div"));
+    return { section, img: appendTo(node, createElement("img")) };
+  };
+  const original = build().img;
+  sdk.click(original);
+  const queued = sdk.queue("Swap this photo");
+  const copy = build();
+  sdk.body.children.splice(sdk.body.children.indexOf(copy.section), 1);
+  sdk.body.children.unshift(copy.section);
+  assert.equal(queryChildChain(sdk.body.parentElement, queued.prompt.selector)[0], copy.img);
+
+  sdk.sendChromeMessage({ type: "lavish:annotateElement", selector: queued.prompt.selector });
+  const fresh = sdk.queue("Crop this one");
+
+  assert.deepEqual(queryChildChain(sdk.body.parentElement, fresh.prompt.selector), [original]);
+});
+
+// After a reload the frame has no record of which element a note came from, so the note falls
+// back to its selector and the element that selector names reopens it.
+test("after a reload a queued note reopens on the element its selector names", () => {
+  const before = bootSdk({ structuralQueries: true });
+  before.click(appendTo(before.body, cell("p", "Just prose")));
+  const queued = before.queue("Reword this");
+  const sdk = bootSdk({ structuralQueries: true });
+  const reloaded = appendTo(sdk.body, cell("p", "Just prose"));
+  sdk.sendChromeMessage({ type: "lavish:queuedAnchors", selectors: [queued.prompt.selector] });
+  const cardsBefore = sdk.cards().length;
+
+  sdk.click(reloaded);
+
+  assert.equal(sdk.cards().length, cardsBefore);
+  assert.equal(sdk.posted.at(-1).type, "lavish:editQueuedAnchor");
+  assert.equal(sdk.posted.at(-1).selector, queued.prompt.selector);
+});
+
+// After a reload the stored selector may be written differently from the selector the page now
+// builds for the same element. It still reopens the note when it names that one element alone.
+test("after a reload a queued selector that names only the clicked element reopens its note", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  const paragraph = appendTo(sdk.body, cell("p", "Just prose"));
+  sdk.sendChromeMessage({ type: "lavish:queuedAnchors", selectors: ["body > p"] });
+  const cardsBefore = sdk.cards().length;
+
+  sdk.click(paragraph);
+
+  assert.equal(sdk.cards().length, cardsBefore);
+  assert.equal(sdk.posted.at(-1).type, "lavish:editQueuedAnchor");
+  assert.equal(sdk.posted.at(-1).selector, "body > p");
+});
+
+// A text note is about the words, so no click reopens it, and it must not take over an element
+// note's selector string either. After a reorder hands that string to another element, a text note
+// queued inside that element would otherwise make a click there reopen the other element's note.
+test("a text note queued inside an element does not make a click there reopen another element's note", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  const moved = appendTo(sdk.body, cell("p", "First"));
+  const other = appendTo(sdk.body, cell("p", "Second"));
+  sdk.click(moved);
+  const elementNote = sdk.queue("Reword this");
+  sdk.body.children.reverse();
+  sdk.selectText(other, "Second");
+  // The drag-select's own click, which the SDK swallows.
+  sdk.click(other);
+  sdk.queue("Fix this wording");
+  sdk.sendChromeMessage({ type: "lavish:queuedAnchors", selectors: [elementNote.prompt.selector] });
+  const cardsBefore = sdk.cards().length;
+
+  sdk.click(other);
+
+  assert.notEqual(sdk.posted.at(-1)?.type, "lavish:editQueuedAnchor", "the text note reopened another element's note");
+  assert.equal(sdk.cards().length, cardsBefore + 1);
+});
+
+// Once a queued note's element is removed from the page, a different element that
+// now matches its stored selector must not reopen that note; it opens a fresh card instead.
+test("a queued note whose element was removed does not reopen on the element now matching its selector", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  const paragraph = appendTo(sdk.body, cell("p", "Just prose"));
+  sdk.click(paragraph);
+  const queued = sdk.queue("Reword this");
+  paragraph.isConnected = false;
+  sdk.body.children.splice(sdk.body.children.indexOf(paragraph), 1);
+  const other = appendTo(sdk.body, cell("p", "Other text"));
+  sdk.sendChromeMessage({ type: "lavish:queuedAnchors", selectors: [queued.prompt.selector] });
+  const cardsBefore = sdk.cards().length;
+
+  sdk.click(other);
+
+  assert.notEqual(sdk.posted.at(-1)?.type, "lavish:editQueuedAnchor", "another element reopened the note");
+  assert.equal(sdk.cards().length, cardsBefore + 1);
+});
+
+// After a reload the page has no record of which element a note came from, so its selector only
+// reopens it when that selector names exactly one element, the one clicked.
+test("after a reload a queued selector reopens its note only when it names exactly the clicked element", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  const first = appendTo(sdk.body, cell("p", "Just prose"));
+  appendTo(sdk.body, cell("p", "Just prose"));
+  sdk.sendChromeMessage({ type: "lavish:queuedAnchors", selectors: ["body > p"] });
+  const cardsBefore = sdk.cards().length;
+
+  sdk.click(first);
+
+  assert.notEqual(sdk.posted.at(-1)?.type, "lavish:editQueuedAnchor", "an ambiguous selector reopened the note");
+  assert.equal(sdk.cards().length, cardsBefore + 1);
+});
+
+// Deep repeated structure can climb past 300 chars. The queued prompt keeps the whole
+// selector, it still names only the clicked element, and a click on it reopens the note.
+test("a selector longer than 300 chars is queued whole and still reopens its note", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  const images = [];
+  for (let index = 0; index < 2; index += 1) {
+    let node = appendTo(sdk.body, createElement("section"));
+    for (let depth = 0; depth < 60; depth += 1) node = appendTo(node, createElement("div"));
+    images.push(appendTo(node, createElement("img")));
+  }
+  sdk.click(images[1]);
+  const queued = sdk.queue("Swap this photo");
+
+  assert.ok(queued.prompt.selector.length > 300, `selector is ${queued.prompt.selector.length} chars`);
+  assert.deepEqual(queryChildChain(sdk.body.parentElement, queued.prompt.selector), [images[1]]);
+
+  sdk.sendChromeMessage({ type: "lavish:queuedAnchors", selectors: [queued.prompt.selector] });
+  sdk.click(images[1]);
+  assert.equal(sdk.posted.at(-1).type, "lavish:editQueuedAnchor");
+  assert.equal(sdk.posted.at(-1).selector, queued.prompt.selector);
+});
+
+// A Mermaid node's target carries its own selector, so snapshot() must not build
+// that one either; tag and text still come from the node.
+test("snapshot does not query the document for a diagram node's selector", () => {
+  const sdk = bootSdk({ structuralQueries: true });
+  buildMermaidNode(sdk);
+  Object.defineProperty(sdk.Element, Symbol.hasInstance, { value: (value) => Boolean(value?.tagName) });
+  const queries = [];
+  const realQuery = sdk.document.querySelectorAll;
+  sdk.document.querySelectorAll = (selector) => {
+    queries.push(selector);
+    return realQuery(selector);
+  };
+
+  sdk.sendChromeMessage({ type: "lavish:requestSnapshot", snapshot_request_id: "s-1" });
+
+  const response = sdk.posted.at(-1);
+  assert.equal(response.type, "lavish:snapshot");
+  assert.match(response.snapshot, /mermaid-node/);
+  assert.match(response.snapshot, /Start/);
+  assert.deepEqual(queries, []);
+});
+
 test("setDocumentMeta posts the title and icon the page asked for, stamped with the load token", () => {
   const sdk = bootSdk();
   sdk.api.setDocumentMeta({ title: "(1) Board", icon: "data:image/svg+xml,<svg/>" });
@@ -1123,6 +1971,238 @@ function cardCopy(sdk) {
     hint: card.querySelector(".lavish-hint").textContent,
   };
 }
+
+// Upstream #336. A `data-lavish-question` wrapper shows that its answer is waiting to be sent. The
+// chrome owns the queue, so the mark follows the chrome's list and never the page's own call.
+function bootQuestion({ name = "plan" } = {}) {
+  const sdk = bootSdk({ runAnimationFrames: true });
+  const form = appendTo(sdk.body, createElement("form"));
+  form.setAttribute("data-lavish-question", name);
+  form.getBoundingClientRect = () => ({ left: 40, top: 120, right: 640, bottom: 320, width: 600, height: 200 });
+  const submit = appendTo(form, cell("button", "Queue this answer"));
+  sdk.document.querySelectorAll = (selector) => (selector === "[data-lavish-question]" ? [form] : []);
+  return { sdk, form, submit };
+}
+
+function confirmQueued(sdk, keys) {
+  sdk.sendChromeMessage({ type: "lavish:queuedQuestions", keys });
+  // One frame creates the status region, the next puts its words in.
+  sdk.runFrames();
+  sdk.runFrames();
+}
+
+// Folio: the chrome cannot see into this document, so an empty Send & End can only hold back for
+// work the SDK reports: an answer picked in a question and never queued, or a card still holding
+// something.
+const lastState = (sdk) => {
+  sdk.runTimers();
+  return stateReports(sdk.posted).at(-1)?.state;
+};
+
+test("an answer picked in a question is reported as unqueued until the page queues", () => {
+  const { sdk, form, submit } = bootQuestion();
+  const radio = sdk.asElement(appendTo(form, createElement("input")));
+
+  sdk.edit("change", radio);
+  assert.equal(lastState(sdk).unqueued, true);
+
+  sdk.api.queuePrompt("Use plan A", { element: submit });
+  assert.equal(lastState(sdk).unqueued, false);
+});
+
+test("a page that queues from its own change handler leaves nothing unqueued", () => {
+  const { sdk, form } = bootQuestion();
+  const radio = sdk.asElement(appendTo(form, createElement("input")));
+
+  sdk.edit("change", radio, () => sdk.api.queuePrompt("Use plan A", { element: radio }));
+
+  assert.equal(lastState(sdk).unqueued, false);
+});
+
+test("an answer restored after a reload stays unqueued", () => {
+  const { sdk, form, submit } = bootQuestion();
+  sdk.sendChromeMessage({ type: "lavish:restoreReviewState", state: { card: null, fields: [], unqueued: true } });
+
+  sdk.edit("input", sdk.asElement(appendTo(sdk.body, createElement("input"))));
+  sdk.api.queuePrompt("Use plan A", { element: submit });
+
+  assert.equal(lastState(sdk).unqueued, false, "queueing clears what the reload brought back");
+  assert.ok(form);
+});
+
+test("a page that queues at boot reports no review state", () => {
+  const { sdk, submit } = bootQuestion();
+
+  sdk.api.queuePrompt("Loaded", { element: submit });
+  sdk.runTimers();
+
+  assert.equal(stateReports(sdk.posted).length, 0, "a `card: null` report here would erase a stored draft");
+});
+
+test("a card holding text is reported as held, including a text-range card", () => {
+  // One SDK per case: this harness keeps closed cards, which a browser removes.
+  for (const open of ["element", "text"]) {
+    const sdk = bootSdk();
+    const target = sdk.asElement(appendTo(sdk.body, cell("p", "Decision board")));
+    if (open === "element") sdk.click(target);
+    else sdk.selectText(target, "Decision");
+    sdk.runTimers();
+    assert.equal(stateReports(sdk.posted).length, 0, "opening a card reports nothing");
+
+    // The stub matches a class selector by attribute, which `className` does not set.
+    sdk.card().setAttribute("class", "lavish-annotation-card");
+    const textarea = sdk.card().querySelector("textarea");
+    textarea.value = "Reword these words";
+    textarea.listeners.find((listener) => listener.type === "input").handler();
+
+    const state = lastState(sdk);
+    assert.equal(state.held, true, `${open}: an ending would lose this text`);
+    assert.equal(state.card === null, open === "text", "only an element card can be restored");
+  }
+});
+
+test("an answer queued from a question wrapper carries the question, whatever queueKey the page chose", () => {
+  const { sdk, submit } = bootQuestion();
+  const outside = appendTo(sdk.body, cell("button", "Elsewhere"));
+  const queuedPrompt = () => sdk.posted.filter((message) => message.type === "lavish:queuePrompt").at(-1).prompt;
+
+  sdk.api.queuePrompt("Use plan A", { element: submit });
+  assert.equal(queuedPrompt()._lavishQueueKey, "question:plan");
+  assert.equal(queuedPrompt()._lavishQuestionKey, "question:plan");
+
+  sdk.api.queuePrompt("Use plan B", { element: submit, queueKey: "my-own-key" });
+  assert.equal(queuedPrompt()._lavishQueueKey, "my-own-key");
+  assert.equal(queuedPrompt()._lavishQuestionKey, "question:plan");
+
+  // An explicit empty key opts out of replacement, and so of the mark: that is how an annotation
+  // made inside a question stays a note about the page and not the question's answer.
+  sdk.api.queuePrompt("Reword this", { element: submit, queueKey: "" });
+  assert.equal(Object.hasOwn(queuedPrompt(), "_lavishQuestionKey"), false);
+
+  sdk.api.queuePrompt("Unrelated", { element: outside });
+  assert.equal(Object.hasOwn(queuedPrompt(), "_lavishQuestionKey"), false);
+});
+
+test("a question shows its queued mark only once the chrome confirms the answer is in the queue", () => {
+  const { sdk, submit } = bootQuestion();
+
+  sdk.api.queuePrompt("Use plan A", { element: submit });
+  sdk.runFrames();
+  sdk.runFrames();
+  assert.equal(sdk.queuedMarks().length, 0, "the page's own call marks nothing");
+
+  confirmQueued(sdk, ["question:plan"]);
+  const [mark] = sdk.queuedMarks();
+  assert.ok(mark, "the confirmed question is marked");
+  assert.equal(mark.getAttribute("role"), "status", "the mark is announced politely");
+  assert.equal(mark.textContent, "Queued");
+  assert.equal(mark.style.opacity, "");
+  // The label sits across the question's top edge, where a card has padding and not words, so the
+  // mark's box starts 14px above the question and is otherwise the question's own.
+  assert.deepEqual(
+    { left: mark.style.left, top: mark.style.top, width: mark.style.width, height: mark.style.height },
+    { left: "40px", top: "106px", width: "600px", height: "214px" },
+  );
+});
+
+// A question taller than the screen is answered at its bottom, with its top scrolled away. The
+// mark has to be where the reviewer is looking, so it stays at the top of what is visible.
+test("a queued mark stays in view when its question's top is scrolled off screen", () => {
+  const { sdk, form } = bootQuestion();
+  form.getBoundingClientRect = () => ({ left: 40, top: -900, right: 640, bottom: 300, width: 600, height: 1200 });
+
+  confirmQueued(sdk, ["question:plan"]);
+  const [mark] = sdk.queuedMarks();
+  assert.equal(mark.style.opacity, "");
+  assert.deepEqual({ top: mark.style.top, height: mark.style.height }, { top: "0px", height: "300px" });
+});
+
+test("a queued mark is one stable node per question and goes when its answer leaves the queue", () => {
+  const { sdk } = bootQuestion();
+
+  confirmQueued(sdk, ["question:plan"]);
+  const [first] = sdk.queuedMarks();
+  confirmQueued(sdk, ["question:plan", "question:other"]);
+  assert.equal(sdk.queuedMarks().length, 1, "a re-answer or another question adds no second mark here");
+  assert.equal(sdk.queuedMarks()[0], first, "a rebuilt status region would be announced again");
+
+  confirmQueued(sdk, []);
+  assert.equal(sdk.queuedMarks().length, 0);
+});
+
+test("a queued mark is not drawn for a question the page no longer shows", () => {
+  const { sdk, form } = bootQuestion();
+  form.getBoundingClientRect = () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 });
+
+  confirmQueued(sdk, ["question:plan"]);
+
+  assert.equal(sdk.queuedMarks().length, 1, "the answer is still queued, so the region stays");
+  assert.equal(sdk.queuedMarks()[0].style.opacity, "0");
+  assert.equal(sdk.queuedMarks()[0].textContent, "Queued", "and keeps its words, so it is not announced twice");
+});
+
+// The mark is fixed, so the browser clips nothing for it. A question inside a scrolling panel
+// would otherwise have its mark painted over whatever lies outside the panel.
+test("a queued mark is clipped to the scrolling panel and the viewport around its question", () => {
+  const { sdk, form } = bootQuestion();
+  const panel = createElement("section");
+  panel.computedStyle = { overflowX: "visible", overflowY: "auto", borderTopWidth: "2px", borderBottomWidth: "2px" };
+  panel.getBoundingClientRect = () => ({ left: 20, top: 100, right: 700, bottom: 260, width: 680, height: 160 });
+  form.parentElement = panel;
+  panel.parentElement = sdk.body;
+
+  confirmQueued(sdk, ["question:plan"]);
+  const [mark] = sdk.queuedMarks();
+  assert.deepEqual(
+    { left: mark.style.left, top: mark.style.top, width: mark.style.width, height: mark.style.height },
+    { left: "40px", top: "106px", width: "600px", height: "152px" },
+    "the panel's padding box ends the mark at 258px, not the question's 320px",
+  );
+
+  // Scrolled so only the question's last 18px show: the mark is cut to that strip and no part of
+  // it is drawn above the panel's own top edge.
+  form.getBoundingClientRect = () => ({ left: 40, top: -80, right: 640, bottom: 120, width: 600, height: 200 });
+  sdk.sendChromeMessage({ type: "lavish:queuedQuestions", keys: ["question:plan"] });
+  sdk.runFrames();
+  assert.deepEqual({ top: mark.style.top, height: mark.style.height }, { top: "102px", height: "18px" });
+  form.getBoundingClientRect = () => ({ left: 40, top: 120, right: 640, bottom: 320, width: 600, height: 200 });
+
+  panel.getBoundingClientRect = () => ({ left: 20, top: 400, right: 700, bottom: 560, width: 680, height: 160 });
+  sdk.sendChromeMessage({ type: "lavish:queuedQuestions", keys: ["question:plan"] });
+  sdk.runFrames();
+  assert.equal(mark.style.opacity, "0", "a question scrolled out of its panel shows no mark");
+});
+
+test("the queued mark follows the chrome's language", () => {
+  const { sdk } = bootQuestion();
+  sdk.sendChromeMessage({ type: "lavish:setLanguage", language: "vi" });
+
+  confirmQueued(sdk, ["question:plan"]);
+  assert.equal(sdk.queuedMarks()[0].textContent, "Đang chờ gửi");
+
+  sdk.sendChromeMessage({ type: "lavish:setLanguage", language: "en" });
+  assert.equal(sdk.queuedMarks()[0].textContent, "Queued");
+});
+
+// The mark is Folio's own UI: showing or hiding it is not a change to the page, so it must not
+// start a layout audit, and it follows the question only while something is queued.
+test("showing and hiding a queued mark runs no layout audit and stops watching the page afterwards", async () => {
+  const { sdk } = bootQuestion();
+  await sdk.runAllTimers();
+  const audits = () => sdk.posted.filter((message) => message.type === "lavish:layoutDiagnostics").length;
+  const before = audits();
+  const observersBefore = sdk.resizeObservers.length;
+
+  confirmQueued(sdk, ["question:plan"]);
+  const watcher = sdk.resizeObservers.at(-1);
+  assert.equal(sdk.resizeObservers.length, observersBefore + 1, "a queued answer starts one resize watch");
+  assert.equal(watcher.disconnected, false);
+  confirmQueued(sdk, []);
+  await sdk.runAllTimers();
+
+  assert.equal(audits(), before);
+  assert.equal(watcher.disconnected, true);
+});
 
 const englishCard = {
   heading: "Annotate <p>",

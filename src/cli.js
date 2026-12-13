@@ -35,13 +35,15 @@ import {
   updateHtmlApp,
 } from "./html-app.js";
 import {
+  agentSessionCwd,
   agentSessionId,
   claudeSettingsFile,
   computeClaudeHookUpdate,
   folioHookEntries,
+  installedFolioHooks,
   isInsideDirectory,
 } from "./hooks.js";
-import { localInterfaceAddresses } from "./local-address.js";
+import { discoveryHosts, localInterfaceAddresses } from "./local-address.js";
 import {
   clientHost,
   defaultPort,
@@ -51,8 +53,10 @@ import {
   LOOPBACK_HOST,
   resolveConcreteListenHosts,
   serverLogFile,
+  stateDir,
   stateFile,
   stateIds,
+  withConfiguredHost,
 } from "./paths.js";
 import { findPlaybook, listPlaybooks, playbookIds, PLAYBOOK_ROUTER_HELP } from "./playbooks.js";
 import { analyzeSelfPaint, SELF_PAINT_WARNING } from "./self-paint.js";
@@ -76,6 +80,7 @@ const COMMANDS = new Set([
   "export",
   "share",
   "libraries",
+  "doctor",
 ]);
 // SDK-reserved built-ins (e.g. `update`) must reach runAxiCli untouched; otherwise
 // the bare-arg normalization below would rewrite them into the hidden `open` command.
@@ -94,7 +99,7 @@ export const POLL_WAKE_PATH_RULES = Object.freeze([
   "A closed or hidden review window does not end the poll. If FOLIO_AXI_DISCONNECT_GRACE_MS is set and it returns browser_disconnected, the session remains resumable; ask the user whether to reopen or end it, and do neither uninvited.",
 ]);
 export const POLL_SEND_AND_END_RULE =
-  "`Send & End` ends the session. Its final feedback is still delivered once. After that response, polling stops, and the agent must not reopen the session uninvited.";
+  '`Send & End` ends the session. Its final feedback is still delivered once. With no comment, it delivers one of two sentences. "Review accepted. No comments." means the user accepts the review as-is. "No further comments." means only that the user has nothing to add: it comes when feedback the user sent earlier had not reached an agent yet, approves nothing, and that feedback still stands. After that response, polling stops, and the agent must not reopen the session uninvited.';
 export const POLL_AGENT_REPLY_RULE =
   "Keep the reply concise. Only when a longer reply is genuinely necessary, use Markdown structure - blank-line paragraphs, `- ` / `1. ` lists, `## ` headings - so it renders scannably instead of a wall of text, and pass that body with `--agent-reply-file <path>` (`-` reads stdin) so newlines survive quoting.";
 const POLL_AGENT_REPLY_HELP_POINTER =
@@ -141,23 +146,32 @@ export async function run(argv) {
     process.stdout.write(`${VERSION}\n`);
     return;
   }
-  await ensureStateDir();
+  // Folio: `doctor` only looks, so it does not even create the state directory.
+  if (argv[0] !== "doctor") await ensureStateDir();
   const normalizedArgv = normalizeArgv(argv);
   const agent = detectInvokingAgent(process.env);
   const isTopLevelHelp = argv.length === 1 && argv[0] === "--help";
+  // Folio: a bare `folio-axi --all` is the home view with every open page of this folder. The SDK
+  // refuses a leading flag, so it is routed to the home handler here, like `--help`.
+  const isHomeAll = argv.length === 1 && argv[0] === "--all";
   try {
     await runAxiCli({
       description: DESCRIPTION,
       version: VERSION,
-      argv: isTopLevelHelp ? [] : normalizedArgv,
+      argv: isTopLevelHelp || isHomeAll ? [] : normalizedArgv,
       topLevelHelp: createTopLevelHelp({ agent }),
       home: async () => {
-        const { sessions, elsewhere } = isTopLevelHelp ? { sessions: [], elsewhere: 0 } : await visibleSessions();
+        const { sessions, hidden, elsewhere } = isTopLevelHelp
+          ? { sessions: [], hidden: 0, elsewhere: 0 }
+          : await visibleSessions({ all: isHomeAll });
         return createHomeOutput({
           bin: process.argv[1] || "folio-axi",
           sessions,
           includeSessions: !isTopLevelHelp,
           elsewhere,
+          hidden,
+          // `--help` keeps the full guidance; the everyday home view is the short one.
+          compact: !isTopLevelHelp,
           agent,
         });
       },
@@ -174,6 +188,7 @@ export async function run(argv) {
         export: exportCommand,
         share: shareCommand,
         libraries: librariesCommand,
+        doctor: doctorCommand,
         update: updateCommand,
       },
       getCommandHelp: (command) => getCommandHelp(command, { agent }),
@@ -252,8 +267,54 @@ export function telemetryCommandName(argv) {
   return normalized[0] && !normalized[0].startsWith("-") ? normalized[0] : "home";
 }
 
-export function createHomeOutput({ bin, sessions, includeSessions = true, elsewhere = 0, agent = "generic" }) {
-  return {
+export const HOME_ROW_LIMIT = 10;
+export const HOME_RECENT_DAYS = 7;
+
+function waitingPrompts(session) {
+  const queued = Array.isArray(session?.prompts) ? session.prompts.length : 0;
+  const unacked = Array.isArray(session?.unacked_delivery?.prompts) ? session.unacked_delivery.prompts.length : 0;
+  return Math.max(Number(session?.pending_prompts) || 0, queued + unacked);
+}
+
+/**
+ * Folio: the pages a bare `folio-axi` lists. A busy project keeps dozens of old pages open, and one
+ * row each buried the ones that matter: a page with feedback waiting, then the pages used in the
+ * last HOME_RECENT_DAYS days, newest first, at most HOME_ROW_LIMIT. `all` lifts both limits.
+ * @param {any[]} sessions
+ * @param {{ now?: number, all?: boolean }} [options]
+ */
+export function selectHomeSessions(sessions, { now = Date.now(), all = false } = {}) {
+  const stamp = (session) => {
+    const value = Date.parse(session?.updated_at || "");
+    return Number.isFinite(value) ? value : 0;
+  };
+  const ordered = [...sessions].sort(
+    (a, b) => Number(waitingPrompts(b) > 0) - Number(waitingPrompts(a) > 0) || stamp(b) - stamp(a),
+  );
+  if (all) return { shown: ordered, hidden: 0 };
+  const cutoff = now - HOME_RECENT_DAYS * 24 * 60 * 60 * 1000;
+  const shown = ordered
+    .filter((session) => waitingPrompts(session) > 0 || stamp(session) >= cutoff)
+    .slice(0, HOME_ROW_LIMIT);
+  return { shown, hidden: sessions.length - shown.length };
+}
+
+/**
+ * `compact` is the bare `folio-axi` view: the pages and the few next steps. The full output, which
+ * `folio-axi --help` prints, stays the default.
+ * @param {{ bin: string, sessions: any[], includeSessions?: boolean, elsewhere?: number, hidden?: number, compact?: boolean, agent?: string }} options
+ * @returns {{ bin: string, description: string, help: string[], [key: string]: any }}
+ */
+export function createHomeOutput({
+  bin,
+  sessions,
+  includeSessions = true,
+  elsewhere = 0,
+  hidden = 0,
+  compact = false,
+  agent = "generic",
+}) {
+  const header = {
     bin: collapseHomeDirectory(bin, os.homedir()),
     description: DESCRIPTION,
     ...(includeSessions
@@ -265,9 +326,30 @@ export function createHomeOutput({ bin, sessions, includeSessions = true, elsewh
             pending_prompts: session.pending_prompts || 0,
             listener: session.listener || "none",
           })),
+          ...(hidden > 0 ? { sessions_not_shown: hidden } : {}),
           ...(elsewhere > 0 ? { sessions_elsewhere: elsewhere } : {}),
         }
       : {}),
+  };
+  if (compact) {
+    // The first two wake-path rules are the ones that decide whether the page reaches the agent at
+    // all; `folio-axi <html-file>` and `poll --help` print the whole list.
+    const wakePath = `${POLL_WAKE_PATH_RULES.slice(0, 2).join(" ")}${agent === "codex" ? ` ${CODEX_POLL_WAKE_PATH_GUIDANCE}` : ""}`;
+    return {
+      ...header,
+      help: [
+        "Run `folio-axi <html-file>` to open or resume a review page. Unless the user names another place, create the HTML under `.folio/` in the current working directory",
+        `Then run \`folio-axi poll <html-file>\` and leave it running: it stays silent until the user sends feedback or ends the session. ${wakePath}`,
+        `Run \`folio-axi playbook <playbook_id>\` before writing the HTML: ${playbookIds().join(", ")}`,
+        "Run `folio-axi --help` for the full guidance (visual rules, reply, end, export, share, stop, allowed hosts), and `folio-axi <command> --help` for one command",
+        ...(hidden > 0
+          ? ["Run `folio-axi --all` to list every open page of this folder, not only the recent ones"]
+          : []),
+      ],
+    };
+  }
+  return {
+    ...header,
     visual_guidance: [
       "Use visual hierarchy to make the most important decisions, risks, tradeoffs, and next actions obvious at a glance",
       "Show, don't tell: explain concepts, flows, relationships, and comparisons with labeled illustrations - hand-authored inline SVG, per the diagram playbook - and show existing UI or state with screenshots of the real pages (run the app read-only if needed); reserve prose for what cannot be shown, such as rationale, trade-offs, and open questions",
@@ -406,7 +488,7 @@ async function openCommand(args) {
     ...(ownerSessionId ? { owner_session_id: ownerSessionId } : {}),
     // Folio: the agent session's folder (from the SessionStart hook, else this process's) names
     // the project of a page outside any project.
-    agent_cwd: process.env.FOLIO_SESSION_CWD || process.cwd(),
+    agent_cwd: agentSessionCwd(process.env) || process.cwd(),
   });
   if (response.status === "user-ended") {
     return createUserEndedOpenOutput({
@@ -1400,7 +1482,7 @@ export async function stopCommand(args) {
 export async function shutdownServerOnPort(
   port,
   {
-    baseUrl = `http://${hostForUrl(clientHost())}:${port}`,
+    baseUrl = `http://${hostForUrl(clientHost(hostEnv()))}:${port}`,
     currentVersion = VERSION,
     fetchHealth: healthFetcher = fetchHealth,
     requestShutdown: shutdownRequester = requestShutdown,
@@ -1440,6 +1522,221 @@ function updateCommand() {
       `Update Folio from its checkout: \`git -C "${checkout}" pull\`, then \`pnpm run build\` in that folder`,
       "Run `folio-axi stop` after the build so the next open starts the new server",
     ],
+  };
+}
+
+// Folio: one read-only look at the path feedback takes from a page to this agent session. It reads
+// the Claude Code settings file and state.json and asks a running server for /health; it never
+// starts or replaces a server, never takes or queues feedback, and writes nothing, so running it
+// cannot wake a poll or change who owns a page. Exit 1 when a check fails.
+async function doctorCommand(args) {
+  if (args.length > 0) {
+    throw new AxiError("folio-axi doctor takes no arguments", "VALIDATION_ERROR", ["Run `folio-axi doctor`"]);
+  }
+  const report = await createDoctorReport();
+  if (report.doctor.failed > 0) process.exitCode = 1;
+  return report;
+}
+
+const DOCTOR_PAGE_LIMIT = 10;
+// How long doctor's second look waits for a loopback server that missed the 500 ms probe.
+const DOCTOR_PATIENT_PROBE_MS = 3000;
+
+async function createDoctorReport() {
+  /** @type {{ check: string, status: "ok" | "fail" | "warn" | "info", detail: string }[]} */
+  const checks = [];
+  const help = [];
+  const add = (check, status, detail, next = "") => {
+    checks.push({ check, status, detail });
+    if (next && !help.includes(next)) help.push(next);
+  };
+
+  // The four hooks, and whether the checkout each one runs is still there.
+  const settingsFile = claudeSettingsFile();
+  const installHooks = "Run `folio-axi setup hooks --write`, then restart Claude Code sessions";
+  let settings = null;
+  let settingsProblem = "";
+  try {
+    settings = JSON.parse(readFileSync(settingsFile, "utf8"));
+  } catch (error) {
+    settingsProblem = error?.code === "ENOENT" ? "does not exist" : "is not valid JSON";
+  }
+  if (!settings) {
+    add(
+      "hooks",
+      "fail",
+      `${settingsFile} ${settingsProblem}`,
+      settingsProblem === "does not exist"
+        ? installHooks
+        : `Fix the JSON in ${settingsFile} by hand, then: ${installHooks}`,
+    );
+  } else {
+    const hooks = installedFolioHooks(settings);
+    const missing = hooks.filter((hook) => !hook.command).map((hook) => hook.event);
+    const gone = hooks.filter((hook) => hook.entry && !existsSync(hook.entry));
+    const problems = [
+      ...(missing.length ? [`missing: ${missing.join(", ")}`] : []),
+      ...gone.map((hook) => `${hook.event} runs ${hook.entry}, which does not exist`),
+    ];
+    if (problems.length > 0) {
+      add("hooks", "fail", `${problems.join("; ")} (${settingsFile})`, installHooks);
+    } else {
+      const entries = [...new Set(hooks.map((hook) => hook.entry || "folio-axi on PATH"))];
+      add("hooks", "ok", `${hooks.length} of ${hooks.length} in ${settingsFile}, running ${entries.join(", ")}`);
+    }
+  }
+
+  // A server of this installation, found the way every command finds it, and nothing more. Doctor
+  // alone waits longer for loopback before it says "not running": its answer is the finding.
+  const port = defaultPort();
+  const { baseUrl, health, foreign } = await findRunningServer(port, { patientMs: DOCTOR_PATIENT_PROBE_MS });
+  const ours = Boolean(health && health.app === "folio-axi" && !foreign);
+  if (foreign) {
+    const dir = typeof foreign.health.state_dir === "string" ? foreign.health.state_dir : "an unknown state directory";
+    add(
+      "server",
+      "fail",
+      `port ${port} is served by another Folio installation (state directory ${dir})`,
+      `Set FOLIO_AXI_PORT to another port, or FOLIO_AXI_STATE_DIR to ${dir} to use that installation`,
+    );
+  } else if (!health) {
+    add("server", "info", `not running on port ${port}; the next \`folio-axi <html-file>\` starts it`);
+  } else if (!ours) {
+    add("server", "fail", `port ${port} answers but is not a Folio server`, "Stop that process, or set FOLIO_AXI_PORT");
+  } else {
+    const polls = Array.isArray(health.listeners) ? health.listeners.length : 0;
+    const where = `at ${baseUrl}, ${polls} poll${polls === 1 ? "" : "s"} waiting`;
+    const serverVersion = typeof health.version === "string" ? health.version : "unknown";
+    if (serverVersion === VERSION) {
+      add("server", "ok", `${serverVersion} ${where}`);
+    } else if (isServerOlderThanCli(VERSION, serverVersion)) {
+      add("server", "warn", `${serverVersion} ${where}, older than this CLI (${VERSION}); the next open replaces it`);
+    } else {
+      add(
+        "server",
+        "warn",
+        `${serverVersion} ${where}, newer than this CLI (${VERSION})`,
+        "This CLI is behind the running server: run `folio-axi update` to see the checkout to rebuild",
+      );
+    }
+  }
+
+  // The id that ties a page to this agent session.
+  const sessionId = agentSessionId(process.env);
+  if (process.env.FOLIO_SESSION_ID && sessionId) {
+    add("session", "ok", "FOLIO_SESSION_ID is set");
+  } else if (sessionId) {
+    add("session", "ok", "FOLIO_SESSION_ID is not set; the harness's own session id is used instead");
+  } else {
+    add(
+      "session",
+      "fail",
+      "FOLIO_SESSION_ID is not set in this shell, so a page opened here has no owning agent session",
+      "The SessionStart hook exports FOLIO_SESSION_ID: start a new Claude Code session once the hooks are installed (a terminal outside Claude Code has none)",
+    );
+  }
+
+  // The listen address this shell asks for against what the server serves.
+  const env = hostEnv();
+  const configured = env.FOLIO_AXI_HOST?.trim() || "";
+  const source = process.env.FOLIO_AXI_HOST?.trim() ? "environment" : "config.json";
+  if (!configured) {
+    add("host", "info", "FOLIO_AXI_HOST is not set: loopback, plus the Tailscale address when Tailscale runs");
+  } else if (isWildcardHost(configured)) {
+    add("host", "info", `${configured} (${source}) is a wildcard, which Folio reduces to loopback`);
+  } else if (!ours) {
+    add("host", "info", `${configured} (${source}); no server of this installation to compare with`);
+  } else {
+    const required = await requiredServerHosts(env);
+    const bound = Array.isArray(health.hosts) ? health.hosts : [];
+    if (missingServerHosts(health, required).length > 0) {
+      const requested = Array.isArray(health.requested_hosts) ? health.requested_hosts.join(", ") : "unknown";
+      add(
+        "host",
+        "fail",
+        `${configured} (${source}) is not an address the server was asked to serve (${requested})`,
+        `Run \`folio-axi <html-file>\` from this shell: it replaces the server with one that also serves ${configured}, and waiting polls reconnect`,
+      );
+    } else if (required.some((host) => !bound.includes(host))) {
+      const why = typeof health.network_warning === "string" ? health.network_warning : "the server keeps retrying it";
+      add("host", "fail", `${configured} (${source}) is requested but not bound: ${why}`);
+    } else {
+      add("host", "ok", `${configured} (${source}) is served`);
+    }
+  }
+
+  // Open pages of this folder that no poll is waiting on. state.json is parsed directly: the
+  // store's reader may rewrite the file.
+  let sessions = [];
+  try {
+    sessions = Object.values(JSON.parse(readFileSync(stateFile(), "utf8")).sessions || {});
+  } catch {
+    // No state file yet: no pages.
+  }
+  const cwd = await canonicalDirectory(process.cwd());
+  const listening = new Set(
+    ours && Array.isArray(health.listeners) ? health.listeners.map((listener) => listener?.key) : [],
+  );
+  const open = sessions.filter(
+    (session) =>
+      session && typeof session.file === "string" && session.status !== "ended" && isInsideDirectory(session.file, cwd),
+  );
+  const isMine = (session) => Boolean(sessionId) && session.owner_session_id === sessionId;
+  const unpolled = selectHomeSessions(
+    open.filter((session) => !listening.has(session.key)),
+    { all: true },
+  ).shown.sort((a, b) => Number(isMine(b)) - Number(isMine(a)));
+  const mine = unpolled.filter(isMine).length;
+  const holding = unpolled.filter((session) => waitingPrompts(session) > 0).length;
+  const pages = (count) => `${count} open page${count === 1 ? "" : "s"} in this folder`;
+  if (open.length === 0) {
+    add("polls", "info", "no open page in this folder");
+  } else if (unpolled.length === 0) {
+    add("polls", "ok", `${pages(open.length)}, each with a poll waiting`);
+  } else if (mine > 0 || holding > 0) {
+    add(
+      "polls",
+      "fail",
+      `${unpolled.length} of ${pages(open.length)} without a poll: ${mine} opened by this session, ${holding} holding feedback`,
+      "Run `folio-axi poll <html-file>` for each page under unpolled that is yours; `folio-axi poll --help` says how to keep it running",
+    );
+  } else {
+    add(
+      "polls",
+      "info",
+      `${unpolled.length} of ${pages(open.length)} without a poll; none was opened by this session or holds feedback`,
+    );
+  }
+
+  const failed = checks.filter((entry) => entry.status === "fail").length;
+  return {
+    doctor: {
+      status: failed > 0 ? "problems" : "ok",
+      checks: checks.length,
+      failed,
+      warnings: checks.filter((entry) => entry.status === "warn").length,
+    },
+    checks,
+    ...(unpolled.length > 0
+      ? {
+          unpolled: unpolled.slice(0, DOCTOR_PAGE_LIMIT).map((session) => ({
+            file: session.file,
+            owner: !session.owner_session_id
+              ? "none"
+              : isMine(session)
+                ? "this session"
+                : session.owner_closed_at
+                  ? "closed session"
+                  : "another session",
+            waiting: waitingPrompts(session),
+          })),
+          ...(unpolled.length > DOCTOR_PAGE_LIMIT ? { unpolled_not_shown: unpolled.length - DOCTOR_PAGE_LIMIT } : {}),
+        }
+      : {}),
+    help:
+      help.length > 0
+        ? help
+        : ["Nothing to fix. `folio-axi doctor` only reads: it starts no server and writes nothing"],
   };
 }
 
@@ -1561,13 +1858,14 @@ async function serverCommand(args) {
   return "";
 }
 
-async function visibleSessions() {
+async function visibleSessions({ all = false } = {}) {
   const store = new SessionStore(stateFile());
   const open = (await store.listSessions()).filter((session) => session.status !== "ended");
   // Folio: list this project's pages; other projects only as a count.
   const cwd = await canonicalDirectory(process.cwd());
-  const sessions = open.filter((session) => isInsideDirectory(session.file, cwd));
-  const elsewhere = open.length - sessions.length;
+  const here = open.filter((session) => isInsideDirectory(session.file, cwd));
+  const elsewhere = open.length - here.length;
+  const { shown: sessions, hidden } = selectHomeSessions(here, { all });
   const { health } = await findRunningServer(defaultPort());
   const listeners = new Map(
     Array.isArray(health?.listeners)
@@ -1578,6 +1876,7 @@ async function visibleSessions() {
   );
   return {
     sessions: sessions.map((session) => ({ ...session, listener: listeners.get(session.key) || "none" })),
+    hidden,
     elsewhere,
   };
 }
@@ -1637,17 +1936,19 @@ export async function probeCandidatesWithGrace(hosts, probe, isDecisive, graceMs
   }
 }
 
-// Every address a Folio server on this port could be answering at, in preference order: the host
-// this CLI is configured for, loopback, then every other local interface address. Agents on one
-// machine do not share FOLIO_AXI_HOST, and a CLI that only dialed its own host (plus loopback)
-// concluded nothing was running while a server pinned to the tailnet address held the port, then
-// spawned a second daemon beside it on the same port and the same state file.
+// Folio: this CLI's environment, with FOLIO_AXI_HOST taken from <state dir>/config.json when the
+// environment has none (`withConfiguredHost`). Every invocation then dials and requires the same
+// address, whichever session it runs in, and the server it spawns reads the same file.
+function hostEnv() {
+  return withConfiguredHost(process.env, stateDir());
+}
+
+// The addresses a Folio server on this port could be answering at: the host this CLI is
+// configured for and loopback. Agents on one machine do not share FOLIO_AXI_HOST, so loopback is
+// the meeting point - every server binds it first as the port lock. See `discoveryHosts` for the
+// opt-in sweep of every other local address.
 function serverCandidateHosts() {
-  const hosts = [clientHost(), LOOPBACK_HOST];
-  for (const address of localInterfaceAddresses()) {
-    if (!hosts.includes(address)) hosts.push(address);
-  }
-  return hosts;
+  return discoveryHosts([clientHost(hostEnv()), LOOPBACK_HOST]);
 }
 
 function serverBaseUrl(host, port) {
@@ -1680,8 +1981,9 @@ function otherInstallationError(port, foreign) {
 // is probed in parallel and each probe is bounded, so a hanging or foreign address cannot mask
 // loopback, and a response whose app is folio-axi wins over a foreign /health. When nothing
 // answers, the primary URL is still returned so callers have something to spawn against and report.
-async function findRunningServer(port, { reconcileNetwork = false } = {}) {
-  const controlHosts = new Set([clientHost(), LOOPBACK_HOST]);
+async function findRunningServer(port, { reconcileNetwork = false, patientMs = 0 } = {}) {
+  const dialHost = clientHost(hostEnv());
+  const controlHosts = new Set([dialHost, LOOPBACK_HOST]);
   const probed = await probeCandidatesWithGrace(
     serverCandidateHosts(),
     async (host, signal) => {
@@ -1697,6 +1999,16 @@ async function findRunningServer(port, { reconcileNetwork = false } = {}) {
     CANDIDATE_PROBE_GRACE_MS,
   );
   const found = probed.filter((entry) => entry !== null);
+  // Folio: a caller that reports "not running" as a finding (`doctor`) takes one patient second
+  // look before believing it. The bounded probes above keep every command fast, but a running
+  // server on a loaded machine can miss them, and nothing answering is then not the same as
+  // nothing running. Loopback is the address every Folio server binds first, and a loopback port
+  // nobody listens on refuses at once, so this costs nothing when no server runs.
+  if (patientMs > 0 && !found.some((entry) => controlHosts.has(entry.host))) {
+    const baseUrl = serverBaseUrl(LOOPBACK_HOST, port);
+    const health = await probeHealth(baseUrl, { reconcileNetwork: false, timeoutMs: patientMs });
+    if (health) found.unshift({ host: LOOPBACK_HOST, baseUrl, health });
+  }
   const owned = found.filter((entry) => isOwnedServer(entry, controlHosts));
   const foreign =
     found.find(
@@ -1708,7 +2020,7 @@ async function findRunningServer(port, { reconcileNetwork = false } = {}) {
     const other = found.find((entry) => controlHosts.has(entry.host));
     return other
       ? { baseUrl: other.baseUrl, health: other.health, duplicates: [], foreign }
-      : { baseUrl: serverBaseUrl(clientHost(), port), health: null, duplicates: [], foreign };
+      : { baseUrl: serverBaseUrl(dialHost, port), health: null, duplicates: [], foreign };
   }
   let health = chosen.health;
   if (reconcileNetwork) {
@@ -1719,14 +2031,22 @@ async function findRunningServer(port, { reconcileNetwork = false } = {}) {
 }
 
 // Other Folio daemons of this installation on the same port. An address the chosen server itself
-// reports as bound is the chosen server, not a duplicate. A server too old to report its addresses
-// is about to be replaced by version, so every other address is retired with it: an old daemon left
-// holding loopback would otherwise make the upgraded server refuse to start.
+// reports as bound, or a matching process identity through a proxy, is not a duplicate. A server
+// too old to report its addresses is about to be replaced by version, so every other address is
+// retired with it: an old daemon left holding loopback would otherwise make the upgraded server
+// refuse to start.
 function ownedDuplicates(owned, chosen) {
   const covered = new Set([chosen.host, ...(Array.isArray(chosen.health.hosts) ? chosen.health.hosts : [])]);
+  const chosenId = chosen.health.process_id;
   const duplicates = [];
   for (const entry of owned) {
-    if (entry === chosen || covered.has(entry.host)) continue;
+    const processId = entry.health.process_id;
+    if (
+      entry === chosen ||
+      covered.has(entry.host) ||
+      (typeof processId === "string" && processId !== "" && processId === chosenId)
+    )
+      continue;
     duplicates.push(entry);
     for (const host of Array.isArray(entry.health.hosts) ? entry.health.hosts : [entry.host]) covered.add(host);
   }
@@ -1759,7 +2079,7 @@ async function adoptServer(baseUrl, duplicates, reloadKey) {
 // host any running server will do: loopback is always served, and Tailscale is the server's to
 // detect. A name that does not resolve right now is still required as the name, so the server is
 // asked to serve it, retries it, and reports it as network_warning instead of it being dropped.
-async function requiredServerHosts(env = process.env) {
+async function requiredServerHosts(env = hostEnv()) {
   const envHost = env.FOLIO_AXI_HOST?.trim();
   if (!envHost || isWildcardHost(envHost)) return [];
   return resolveConcreteListenHosts([clientHost(env)], { keepUnresolved: true });
@@ -2256,12 +2576,18 @@ export function createServerSpawnOptions(logFd = null) {
   const stdio = /** @type {import("node:child_process").StdioOptions} */ (
     logFd === null ? "ignore" : ["ignore", logFd, logFd]
   );
+  // The server is shared machine-wide, so it must not pin the first caller's folder: tools that
+  // reap processes by working directory when deleting a worktree would stop every open session.
+  // The state dir is passed absolute so a relative FOLIO_AXI_STATE_DIR is not re-resolved
+  // against that new cwd.
+  const dir = path.resolve(stateDir());
   return {
     detached: true,
     stdio,
     // Folio: no console window flashes up on Windows when the server starts.
     windowsHide: true,
-    env: { ...process.env, FOLIO_AXI_NO_OPEN: "1" },
+    cwd: dir,
+    env: { ...process.env, FOLIO_AXI_STATE_DIR: dir, FOLIO_AXI_NO_OPEN: "1" },
   };
 }
 
@@ -2618,7 +2944,7 @@ export function getCommandHelp(command, { agent = "generic" } = {}) {
 }
 
 function createTopLevelHelp({ agent = "generic" } = {}) {
-  return `folio-axi - Folio AXI\n\nUsage:\n  folio-axi\n  folio-axi <html-file> [--no-open] [--no-gate] [--reopen]\n  folio-axi poll <html-file> [--owner <label>] [--takeover] [--agent-reply "..."] [--agent-reply-file <path>]\n  folio-axi reply <html-file> (--agent-reply "..." | --agent-reply-file <path>)\n  folio-axi end <html-file>\n  folio-axi export <html-file> [--out <path>]\n  folio-axi share <html-file> [--private | --password <pw>] [--token <t>]\n  folio-axi share <html-file> --site <site_id> --update-key <key> [--private | --password <pw>]\n  folio-axi share --unpublish --site <site_id> --update-key <key>\n  folio-axi stop\n  folio-axi playbook [playbook_id]\n  folio-axi design\n  folio-axi libraries [--search <text>] [--library <id>]\n  folio-axi setup hooks [--write]\n  folio-axi hook <session-start|stop|prompt-submit|session-end>\n\n${DESIGN_SYSTEM_HINT}\n\nNote: poll long-polls until the user sends feedback or ends the session, staying silent while it waits - never kill it. Layout issues the browser detects are passive: they collect in the user's Layout issues inbox in the Folio top bar and reach the agent only when the user selects them and queues the fixes, as an ordinary tag "layout-warnings" prompt. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ agent })} ${POLL_SEND_AND_END_RULE} Use \`folio-axi reply\` when handing a result back without waiting for more feedback: it exits 0 only after the server accepts the reply, so the board stops showing Working. \`poll --agent-reply\` posts a reply and then keeps waiting.\n\n`;
+  return `folio-axi - Folio AXI\n\nUsage:\n  folio-axi [--all]\n  folio-axi <html-file> [--no-open] [--no-gate] [--reopen]\n  folio-axi poll <html-file> [--owner <label>] [--takeover] [--agent-reply "..."] [--agent-reply-file <path>]\n  folio-axi reply <html-file> (--agent-reply "..." | --agent-reply-file <path>)\n  folio-axi end <html-file>\n  folio-axi export <html-file> [--out <path>]\n  folio-axi share <html-file> [--private | --password <pw>] [--token <t>]\n  folio-axi share <html-file> --site <site_id> --update-key <key> [--private | --password <pw>]\n  folio-axi share --unpublish --site <site_id> --update-key <key>\n  folio-axi stop\n  folio-axi playbook [playbook_id]\n  folio-axi design\n  folio-axi libraries [--search <text>] [--library <id>]\n  folio-axi setup hooks [--write]\n  folio-axi doctor\n  folio-axi hook <session-start|stop|prompt-submit|session-end>\n\n${DESIGN_SYSTEM_HINT}\n\nNote: poll long-polls until the user sends feedback or ends the session, staying silent while it waits - never kill it. Layout issues the browser detects are passive: they collect in the user's Layout issues inbox in the Folio top bar and reach the agent only when the user selects them and queues the fixes, as an ordinary tag "layout-warnings" prompt. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ agent })} ${POLL_SEND_AND_END_RULE} Use \`folio-axi reply\` when handing a result back without waiting for more feedback: it exits 0 only after the server accepts the reply, so the board stops showing Working. \`poll --agent-reply\` posts a reply and then keeps waiting.\n\n`;
 }
 
 function createCommandHelp({ agent = "generic" } = {}) {
@@ -2626,6 +2952,7 @@ function createCommandHelp({ agent = "generic" } = {}) {
     open: `Usage: folio-axi <html-file> [--no-open] [--no-gate] [--reopen]\n\nOpen or resume a Folio review session for an HTML artifact. Use --no-open when you need to ensure the server/session exists without opening another browser window. Use --no-gate to skip the open-time layout curtain for this browser open. While the user-ended record exists, this refuses to reopen it and returns guidance instead - pass --reopen when the user asks for further review or something important needs their visual attention. Eligible records are pruned at startup after FOLIO_AXI_ENDED_RETENTION_DAYS (default 7 days), after which a plain open starts a fresh session. Sessions ended by the agent (\`folio-axi end\`) reopen normally without the flag.\n`,
     poll: `Usage: folio-axi poll <html-file> [--owner <label>] [--takeover] [--agent-reply "..."] [--agent-reply-file <path>]\n\nThis command exclusively long-polls for queued user prompts. Pass --owner <label> to make the active listener visible in session listings; --takeover displaces an existing listener, which receives LISTENER_REPLACED. A second poll without --takeover fails with LISTENER_ACTIVE instead of silently returning waiting.\n\nThis command long-polls indefinitely for queued user prompts. It stays silent while it waits - that is normal, never kill it. Browser-detected layout issues do NOT return this poll: they are filed passively in the user's Layout issues inbox and arrive as an ordinary tag "layout-warnings" prompt only after the user selects them and queues the fixes. Warning lifecycle: an issue stays unresolved and counted while queued, becomes recurring if a newer artifact revision still shows it, and is resolved only after a newer artifact load plus a complete diagnostic pass at the same viewport no longer detects it. A failed or incomplete pass preserves it as unverified rather than clearing it. The only response that arrives without user action is artifact_failures - a fatal failure that made the review surface itself unusable. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ agent })} Use --agent-reply after applying prior feedback to display a concise response in Folio before waiting again. When you are handing a result back and are not about to long-poll, run \`folio-axi reply <html-file> --agent-reply "..."\` instead: that command exits 0 only after the server accepts the reply, so the board stops showing Working without this poll staying open. ${POLL_AGENT_REPLY_RULE} ${POLL_AGENT_REPLY_HELP_POINTER} Do not combine --agent-reply with --agent-reply-file.\n\nExamples:\n  folio-axi poll report.html --agent-reply "Renamed the payment step."\n  folio-axi poll report.html --agent-reply-file reply.md\n  folio-axi poll report.html --agent-reply-file -\n\n${POLL_SEND_AND_END_RULE}\n`,
     reply: `Usage: folio-axi reply <html-file> (--agent-reply "..." | --agent-reply-file <path>)\n\nPost an agent reply to the open Folio session and exit once the server confirms it was accepted. Exit 0 only when the server answers that the reply was sent, which is when the board stops showing Working. If that answer does not arrive within ${AGENT_REPLY_RECEIPT_TIMEOUT_MS / 1000} seconds, exit non-zero with a timeout error. Use this when you are handing a result back and are not about to wait for more feedback. A reply also marks every note the poll delivered to you as Done in the reviewer's panel, so reply once you have handled them.\n\nUse \`folio-axi poll <html-file> --agent-reply "..."\` instead when the reply should be followed by a long-poll. That command posts the reply and then keeps waiting, so it does not exit when the reply is accepted.\n\nPass exactly one of --agent-reply or --agent-reply-file. ${POLL_AGENT_REPLY_RULE} ${POLL_AGENT_REPLY_HELP_POINTER} Do not combine the two flags. An empty reply is refused.\n\nExamples:\n  folio-axi reply report.html --agent-reply "Renamed the payment step."\n  folio-axi reply report.html --agent-reply-file reply.md\n  folio-axi reply report.html --agent-reply-file -\n`,
+    doctor: `Usage: folio-axi doctor\n\nCheck the path feedback takes from a review page to this agent session, and change nothing: the four Claude Code hooks are in ~/.claude/settings.json and the checkout they run still exists; a server of this installation answers, and its version against this CLI's; FOLIO_SESSION_ID is set in this shell; FOLIO_AXI_HOST (or the host in config.json) is an address the server serves; and which open pages of the current folder no poll is waiting on. It only reads: it never starts or replaces a server, never takes or queues feedback, and writes no file, so it cannot wake a poll. A server that is not running is reported, not counted as a failure, because the next open starts it. Exit 0 when no check failed, 1 when one did, 2 on bad usage.\n`,
     update: `Usage: folio-axi update\n\nFolio is not published to npm, so it does not update itself. This prints the checkout to update: run \`git pull\` and then \`pnpm run build\` there, and \`folio-axi stop\` so the next open starts the new server. It never contacts the npm registry.\n`,
     end: `Usage: folio-axi end <html-file>\n\nEnd a Folio session as the agent. A session ended this way still reopens normally on the next \`folio-axi <html-file>\`, unlike a user ending it from the browser, which requires --reopen while the ended record exists. Eligible records are pruned at startup after FOLIO_AXI_ENDED_RETENTION_DAYS (default 7 days), after which a plain open starts a fresh session.\n`,
     export: `Usage: folio-axi export <html-file> [--out <path>]\n\nWrite a portable copy of an artifact: one HTML file with its LOCAL assets inlined (relative-path stylesheets, scripts, images, and fonts become inline <style>/<script> blocks and data URIs). Remote CDN/font references (https URLs) are left as links for the browser to load, so the file needs network to render those. Folio makes no outbound requests - it only reads local files, confined to the artifact's directory. Defaults to writing <name>.export.html next to the source; pass --out to choose a path. The Folio annotation SDK is never included in an export.\n`,
@@ -2635,7 +2962,7 @@ function createCommandHelp({ agent = "generic" } = {}) {
     libraries: `Usage: folio-axi libraries [--search <text>] [--library <id>]\n\nList the Excalidraw libraries (.excalidrawlib files) the user copied into ~/.folio-axi/excalidraw-libraries, or FOLIO_AXI_STATE_DIR/excalidraw-libraries when set. Their items appear in every whiteboard's library panel. --search lists item refs whose ref contains every search word; --library lists one library's item refs. Folio only reads this directory and never downloads libraries.\n\nExamples:\n  folio-axi libraries\n  folio-axi libraries --search lambda\n  folio-axi libraries --library aws-architecture-icons\n`,
     design: `Usage: folio-axi design\n\nShow a copy-pasteable CDN snippet for Tailwind CSS browser runtime v4 + DaisyUI v5 + themes, the whiteboard (Mermaid) opt-in snippet, a content-to-playbook router, an optional layout safety CSS snippet, plus technical reference for DaisyUI components. ${PLAYBOOK_ROUTER_HELP} Folio artifacts stay portable HTML. This CDN snippet is the design fallback, not the default: inspect the subject project before falling back, and paste the layout safety CSS only when useful for dense nested grid/flex layouts, badges, wide fonts, or local media. ${DESIGN_PRIORITY_RULE}\n`,
     setup: `Usage: folio-axi setup hooks [--write]\n\nShows (or, with --write, merges into ~/.claude/settings.json) the Claude Code hooks Folio needs: SessionStart exports FOLIO_SESSION_ID and lists this directory's review pages; Stop holds the agent back while its page still has unread feedback (at most ${"3"} times in a row) and asks once per delivery for a background poll on an owned page nothing is listening on (FOLIO_AXI_STOP_HOOK=0 turns both off); UserPromptSubmit adds waiting feedback to the next chat turn; SessionEnd tells the server the session is gone, so its pages say that nobody is left to read what is sent. Other hooks in the file are kept. The hooks call this checkout's bin/folio-axi.js with node (skipping the npm shim); re-run setup after moving the checkout. Restart Claude Code sessions afterward.\n`,
-    server: `Usage: folio-axi server [--port 4388] [--verbose] [--also-listen <host>...]\n\nRun the local Folio server. Pass --verbose (or set FOLIO_AXI_DEBUG=1) to log session and watcher events to stderr. Detached server output is appended to ~/.folio-axi/server.log, or FOLIO_AXI_STATE_DIR/server.log when set, for startup and crash diagnostics.\n\nBy default Folio binds to 127.0.0.1 and, when Tailscale is running, this machine's Tailscale IPv4. Any explicit FOLIO_AXI_HOST overrides automatic Tailscale binding; wildcard values such as 0.0.0.0 or :: are restricted to loopback. An explicit non-wildcard FOLIO_AXI_HOST sets the bind address, and the server also listens on 127.0.0.1 so every local CLI finds it; --also-listen adds further concrete addresses (the CLI passes it when it replaces a server, to keep every address the old one served). An address that cannot be bound is retried in the background and reported as network_warning. Binding beyond loopback exposes an unauthenticated server that can read and serve arbitrary local files to anything that can reach it, so only do so on a trusted network. With automatic binding enabled, a successfully bound Tailscale listener uses its MagicDNS name in generated session links; otherwise FOLIO_AXI_LINK_HOST can set the link hostname. See README's Allowed hosts section for Host allowlisting and FOLIO_AXI_ALLOWED_HOSTS. FOLIO_AXI_NO_OPEN=1 (or --no-open) suppresses the local browser launch.\n`,
+    server: `Usage: folio-axi server [--port 4388] [--verbose] [--also-listen <host>...]\n\nRun the local Folio server. Pass --verbose (or set FOLIO_AXI_DEBUG=1) to log session and watcher events to stderr. Detached server output is appended to ~/.folio-axi/server.log, or FOLIO_AXI_STATE_DIR/server.log when set, for startup and crash diagnostics.\n\nBy default Folio binds to 127.0.0.1 and, when Tailscale is running, this machine's Tailscale IPv4. Any explicit FOLIO_AXI_HOST overrides automatic Tailscale binding; wildcard values such as 0.0.0.0 or :: are restricted to loopback. When the environment has no FOLIO_AXI_HOST, the host named in config.json in the state directory (~/.folio-axi/config.json: {"host": "192.168.1.5"}) is used exactly as if it were set, so a server restarted from any session keeps that address; Folio never writes that file. An explicit non-wildcard FOLIO_AXI_HOST sets the bind address, and the server also listens on 127.0.0.1 so every local CLI finds it; --also-listen adds further concrete addresses (the CLI passes it when it replaces a server, to keep every address the old one served). An address that cannot be bound is retried in the background and reported as network_warning. Binding beyond loopback exposes an unauthenticated server that can read and serve arbitrary local files to anything that can reach it, so only do so on a trusted network. With automatic binding enabled, a successfully bound Tailscale listener uses its MagicDNS name in generated session links; otherwise FOLIO_AXI_LINK_HOST can set the link hostname. See README's Allowed hosts section for Host allowlisting and FOLIO_AXI_ALLOWED_HOSTS. FOLIO_AXI_NO_OPEN=1 (or --no-open) suppresses the local browser launch.\n`,
   };
 }
 

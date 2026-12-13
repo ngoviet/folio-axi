@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { createServer as createHttpServer } from "node:http";
+import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
 import path from "node:path";
@@ -35,7 +35,9 @@ async function withTempDir(fn) {
   try {
     return await fn(dir);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    // The spawned server runs with the state dir as its cwd, and Windows refuses to remove a
+    // directory that a still-exiting process is in.
+    await rm(dir, { recursive: true, force: true, maxRetries: 10 });
   }
 }
 
@@ -73,7 +75,14 @@ function cliEnv(dir, port, host) {
     FOLIO_AXI_NO_OPEN: "1",
     FOLIO_AXI_TELEMETRY: "0",
     FOLIO_AXI_IDLE_TIMEOUT_MS: "60000",
+    FOLIO_AXI_DISCOVER_ALL_INTERFACES: undefined,
   };
+}
+
+// The opt-in sweep that also dials every other local interface address. These tests stand in for a
+// server pinned to a Tailscale or LAN address alone, which only the sweep can find.
+function sweepEnv(dir, port, host) {
+  return { ...cliEnv(dir, port, host), FOLIO_AXI_DISCOVER_ALL_INTERFACES: "1" };
 }
 
 // The CLI prints its TOON result to stdout; these tests assert on server and state effects instead.
@@ -126,6 +135,46 @@ function closeRaw(server) {
 async function health(host, port, query = "") {
   const response = await fetch(`http://${host}:${port}/health${query}`, { signal: AbortSignal.timeout(3000) });
   return response.json();
+}
+
+async function forwardingProxy({ host, port, targetPort, stripProcessId = false, onShutdown = () => {} }) {
+  const proxy = createHttpServer((req, res) => {
+    if (req.method === "POST" && req.url === "/shutdown") onShutdown();
+    const upstream = httpRequest(
+      {
+        hostname: "127.0.0.1",
+        port: targetPort,
+        method: req.method,
+        path: req.url,
+        headers: { ...req.headers, host: `127.0.0.1:${targetPort}` },
+      },
+      (reply) => {
+        if (stripProcessId && req.url?.startsWith("/health")) {
+          let body = "";
+          reply.on("data", (chunk) => (body += chunk));
+          reply.on("end", () => {
+            const healthBody = JSON.parse(body);
+            delete healthBody.process_id;
+            res.writeHead(reply.statusCode, { "content-type": "application/json" });
+            res.end(JSON.stringify(healthBody));
+          });
+        } else {
+          res.writeHead(reply.statusCode, reply.headers);
+          reply.pipe(res);
+        }
+      },
+    );
+    upstream.on("error", () => {
+      if (!res.headersSent) res.writeHead(502);
+      res.end();
+    });
+    req.pipe(upstream);
+  });
+  await new Promise((resolve, reject) => {
+    proxy.once("error", reject);
+    proxy.listen({ host, port }, () => resolve(undefined));
+  });
+  return proxy;
 }
 
 async function reachable(host, port) {
@@ -469,7 +518,7 @@ test(
         idleTimeoutMs: null,
       });
       try {
-        await withEnv(cliEnv(dir, port, undefined), () => runCli(["open", artifact, "--no-open"]));
+        await withEnv(sweepEnv(dir, port, undefined), () => runCli(["open", artifact, "--no-open"]));
         assert.equal(await reachable("127.0.0.1", port), false, "a duplicate server started on loopback");
         assert.equal(await isResolved(pinned.done), false);
         assert.deepEqual(await stateSessions(dir), [artifact]);
@@ -564,6 +613,104 @@ test(
   },
 );
 
+test("a daemon reached through a forwarding proxy is not retired", { timeout: 20_000 }, async (t) => {
+  const otherHost = otherLocalIpv4();
+  if (!otherHost) {
+    t.skip("host has no non-loopback IPv4 address");
+    return;
+  }
+  await withTempDir(async (dir) => {
+    const artifact = await writeArtifact(dir);
+    const port = await freePort(otherHost);
+    const kept = await serve({
+      port,
+      stateFile: path.join(dir, "state.json"),
+      version: VERSION,
+      env: {},
+      detectTailscale: null,
+      hosts: ["127.0.0.1"],
+      log: () => {},
+      idleTimeoutMs: null,
+    });
+    let shutdowns = 0;
+    const proxy = await forwardingProxy({
+      host: otherHost,
+      port,
+      targetPort: port,
+      onShutdown: () => shutdowns++,
+    });
+    try {
+      const direct = await health("127.0.0.1", port);
+      const forwarded = await health(otherHost, port);
+      assert.equal(typeof direct.process_id, "string");
+      assert.ok(direct.process_id.length > 0);
+      assert.equal(forwarded.process_id, direct.process_id);
+      await withEnv(cliEnv(dir, port, undefined), () => runCli(["open", artifact, "--no-open"]));
+      assert.equal(shutdowns, 0, "the CLI sent /shutdown to its own proxy alias");
+      assert.equal(await isResolved(kept.done), false, "the daemon was retired through its own alias");
+      assert.deepEqual(await stateSessions(dir), [artifact]);
+    } finally {
+      await closeRaw(proxy);
+      await kept.close();
+      await shutdownAt("127.0.0.1", port);
+    }
+  });
+});
+
+test("a second daemon without process_id is still retired", { timeout: 20_000 }, async (t) => {
+  const otherHost = otherLocalIpv4();
+  if (!otherHost) {
+    t.skip("host has no non-loopback IPv4 address");
+    return;
+  }
+  await withTempDir(async (dir) => {
+    const artifact = await writeArtifact(dir);
+    const options = {
+      port: 0,
+      stateFile: path.join(dir, "state.json"),
+      version: VERSION,
+      env: {},
+      detectTailscale: null,
+      hosts: ["127.0.0.1"],
+      log: () => {},
+      idleTimeoutMs: null,
+    };
+    const kept = await serve(options);
+    const duplicate = await serve(options);
+    const proxy = await forwardingProxy({
+      host: "127.0.0.1",
+      port: 0,
+      targetPort: kept.port,
+      stripProcessId: true,
+    });
+    const port = /** @type {import("node:net").AddressInfo} */ (proxy.address()).port;
+    const duplicateProxy = await forwardingProxy({
+      host: otherHost,
+      port,
+      targetPort: duplicate.port,
+      stripProcessId: true,
+    });
+    try {
+      const keptHealth = await health("127.0.0.1", port);
+      const duplicateHealth = await health(otherHost, port);
+      assert.equal(keptHealth.process_id, undefined);
+      assert.equal(duplicateHealth.process_id, undefined);
+      // The process_id-less duplicate is only reachable at another local address, so this
+      // uses the opt-in interface sweep. Default discovery stays loopback-only.
+      assert.equal(keptHealth.state_id, duplicateHealth.state_id);
+      await withEnv(sweepEnv(dir, port, undefined), () => runCli(["open", artifact, "--no-open"]));
+      assert.ok(await waitFor(() => isResolved(duplicate.done)), "the duplicate daemon was not retired");
+      assert.equal(await isResolved(kept.done), false, "the chosen daemon was retired");
+      assert.deepEqual(await stateSessions(dir), [artifact]);
+    } finally {
+      await closeRaw(duplicateProxy);
+      await closeRaw(proxy);
+      await duplicate.close();
+      await kept.close();
+    }
+  });
+});
+
 test(
   "a same-port duplicate of this installation is retired, and another installation's server is left alone",
   { timeout: 20_000 },
@@ -598,7 +745,7 @@ test(
         idleTimeoutMs: null,
       });
       try {
-        await withEnv(cliEnv(dir, port, undefined), () => runCli(["open", artifact, "--no-open"]));
+        await withEnv(sweepEnv(dir, port, undefined), () => runCli(["open", artifact, "--no-open"]));
         assert.equal(await isResolved(otherInstall.done), false, "another installation's server was stopped");
         assert.equal(await isResolved(kept.done), false);
       } finally {
@@ -620,8 +767,12 @@ test(
         idleTimeoutMs: null,
       });
       try {
+        const keptHealth = await health("127.0.0.1", port);
+        const duplicateHealth = await health(otherHost, port);
+        assert.equal(keptHealth.state_id, duplicateHealth.state_id);
+        assert.notEqual(keptHealth.process_id, duplicateHealth.process_id);
         const { key } = await openSession(otherHost, port, artifact);
-        await withEnv(cliEnv(dir, port, undefined), () => runCli(["open", artifact, "--no-open"]));
+        await withEnv(sweepEnv(dir, port, undefined), () => runCli(["open", artifact, "--no-open"]));
         assert.ok(await waitFor(() => isResolved(duplicate.done)), "the duplicate daemon was not retired");
         const survivor = await health(otherHost, port);
         assert.ok(survivor.hosts.includes("127.0.0.1") && survivor.hosts.includes(otherHost), survivor.hosts.join());
@@ -697,7 +848,7 @@ test(
       });
       await new Promise((resolve) => old.listen({ host: otherHost, port }, () => resolve(undefined)));
       try {
-        await withEnv(cliEnv(dir, port, undefined), () => runCli(["open", artifact, "--no-open"]));
+        await withEnv(sweepEnv(dir, port, undefined), () => runCli(["open", artifact, "--no-open"]));
         assert.equal(shutdowns, 0, "the old server at another address was asked to shut down");
         const started = await health("127.0.0.1", port);
         assert.equal(started.version, VERSION);
@@ -847,7 +998,7 @@ test(
         idleTimeoutMs: null,
       });
       try {
-        await withEnv(cliEnv(dir, port, otherHost), () => runCli(["open", artifact, "--no-open"]));
+        await withEnv(sweepEnv(dir, port, otherHost), () => runCli(["open", artifact, "--no-open"]));
         assert.equal(await isResolved(oldLoopback.done), true, "the old loopback daemon survived the upgrade");
         assert.equal(await isResolved(oldPinned.done), true, "the old pinned daemon survived the upgrade");
         const upgraded = await health(otherHost, port);
@@ -994,6 +1145,87 @@ test(
     });
   },
 );
+
+// Folio: the listen address can live in <state dir>/config.json. A server respawned by a process
+// whose environment has no FOLIO_AXI_HOST (a waiting poll from a session started before the
+// variable was set) then keeps the address a second PC's review links point at.
+test(
+  "a server started by a CLI with no FOLIO_AXI_HOST serves the address config.json names",
+  { timeout: 30_000 },
+  async () => {
+    await withTempDir(async (dir) => {
+      const artifact = await writeArtifact(dir);
+      await writeFile(path.join(dir, "config.json"), JSON.stringify({ host: UNBINDABLE_HOST }));
+      const port = await freePort();
+      try {
+        const output = await withEnv(cliEnv(dir, port, undefined), () => captureCli(["open", artifact, "--no-open"]));
+        const started = await health("127.0.0.1", port);
+        assert.ok(started.requested_hosts.includes(UNBINDABLE_HOST), started.requested_hosts.join());
+        // Loopback is still requested and bound, and the address that cannot bind is reported.
+        assert.ok(started.requested_hosts.includes("127.0.0.1"));
+        assert.deepEqual(started.hosts, ["127.0.0.1"]);
+        assert.match(output, /network_warning/);
+
+        // A second CLI without the variable needs the same address, so it keeps this server.
+        await withEnv(cliEnv(dir, port, undefined), () => runCli(["open", artifact, "--no-open"]));
+        assert.equal((await health("127.0.0.1", port)).process_id, started.process_id, "the server was replaced");
+      } finally {
+        await shutdownAt("127.0.0.1", port);
+      }
+    });
+  },
+);
+
+test("FOLIO_AXI_HOST in the environment wins over config.json", { timeout: 30_000 }, async () => {
+  await withTempDir(async (dir) => {
+    const artifact = await writeArtifact(dir);
+    await writeFile(path.join(dir, "config.json"), JSON.stringify({ host: UNBINDABLE_HOST }));
+    const port = await freePort();
+    try {
+      await withEnv(cliEnv(dir, port, "127.0.0.1"), () => runCli(["open", artifact, "--no-open"]));
+      assert.deepEqual((await health("127.0.0.1", port)).requested_hosts, ["127.0.0.1"]);
+    } finally {
+      await shutdownAt("127.0.0.1", port);
+    }
+  });
+});
+
+test("serve() reads config.json like FOLIO_AXI_HOST, wildcard and Tailscale rules included", async () => {
+  await withTempDir(async (dir) => {
+    const start = (env) =>
+      serve({
+        port: 0,
+        stateFile: path.join(dir, "state.json"),
+        version: VERSION,
+        env,
+        detectTailscale: async () => ({ ipv4: UNBINDABLE_HOST, magicDnsName: null }),
+        log: () => {},
+        idleTimeoutMs: null,
+        bindRecoveryDelaysMs: [],
+      });
+    const requested = async (env) => {
+      const server = await start(env);
+      try {
+        assert.ok(server.addresses.every((address) => address.address === "127.0.0.1"));
+        return (await health("127.0.0.1", server.port)).requested_hosts;
+      } finally {
+        await server.close();
+      }
+    };
+
+    // No file: the automatic Tailscale address is requested, as before.
+    assert.deepEqual((await requested({})).sort(), ["127.0.0.1", UNBINDABLE_HOST].sort());
+
+    // An explicit host, from either place, replaces automatic Tailscale; loopback is always kept.
+    await writeFile(path.join(dir, "config.json"), JSON.stringify({ host: "198.51.100.7" }));
+    assert.deepEqual((await requested({})).sort(), ["127.0.0.1", "198.51.100.7"].sort());
+    assert.deepEqual(await requested({ FOLIO_AXI_HOST: "127.0.0.1" }), ["127.0.0.1"]);
+
+    // A wildcard in the file is reduced to loopback like one in the environment.
+    await writeFile(path.join(dir, "config.json"), JSON.stringify({ host: "0.0.0.0" }));
+    assert.deepEqual(await requested({}), ["127.0.0.1"]);
+  });
+});
 
 test("host lookups that hang do not keep the server off loopback", { timeout: 30_000 }, async () => {
   await withTempDir(async (dir) => {
@@ -1225,6 +1457,35 @@ createServer((socket) => socket.destroy()).listen({ host, port: Number(port) }, 
   });
 });
 
+test("discovery dials no other local address unless the interface sweep is enabled", { timeout: 20_000 }, async (t) => {
+  const otherHost = otherLocalIpv4();
+  if (!otherHost) {
+    t.skip("host has no non-loopback IPv4 address");
+    return;
+  }
+  await withTempDir(async (dir) => {
+    const port = await freePort(otherHost);
+    let connections = 0;
+    const recorder = createServer((socket) => {
+      connections += 1;
+      socket.destroy();
+    });
+    await new Promise((resolve, reject) => {
+      recorder.once("error", reject);
+      recorder.listen({ host: otherHost, port }, () => resolve(undefined));
+    });
+    try {
+      await withEnv(cliEnv(dir, port, undefined), () => runCli(["stop"]));
+      assert.equal(connections, 0, "default discovery dialed a non-loopback interface address");
+
+      await withEnv(sweepEnv(dir, port, undefined), () => runCli(["stop"]));
+      assert.ok(connections > 0, "the opt-in sweep did not dial the other local address");
+    } finally {
+      await closeRaw(recorder);
+    }
+  });
+});
+
 test("discovery does not keep the CLI alive after a local address drops connections", { timeout: 30_000 }, async () => {
   await withTempDir(async (dir) => {
     // A Tailscale IPv6 address drops connections to itself, so a probe of it never connects. The
@@ -1249,6 +1510,7 @@ os.networkInterfaces = () => ({ ...networkInterfaces(), blackhole: [{ address: "
           FOLIO_AXI_STATE_DIR: dir,
           FOLIO_AXI_TELEMETRY: "0",
           FOLIO_AXI_HOST: "127.0.0.1",
+          FOLIO_AXI_DISCOVER_ALL_INTERFACES: "1",
         },
         stdio: ["ignore", "pipe", "pipe"],
       },

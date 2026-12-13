@@ -1082,7 +1082,7 @@ test("takeover banner explains draft ownership before offering takeover", () => 
   const banner = html.match(/id="handoffBanner"[^>]*>([\s\S]*?)<\/div>/)?.[1] || "";
   assert.match(
     banner,
-    /<span>This review is open in another Folio tab\. Unsent answers stay in the tab or window where you entered them; taking over in another window does not bring them along\.<\/span>/,
+    /<span>This review is open in another Folio tab\. Unsent notes are saved with this review, so opening it again in a new tab, window or device brings them back\.<\/span>/,
   );
   assert.doesNotMatch(banner, /switch back there/i);
   assert.match(banner, /id="handoffTakeover"[^>]*>Take over here/);
@@ -1096,7 +1096,7 @@ test("composer offers two always-visible top-level send actions", async () => {
   assert.match(html, /class="button button-danger" id="sendAndEnd"[^<]*>.*Send &amp; End</);
   assert.match(
     html,
-    /<div class="send-hint" id="sendHint" hidden>Nothing queued in this tab\. Unsent answers stay in the tab or window where you entered them; taking over in another window does not bring them along\.<\/div><div class="actions" id="sendActions"><button class="button button-danger" id="sendAndEnd" type="button">.*<button class="button" id="send">Send to Agent<\/button><\/div>/,
+    /<div class="send-hint" id="sendHint" hidden>Nothing queued in this tab\. Unsent notes are saved with this review, so opening it again in a new tab, window or device brings them back\.<\/div><div class="actions" id="sendActions"><button class="button button-danger" id="sendAndEnd" type="button">.*<button class="button" id="send">Send to Agent<\/button><\/div>/,
   );
   assert.doesNotMatch(html, /id="sendCaret"/);
   assert.doesNotMatch(html, /id="sendMenu"/);
@@ -1161,11 +1161,11 @@ test("composer textarea is sized within the right panel", async () => {
   assert.match(css, /\.composer textarea\{[^}]*box-sizing:border-box/);
 });
 
-test("hot reload resets iframe src instead of crossing sandbox location", async () => {
+// `reload` is not a member a cross-origin parent may use on the sandboxed frame.
+test("hot reload never reloads across the sandbox", async () => {
   const js = await chromeClientSource();
 
   assert.doesNotMatch(js, /contentWindow\.location\.reload/);
-  assert.match(js, /frame\.src\s*=\s*artifactFrameSrcForLoad\(\{ revision, token \}\)/);
   assert.match(js, /artifact-loads\/begin/);
 });
 
@@ -1792,6 +1792,127 @@ test("POST /api/:key/prompts rejects non-same-origin callers and queues nothing"
       delivered.prompts.map((prompt) => prompt.prompt),
       ["real reviewer feedback"],
     );
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Regression (upstream #323): queued-but-unsent notes lived only in the tab's sessionStorage, so
+// closing the tab (or an in-app browser that discards it) lost them and reopening the link, or
+// opening it on another device, showed an empty queue.
+test("unsent drafts survive a tab close: a later session page serves them back until they are sent", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body><h1>hi</h1></body></html>");
+  const stateFile = path.join(dir, "state.json");
+  let server = await serve({ port: 0, stateFile, version: "9.9.9-test" });
+  let base = `http://127.0.0.1:${server.port}`;
+  try {
+    const { key } = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    }).then((res) => res.json());
+    const draft = { prompt: "Make the headline shorter", selector: "h1", tag: "h1", text: "hi", prompt_id: "note-1" };
+    const putDraft = (body, /** @type {Record<string, string>} */ headers = { origin: base }) =>
+      fetch(`${base}/api/${key}/drafts`, {
+        method: "PUT",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify(body),
+      });
+    const promptsWith = (/** @type {Record<string, string>} */ headers) =>
+      fetch(`${base}/api/${key}/prompts`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify({ prompts: [{ ...draft, prompt_id: "probe" }] }),
+      });
+
+    // Same-origin guarded exactly like /prompts: a stored draft is one click from becoming the
+    // reviewer's words. A foreign Origin or Referer, the sandboxed artifact's opaque `null`
+    // origin, and a header-less client are all refused, on both routes alike.
+    for (const headers of [
+      { origin: "https://evil.example" },
+      { referer: "https://evil.example/page" },
+      { origin: "null" },
+      {},
+    ]) {
+      const label = JSON.stringify(headers);
+      assert.equal((await putDraft({ tab: "tabA", seq: 1, queue: [draft] }, headers)).status, 403, label);
+      assert.equal((await promptsWith(headers)).status, 403, label);
+    }
+    assert.equal((await putDraft({ queue: [draft] })).status, 400);
+    assert.equal((await putDraft({ tab: "tabA", queue: [draft] })).status, 400, "a write needs its sequence");
+    assert.equal(
+      (await putDraft({ tab: "tabA", seq: 1, queue: [{ ...draft, prompt: "x".repeat(300 * 1024) }] })).status,
+      413,
+    );
+    assert.equal(
+      (
+        await fetch(`${base}/api/0000000000000000/drafts`, {
+          method: "PUT",
+          headers: { "content-type": "application/json", origin: base },
+          body: JSON.stringify({ tab: "tabA", seq: 1, queue: [draft] }),
+        })
+      ).status,
+      404,
+    );
+
+    // Tab A queues a note, then goes away without sending. A draft never wakes or reaches the agent.
+    assert.equal((await putDraft({ tab: "tabA", seq: 1, queue: [draft] })).status, 200);
+    // A write that is not newer than the stored one stored nothing, and says so (review F4).
+    assert.deepEqual(await (await putDraft({ tab: "tabA", seq: 1, queue: [] })).json(), { status: "stale", seq: 1 });
+    const poll = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=0`).then((res) =>
+      res.text(),
+    );
+    assert.match(poll, /"status":"waiting"/);
+    assert.doesNotMatch(poll, /headline shorter/, "a draft is not feedback");
+
+    // Reopening the link - even across a server restart - serves the note to the new tab.
+    await server.close();
+    server = await serve({ port: 0, stateFile, version: "9.9.9-test" });
+    base = `http://127.0.0.1:${server.port}`;
+    const reopened = chromeSessionData(await fetch(`${base}/session/${key}`).then((res) => res.text()));
+    assert.deepEqual(
+      reopened.initialDrafts.map((record) => [record.tab, record.queue]),
+      [["tabA", [draft]]],
+    );
+
+    // Sending it settles it everywhere: the server drops it from every stored draft at accept time,
+    // even though tab A never wrote its emptied queue.
+    const sent = await fetch(`${base}/api/${key}/prompts`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: base },
+      body: JSON.stringify({ prompts: [draft] }),
+    });
+    assert.equal(sent.status, 200);
+    const afterSend = chromeSessionData(await fetch(`${base}/session/${key}`).then((res) => res.text()));
+    assert.deepEqual(afterSend.initialDrafts, []);
+    const delivered = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=0`).then((res) =>
+      res.json(),
+    );
+    assert.deepEqual(
+      delivered.prompts.map((prompt) => prompt.prompt),
+      ["Make the headline shorter"],
+      "delivered once, as sent",
+    );
+
+    // An ended page keeps the drafts it still holds, so its review page can show and copy them,
+    // but takes no further writes: nothing would ever deliver them.
+    assert.equal((await putDraft({ tab: "tabB", seq: 1, queue: [{ ...draft, prompt_id: "note-2" }] })).status, 200);
+    await server.close();
+    await new SessionStore(stateFile).endSession(key, "user");
+    server = await serve({ port: 0, stateFile, version: "9.9.9-test" });
+    base = `http://127.0.0.1:${server.port}`;
+    const endedPage = chromeSessionData(await fetch(`${base}/session/${key}`).then((res) => res.text()));
+    assert.equal(endedPage.initialEnded, true);
+    assert.deepEqual(
+      endedPage.initialDrafts.map((record) => record.queue.map((prompt) => prompt.prompt_id)),
+      [["note-2"]],
+    );
+    const ended = await putDraft({ tab: "tabB", seq: 2, queue: [] });
+    assert.equal(ended.status, 409);
+    assert.equal((await ended.json()).status, "ended");
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });
@@ -6638,6 +6759,36 @@ test("extractArtifactHead pulls a data-URI favicon and title from the artifact h
   assert.match(faviconTag, /viewBox='0 0 100 100'/, "data-URI '>' chars must not truncate the tag");
   assert.match(faviconTag, /<\/svg>">$/, "the full link tag is captured");
   assert.equal(title, "Weekly Board");
+});
+
+test("extractArtifactHead ignores a <title> mentioned inside an HTML comment", () => {
+  const artifact = `<!doctype html><html><head>
+    <!-- Run title (appears in <title> and the header meta) -->
+    <title>Real Board</title>
+    </head><body></body></html>`;
+  assert.equal(extractArtifactHead(artifact).title, "Real Board");
+
+  const multiline = `<head><!--
+    <title>Draft</title>
+    -->
+    <title>Final</title></head>`;
+  assert.equal(extractArtifactHead(multiline).title, "Final");
+
+  assert.equal(extractArtifactHead("<head><!-- <title>Only in a comment</title> --></head>").title, "");
+});
+
+test("extractArtifactHead keeps the title when a '<!--' is not a comment", () => {
+  // Browsers read script and style contents as raw text, so a "<!--" there opens no comment.
+  assert.equal(
+    extractArtifactHead('<head><script>const marker = "<!--";</script><title>Board</title></head>').title,
+    "Board",
+  );
+  assert.equal(extractArtifactHead("<head><style>/* <!-- */</style><title>Board</title></head>").title, "Board");
+  // A <title> written inside a script string is script text, not the page title.
+  assert.equal(
+    extractArtifactHead('<head><script>const t = "<title>Fake</title>";</script><title>Board</title></head>').title,
+    "Board",
+  );
 });
 
 test("extractArtifactHead handles shortcut icon and absolute hrefs", () => {

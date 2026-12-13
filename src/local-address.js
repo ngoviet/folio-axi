@@ -2,11 +2,34 @@ import os from "node:os";
 
 import { isWildcardHost } from "./paths.js";
 
+export const DISCOVER_ALL_INTERFACES_ENV = "FOLIO_AXI_DISCOVER_ALL_INTERFACES";
+
+// The addresses server discovery dials, in preference order: the control hosts (the CLI's
+// configured host and loopback), then - only when FOLIO_AXI_DISCOVER_ALL_INTERFACES=1 - every
+// other local interface address. Every Folio server binds loopback first as the port lock, so a
+// server of this installation is always found at loopback. The sweep costs a TCP connect to every
+// VPN, tunnel and LAN address on each CLI invocation and finds nothing loopback does not.
+/**
+ * @param {string[]} controlHosts
+ * @param {{ env?: NodeJS.ProcessEnv, interfaces?: Parameters<typeof localInterfaceAddresses>[0] }} [options]
+ * @returns {string[]}
+ */
+export function discoveryHosts(controlHosts, { env = process.env, interfaces } = {}) {
+  const hosts = [];
+  for (const host of controlHosts) {
+    if (!hosts.includes(host)) hosts.push(host);
+  }
+  if (env[DISCOVER_ALL_INTERFACES_ENV] !== "1") return hosts;
+  for (const address of localInterfaceAddresses(interfaces)) {
+    if (!hosts.includes(address)) hosts.push(address);
+  }
+  return hosts;
+}
+
 // Every concrete address on this machine's interfaces that a Folio server could be listening on.
-// A server pinned to a Tailscale or LAN address by one agent's FOLIO_AXI_HOST is invisible to a
-// CLI that only dials its own configured host and loopback, so discovery also sweeps these before
-// concluding nothing is running on the port. IPv6 link-local addresses need a zone to be dialed
-// and are skipped. Older Node releases report `family` as a number.
+// Server replacement uses it to drop inherited addresses that left the machine, and the opt-in
+// discovery sweep dials it. IPv6 link-local addresses need a zone to be dialed and are skipped.
+// Older Node releases report `family` as a number.
 /**
  * @param {Record<string, Array<{ address?: string, family?: string | number, internal?: boolean }> | undefined>} [interfaces]
  * @returns {string[]}

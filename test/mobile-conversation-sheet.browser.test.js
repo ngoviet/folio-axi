@@ -57,6 +57,8 @@ const GEOMETRY = `() => {
     panel: rect(panel),
     head: rect(document.getElementById("panelHead")),
     frame: rect(document.getElementById("artifact")),
+    // The page info strip (0.3.4) sits under the top bar; everything below starts after it.
+    headerBottom: rect(document.getElementById("pageInfo")).bottom,
     chat: { visible: scroll.clientHeight, content: scroll.scrollHeight, inert: scroll.inert },
     composer: {
       ...rect(document.getElementById("chatComposer")),
@@ -314,7 +316,8 @@ test(
       g = geometry();
       assert.equal(g.open, false);
       assert.notEqual(g.panelPosition, "fixed");
-      assert.equal(g.panel.top, 56);
+      assert.ok(g.headerBottom >= 56, `the bar and the page info strip: ${g.headerBottom}`);
+      assert.equal(g.panel.top, g.headerBottom, "desktop panel starts right under the page header");
       assert.equal(g.panel.bottom, g.viewport.height);
       assert.equal(g.panel.right - g.panel.left, 360, "desktop panel keeps its width");
       assert.equal(g.chat.inert, false);

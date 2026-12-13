@@ -198,7 +198,7 @@ export const PLAYBOOKS = [
       "For a tracked batch, give every candidate item a short, stable, visible ID and let the reviewer select or disposition items with editable native controls.",
       "Keep reversible selection state local in the artifact until the user explicitly submits that question.",
       "Pair each question with a Submit or Queue answer control that sends exactly one prompt for the final answer.",
-      "Show selected state separately from queued state so the user trusts what will be sent back.",
+      "Show selected state on the page; inside a data-lavish-question wrapper Folio marks the answer Queued until it is sent, so do not add your own queued status line.",
     ],
     design_rules: [
       'Set data-lavish-annotate="off" on <html> for decision, choice, and form-shaped pages; leave annotation on (the default, or "on") when reviewing a frontend or layout. Unknown values default to on. The toolbar can override the page default and keeps the reviewer\'s choice across artifact reloads.',

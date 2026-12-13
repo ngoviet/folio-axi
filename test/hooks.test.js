@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  agentSessionCwd,
   agentSessionId,
   computeClaudeHookUpdate,
   createSessionStartContext,
@@ -74,7 +75,8 @@ test("SessionStart context lists this directory's pages within the size cap", ()
   assert.match(context, /80 review pages/);
   assert.match(context, /owner: this session/);
   assert.match(context, /owner: another session/);
-  assert.match(context, /more \(run `folio-axi`\)/);
+  // A bare `folio-axi` lists only recent pages, so the rest is behind --all.
+  assert.match(context, /more \(run `folio-axi --all`\)/);
   assert.doesNotMatch(context, /ended\.html/);
 });
 
@@ -285,6 +287,65 @@ test(
     });
   },
 );
+
+// Claude Code hands the env file's variables to a PowerShell tool call only when every line is a
+// plain assignment: `export NAME=value`, the value a mix of unquoted safe characters, single-quoted
+// text, and double-quoted text whose `$`, backtick and `"` are escaped. One other line and
+// PowerShell gets none of them, FOLIO_SESSION_ID included.
+const PLAIN_ASSIGNMENT = /^export [A-Za-z_][A-Za-z0-9_]*=(?:[A-Za-z0-9_@%+=:,./-]+|'[^']*'|"(?:[^"$`\\]|\\[$`"])*")*$/;
+
+test("every line SessionStart writes to CLAUDE_ENV_FILE is a plain assignment", async () => {
+  await withStateDir(async (stateDirectory) => {
+    for (const name of ["plain", "it's a $HOME `x` folder", 'a "quoted" name', "Báo cáo tháng 11"]) {
+      const envFile = path.join(stateDirectory, "env.sh");
+      await rm(envFile, { force: true });
+      await runHookEvent("session-start", {
+        input: { session_id: "s9", cwd: path.join(stateDirectory, name) },
+        env: { CLAUDE_ENV_FILE: envFile },
+        stateDirectory,
+        readSessions: async () => [],
+        pollOnce: async () => assert.fail("SessionStart never takes feedback"),
+      });
+      const lines = (await readFile(envFile, "utf8")).split("\n").filter(Boolean);
+      assert.ok(lines.length >= 2, lines.join(" | "));
+      for (const line of lines) assert.match(line, PLAIN_ASSIGNMENT, `not a plain assignment: ${line}`);
+    }
+  });
+});
+
+test("SessionStart also writes the session folder in a form a PowerShell tool call receives", async () => {
+  await withStateDir(async (stateDirectory) => {
+    const envFile = path.join(stateDirectory, "env.sh");
+    const folder = path.join(stateDirectory, "Báo cáo tháng 11", "it's here");
+    await runHookEvent("session-start", {
+      input: { session_id: "s9", cwd: folder },
+      env: { CLAUDE_ENV_FILE: envFile },
+      stateDirectory,
+      readSessions: async () => [],
+      pollOnce: async () => assert.fail("SessionStart never takes feedback"),
+    });
+    const written = await readFile(envFile, "utf8");
+    const encoded = /^export FOLIO_SESSION_CWD_HEX=(.*)$/m.exec(written)?.[1] ?? "";
+    // PowerShell drops a value holding a slash or backslash; only these characters are safe unquoted.
+    assert.match(encoded, /^[A-Za-z0-9_@%+=:,.-]+$/);
+    assert.equal(agentSessionCwd({ FOLIO_SESSION_CWD_HEX: encoded }), folder);
+    // Bash still gets the readable variable.
+    assert.match(written, /^export FOLIO_SESSION_CWD=/m);
+  });
+});
+
+test("agentSessionCwd prefers the plain variable, then the encoded one, and refuses a bad value", () => {
+  const folder = path.resolve(tmpdir(), "folio séssion");
+  const hex = Buffer.from(folder, "utf8").toString("hex");
+  assert.equal(agentSessionCwd({ FOLIO_SESSION_CWD: "/from/bash", FOLIO_SESSION_CWD_HEX: hex }), "/from/bash");
+  assert.equal(agentSessionCwd({ FOLIO_SESSION_CWD: "", FOLIO_SESSION_CWD_HEX: hex }), folder);
+  assert.equal(agentSessionCwd({ FOLIO_SESSION_CWD_HEX: hex.toUpperCase() }), folder);
+  assert.equal(agentSessionCwd({}), "");
+  assert.equal(agentSessionCwd({ FOLIO_SESSION_CWD_HEX: "not-hex" }), "");
+  assert.equal(agentSessionCwd({ FOLIO_SESSION_CWD_HEX: `${hex}0` }), "", "an odd number of digits");
+  assert.equal(agentSessionCwd({ FOLIO_SESSION_CWD_HEX: Buffer.from("relative/dir").toString("hex") }), "");
+  assert.equal(agentSessionCwd({ FOLIO_SESSION_CWD_HEX: "fffe" }), "", "not UTF-8");
+});
 
 test("computeClaudeHookUpdate replaces Folio hook commands only", () => {
   const mine = { hooks: [{ type: "command", command: "echo hi" }] };

@@ -85,9 +85,12 @@ const VI_EXACT = {
   "The agent session that opened this page has closed. What you send is saved, and a new session in the same folder is told it is waiting.":
     "Phiên agent đã mở trang này đã đóng. Nội dung bạn gửi vẫn được lưu, và phiên mới mở trong cùng thư mục sẽ được báo là có phản hồi đang chờ.",
   "Copy my answers": "Chép câu trả lời",
+  "Your latest unsent notes are only in this tab: Folio could not save them with this review, so closing this tab would lose them. Folio tries again on your next change and when it reconnects.":
+    "Các ghi chú chưa gửi mới nhất chỉ nằm trong thẻ này: Folio chưa lưu được chúng cùng trang review, nên đóng thẻ sẽ mất. Folio sẽ thử lại ở lần thay đổi tới và khi kết nối lại.",
   "The agent session that opened this page closed before reading your last answers.":
     "Phiên agent đã mở trang này đã đóng trước khi đọc các câu trả lời cuối của bạn.",
   "The agent has not read your last answers yet.": "Agent chưa đọc các câu trả lời cuối của bạn.",
+  "The session has ended, so this was not queued.": "Phiên đã kết thúc nên nội dung này không được đưa vào hàng chờ.",
   "Last reply from the agent": "Trả lời cuối của agent",
   "Agent session closed": "Phiên agent đã đóng",
   "Saved; the agent session has closed": "Đã lưu; phiên agent đã đóng",
@@ -110,10 +113,14 @@ const VI_EXACT = {
   "Too many uploads in flight. Wait a moment and retry.":
     "Đang tải lên quá nhiều ảnh cùng lúc. Đợi một lát rồi thử lại.",
   "Waiting for an image to finish uploading…": "Đang chờ tải xong ảnh…",
+  "Something you entered on the page is not queued yet. Queue it there first, or press Send & End again to end without it.":
+    "Nội dung bạn nhập trên trang chưa vào hàng chờ. Đưa nó vào hàng chờ trên trang trước, hoặc bấm Gửi và kết thúc lần nữa để kết thúc mà không gửi nó.",
   "An image couldn't be attached. Retry or remove it before sending.":
     "Không đính kèm được một ảnh. Hãy thử lại hoặc bỏ ảnh đó trước khi gửi.",
-  "Nothing to send. To end without feedback, use End session in the More menu (⋮).":
-    "Không có gì để gửi. Muốn kết thúc mà không gửi phản hồi, hãy chọn Kết thúc phiên trong menu Thêm (⋮).",
+  "Could not end the review. Nothing was sent. Click Send & End to try again.":
+    "Không kết thúc được lượt review. Chưa có gì được gửi. Hãy bấm Gửi và kết thúc để thử lại.",
+  "Could not end the review. Check that Folio is running, then click Send & End to try again.":
+    "Không kết thúc được lượt review. Hãy kiểm tra Folio có đang chạy không rồi bấm Gửi và kết thúc để thử lại.",
   "Still trying to send. Your feedback is saved in this tab. Keep this tab open while Folio catches up, and check that the server is running.":
     "Vẫn đang thử gửi. Phản hồi của bạn đã lưu trong thẻ này. Hãy giữ thẻ mở trong lúc Folio xử lý, và kiểm tra xem server có đang chạy không.",
   "Could not send. Your feedback is still queued in this tab. Check that Folio is running, then click Send to Agent to retry.":
@@ -130,6 +137,8 @@ const VI_EXACT = {
   "Session ended": "Phiên đã kết thúc",
   "Session ended.": "Phiên đã kết thúc.",
   "Return to your agent to continue.": "Quay lại agent để tiếp tục.",
+  "Read the page": "Xem lại trang",
+  "Session ended · Show details": "Phiên đã kết thúc · Xem chi tiết",
   "Agent is working…": "Agent đang làm…",
   "Working...": "Đang làm...",
   "External listener active": "Có bộ nghe ngoài đang chạy",
@@ -153,8 +162,8 @@ const VI_EXACT = {
   // Layout gate and server recovery
   "Checking layout.": "Đang kiểm tra bố cục.",
   "One moment.": "Chờ một chút.",
-  "Folio is waiting for fonts and final geometry before revealing this artifact.":
-    "Folio đang chờ phông chữ và bố cục cuối trước khi hiện trang này.",
+  "Folio is waiting for this artifact's fonts and first paint.":
+    "Folio đang chờ phông chữ và lần vẽ đầu tiên của trang này.",
   "Fixing a layout issue...": "Đang sửa một lỗi bố cục...",
   "The browser found inaccessible or unusable content. Your agent has been notified and this will reveal after the next clean reload.":
     "Trình duyệt thấy nội dung không truy cập hoặc không dùng được. Agent đã được báo, trang sẽ hiện sau lần tải lại sạch tiếp theo.",
@@ -251,14 +260,24 @@ const NO_SITE_ID_VI =
 // Sentences that also appear inside longer composed strings, replaced wherever they occur.
 const VI_FRAGMENTS = [
   [
-    "Unsent answers stay in the tab or window where you entered them; taking over in another window does not bring them along.",
-    "Câu trả lời chưa gửi nằm lại ở thẻ hoặc cửa sổ nơi bạn nhập; tiếp quản ở cửa sổ khác không mang chúng theo.",
+    "Unsent notes are saved with this review, so opening it again in a new tab, window or device brings them back.",
+    "Ghi chú chưa gửi được lưu cùng trang review này, nên mở lại trang ở thẻ, cửa sổ hay máy khác vẫn thấy chúng.",
   ],
   ["This review is open in another Folio tab.", "Trang review này đang mở ở một thẻ Folio khác."],
   ["Nothing queued in this tab.", "Không có gì đang chờ trong thẻ này."],
   ["Hide conversation", "Ẩn hội thoại"],
   ["Show conversation", "Hiện hội thoại"],
   ["(new reply)", "(có trả lời mới)"],
+  // Trouble on the closed dock and the collapsed panel's toggle, alone or before " · N queued".
+  // Their full sentences are whole-string entries above, so these never rewrite them.
+  ["Could not send", "Không gửi được"],
+  ["Still sending…", "Vẫn đang gửi…"],
+  ["Folio stopped", "Folio đã dừng"],
+  ["Folio unreachable", "Mất kết nối Folio"],
+  ["Folio updated · reload", "Folio đã cập nhật · tải lại"],
+  ["Folio restarted · reload", "Folio đã khởi động lại · tải lại"],
+  ["Open in another tab", "Đang mở ở thẻ khác"],
+  ["Unsent notes not saved", "Ghi chú chưa gửi chưa được lưu"],
   // Publish status pieces
   [NO_SITE_ID_EN, NO_SITE_ID_VI],
   [
@@ -356,7 +375,12 @@ const VI_RULES = [
   [/^Retry (.+)$/, "Thử lại $1"],
   [/^Remove (.+)$/, "Bỏ $1"],
   [/^(\d+) queued$/, "$1 đang chờ"],
+  [
+    /^Restored (\d+) unsent notes? saved with this review\.$/,
+    "Đã khôi phục $1 ghi chú chưa gửi đã lưu cùng trang review này.",
+  ],
   [/ \((\d+) queued\)$/, " ($1 đang chờ)"],
+  [/ · (\d+) queued(?=\)?$)/, " · $1 đang chờ"],
   [/^Seen (.+)$/, "Đã thấy $1"],
   [/^Working (.+)$/, "Đang làm $1"],
   [/^Done (.+)$/, "Xong $1"],
@@ -435,6 +459,9 @@ const VI_CARD_EXACT = {
   "Attach image": "Đính kèm ảnh",
   "Open link": "Mở link",
   Queue: "Xếp hàng",
+  // The mark on a `data-lavish-question` wrapper. In the chrome "Queued" labels a note in the
+  // queue; on the page it has to say on its own that the answer still waits to be sent.
+  Queued: "Đang chờ gửi",
   Remove: "Bỏ",
   "Remove image": "Bỏ ảnh",
   "Could not read image": "Không đọc được ảnh",

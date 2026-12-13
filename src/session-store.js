@@ -30,6 +30,13 @@ import {
   unstampDelivery,
 } from "./chat-messages.js";
 import { normalizeMermaidNodeTarget } from "./mermaid-node.js";
+import {
+  applyDraftWrite,
+  draftAttachmentIds,
+  hasServableDrafts,
+  pruneSentDrafts,
+  storedDraftSeq,
+} from "./review-drafts.js";
 import { EXCALIDRAW_SCENE_TARGET_TYPE, normalizeExcalidrawSceneTarget } from "./whiteboard-core.js";
 
 export const LAYOUT_WARNINGS_TARGET_TYPE = "layout-warnings";
@@ -156,6 +163,9 @@ export class SessionStore {
       // Compact prompt_id acks for bubbles evicted by the stored-chat byte bound. Reopening
       // must keep them: they are the settlement/dedup source once the visible entry is gone.
       chat_ack_ids: Array.isArray(existing.chat_ack_ids) ? existing.chat_ack_ids : [],
+      // The reviewer's unsent notes (src/review-drafts.js). Reopening must keep them: restoring
+      // them in the reopened review is the point of storing them.
+      ...(existing.drafts && typeof existing.drafts === "object" ? { drafts: existing.drafts } : {}),
       // Counts the takes that stamped or reserved chat entries (docs/delivery-acks.md). Reset on reopen
       // and a later restore could un-stamp an older take's entries, so it is carried like chat.
       delivery_seq: normalizeRevision(existing.delivery_seq),
@@ -329,6 +339,14 @@ export class SessionStore {
     const existingPrompts = Array.isArray(session.prompts) ? session.prompts : [];
     const storedPrompts = restoring ? acceptedPrompts : acceptedPrompts.map(agentFacingPrompt);
     session.prompts = restoring ? [...storedPrompts, ...existingPrompts] : [...existingPrompts, ...storedPrompts];
+    // A sent note is no longer a draft, in any tab's stored record. Done here, under the same
+    // lock as the accept, because the tab that queued it may close before it writes its emptied
+    // queue - and a stale record would bring the note back in the next tab as unsent.
+    if (!restoring)
+      pruneSentDrafts(
+        session,
+        prompts.map((prompt) => prompt?.prompt_id),
+      );
     session.chat = [...(session.chat || []), ...userMessages];
     applyTranscriptBound(session);
     if (userMessages.length > 0) session.chat_revision = normalizeRevision(session.chat_revision) + 1;
@@ -355,6 +373,24 @@ export class SessionStore {
     session.updated_at = new Date().toISOString();
     await this.writeState(state);
     return { ...session, fresh_feedback: !restoring && acceptedPrompts.length > 0 };
+  }
+
+  // One tab's unsent notes and open-card text, mirrored from the chrome as they change
+  // (src/review-drafts.js). Returns null for an unknown session and `{ ended: true }` for an ended
+  // one; state.json is rewritten only when the stored drafts actually changed (`changed` is false
+  // only for a write whose seq is not above the stored one). `updated_at` is left
+  // alone: a draft is not something the agent or the page index needs to see.
+  async saveDrafts(key, payload) {
+    return this.runExclusive(async () => {
+      const state = await this.readState();
+      const session = state.sessions[key];
+      if (!session) return null;
+      if (session.status === "ended") return { ended: true, ended_by: session.ended_by };
+      const changed = applyDraftWrite(session, payload);
+      if (changed) await this.writeState(state);
+      // A write that was not newer is reported with the stored seq, so the chrome can go above it.
+      return { changed, seq: storedDraftSeq(session, payload?.tab) };
+    });
   }
 
   async issueReviewerHandoff(key) {
@@ -828,13 +864,51 @@ export class SessionStore {
         if (Array.isArray(session.prompts) && session.prompts.length > 0) continue;
         if (isUnackedDelivery(session.unacked_delivery)) continue;
         if (Array.isArray(session.artifact_failures) && session.artifact_failures.length > 0) continue;
-        const updated = Date.parse(session.updated_at || "");
-        if (!Number.isFinite(updated) || now - updated < maxAgeMs) continue;
+        // A page the server ended as stale keeps its old `updated_at`; its window starts at `ended_at`.
+        const stamps = [session.updated_at, session.ended_at]
+          .map((value) => Date.parse(value || ""))
+          .filter((value) => Number.isFinite(value));
+        if (stamps.length === 0 || now - Math.max(...stamps) < maxAgeMs) continue;
         delete state.sessions[key];
         removed.push(key);
       }
       if (removed.length > 0) await this.writeState(state);
       return removed;
+    });
+  }
+
+  // Folio: an open page nobody came back to used to stay open, and in state.json, for ever. End the
+  // ones untouched for `maxAgeMs` that have nothing waiting and that `isBusy` does not vouch for (a
+  // live poll or browser, which only the server knows). They end as agent-ended, so a plain open
+  // brings the page and its conversation back, and `ended_reason` records that nobody chose this.
+  // `updated_at` is left alone - it still says when the page was last used - so
+  // `pruneEndedSessions` counts the retention window from `ended_at`.
+  /**
+   * @param {number} maxAgeMs
+   * @param {{ now?: number, isBusy?: (key: string) => boolean }} [options]
+   */
+  async endStaleSessions(maxAgeMs, { now = Date.now(), isBusy = () => false } = {}) {
+    return this.runExclusive(async () => {
+      const state = await this.readState();
+      const ended = [];
+      for (const session of Object.values(state.sessions)) {
+        if (!session || session.status === "ended") continue;
+        if (Array.isArray(session.prompts) && session.prompts.length > 0) continue;
+        if (isUnackedDelivery(session.unacked_delivery)) continue;
+        if (Array.isArray(session.artifact_failures) && session.artifact_failures.length > 0) continue;
+        // The reviewer's unsent notes are waiting too: ending the page would freeze them unsent.
+        if (hasServableDrafts(session)) continue;
+        const updated = Date.parse(session.updated_at || "");
+        if (!Number.isFinite(updated) || now - updated < maxAgeMs) continue;
+        if (isBusy(session.key)) continue;
+        session.status = "ended";
+        session.ended_by = "agent";
+        session.ended_reason = "stale";
+        session.ended_at = new Date(now).toISOString();
+        ended.push(session);
+      }
+      if (ended.length > 0) await this.writeState(state);
+      return ended;
     });
   }
 
@@ -852,6 +926,9 @@ export class SessionStore {
       const nextEndedBy = endedBy === "user" || existingEndedBy === "user" ? "user" : "agent";
       session.status = "ended";
       session.ended_by = nextEndedBy;
+      // Someone chose this end, whatever `endStaleSessions` recorded before.
+      delete session.ended_reason;
+      delete session.ended_at;
       session.updated_at = new Date().toISOString();
       await this.writeState(state);
       return session;
@@ -915,7 +992,8 @@ export class SessionStore {
   // calls it from inside `runExclusive`, so self-locking would deadlock; running it
   // there keeps its snapshot atomic with the subsequent disk delete.
   // Every attachment the sweeper must not touch: those still queued on a pending
-  // prompt, plus those handed to the agent within the delivery grace window.
+  // prompt or on a note the reviewer has not sent yet (Folio's server drafts), plus
+  // those handed to the agent within the delivery grace window.
   async referencedAttachmentIds({ now = Date.now() } = {}) {
     const state = await this.readState();
     const referenced = new Set();
@@ -925,6 +1003,7 @@ export class SessionStore {
           if (attachment && attachment.id) referenced.add(`${session.key}/${attachment.id}`);
         }
       }
+      for (const id of draftAttachmentIds(session)) referenced.add(`${session.key}/${id}`);
       for (const delivered of session.delivered_attachments || []) {
         if (!delivered || !delivered.id) continue;
         if (now - Number(delivered.at) <= ATTACHMENT_DELIVERY_GRACE_MS) {

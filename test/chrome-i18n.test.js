@@ -48,6 +48,57 @@ test("every static chrome string has a Vietnamese translation", () => {
   }
 });
 
+// These runtime messages are part of the user-visible chrome contract, including copy created
+// after the initial page markup.
+test("runtime chrome messages have their expected Vietnamese translations", () => {
+  for (const english of [
+    "Could not end the review. Nothing was sent. Click Send & End to try again.",
+    "Read the page",
+    "Session ended · Show details",
+  ]) {
+    assert.notEqual(vi(english), english, `untranslated: ${english}`);
+  }
+  assert.equal(
+    vi("Nothing to send. To end without feedback, use End session in the More menu (⋮)."),
+    "Nothing to send. To end without feedback, use End session in the More menu (⋮).",
+    "the retired empty Send & End hint keeps no dead table entry",
+  );
+});
+
+// The closed dock and the collapsed panel's toggle put trouble ahead of the queued count. Each
+// alert is short enough for a phone dock, alone or with the count after it.
+test("closed-dock trouble messages translate alone and with the queued count", () => {
+  const cases = [
+    ["Could not send", "Không gửi được"],
+    ["Still sending…", "Vẫn đang gửi…"],
+    ["Folio stopped", "Folio đã dừng"],
+    ["Folio unreachable", "Mất kết nối Folio"],
+    ["Folio updated · reload", "Folio đã cập nhật · tải lại"],
+    ["Folio restarted · reload", "Folio đã khởi động lại · tải lại"],
+    ["Open in another tab", "Đang mở ở thẻ khác"],
+  ];
+  for (const [english, vietnamese] of cases) {
+    assert.equal(vi(english), vietnamese);
+    assert.equal(vi(english + " · 1 queued"), vietnamese + " · 1 đang chờ");
+    assert.equal(
+      vi("Show conversation (" + english + " · 12 queued)"),
+      "Hiện hội thoại (" + vietnamese + " · 12 đang chờ)",
+    );
+    assert.ok((vietnamese + " · 1 đang chờ").length <= 48, `${vietnamese} fits a phone dock`);
+  }
+  // The sentences these words open are whole-string entries and keep their own translation.
+  assert.match(
+    vi(
+      "Could not send. Your feedback is still queued in this tab. Check that Folio is running, then click Send to Agent to retry.",
+    ),
+    /^Không gửi được\. Phản hồi vẫn nằm trong hàng chờ/,
+  );
+  assert.equal(
+    vi("Folio was stopped. Reload after you start it again."),
+    "Folio đã dừng. Hãy tải lại sau khi khởi động nó.",
+  );
+});
+
 test("composed strings translate with their values kept", () => {
   const cases = [
     ["3 queued", "3 đang chờ"],
@@ -215,7 +266,7 @@ test("the Vietnamese chrome keeps the user's file names and paths verbatim", () 
   const endedOverlay = fakeElement("div", "ended-overlay", { id: "endedOverlay" }, [
     fakeElement("div", "ended-card", {}, [ended]),
   ]);
-  const gateText = "Folio is waiting for fonts and final geometry before revealing this artifact.";
+  const gateText = "Folio is waiting for this artifact's fonts and first paint.";
   const gateCopy = fakeElement("p", "ended-copy", { id: "layoutGateCopy" }, [gateText]);
   const gateOverlay = fakeElement("div", "ended-overlay layout-gate-overlay", { id: "layoutGateOverlay" }, [
     fakeElement("div", "ended-card", {}, [gateCopy]),
@@ -285,6 +336,7 @@ test("every annotation card string has a Vietnamese translation", () => {
     ],
     ["Cancel", "Huỷ"],
     ["Queue", "Xếp hàng"],
+    ["Queued", "Đang chờ gửi"],
     ["Uploading…", "Đang tải lên…"],
     ["Upload failed", "Tải lên thất bại"],
     ["Retry", "Thử lại"],
