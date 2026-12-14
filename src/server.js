@@ -643,6 +643,7 @@ export async function serve({
   function finishFeedbackDelivery(key, result) {
     if (result.status !== "feedback") return;
     markFeedbackDelivered(key, activePolls, deliveredFeedback, events);
+    events.emit("handed-out", key);
     // A raw take already stamped the batch Seen in state.json (docs/delivery-acks.md); tell the open
     // tabs only now, on the path that is about to write the response, never from the destructive
     // take itself, so a tab is not told Seen for a batch a disconnect is about to put back. An
@@ -3543,8 +3544,9 @@ function endNotFound() {
 }
 
 // Folio A1: the events after which a wake hook's wait looks at its pages again: feedback queued, a
-// page ended, a batch acked (feedback queued behind it is free now), a poll started or stopped.
-const AGENT_WAIT_EVENTS = ["feedback", "ended", "delivery-acked", "agent-presence"];
+// page ended, a batch acked (feedback queued behind it is free now), a poll started or stopped,
+// feedback handed out (the session is busy now).
+const AGENT_WAIT_EVENTS = ["feedback", "ended", "delivery-acked", "agent-presence", "handed-out"];
 
 // Folio A1: how long a wake hook's pages stay listened to after its wait answered "feedback" or
 // "timeout": the hook takes that feedback or waits again within moments, and the page must not show
@@ -3716,6 +3718,15 @@ function createAgentWaits({
           again = false;
           const owned = (await store.listSessions()).filter((session) => session?.owner_session_id === sessionId);
           if (finished) return;
+          // Feedback went to the session after this hook started, or with the Stop hook it started
+          // beside: the session is running a turn that no prompt started, so UserPromptSubmit never
+          // released this wait. It ends; the turn's own Stop hook delivers what comes meanwhile, and
+          // the wait that Stop starts covers the pages again.
+          const busySince = startedAt - stopGraceMs;
+          if (owned.some((session) => Date.parse(session.last_handout_at || "") > busySince)) {
+            finish({ status: "busy" });
+            return;
+          }
           // The pages this wait would wake its session for are the ones it listens on.
           if (waits.get(sessionId) === holder) {
             setListened(

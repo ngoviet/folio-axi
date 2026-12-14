@@ -727,6 +727,7 @@ export class SessionStore {
         if (wake) unacked.wake_handouts = wakeHandouts + 1;
         // Every hand-out restarts the in-flight window, so the state is always written.
         unacked.handed_at = new Date().toISOString();
+        recordHandout(session, unacked, unacked.handed_at);
         await this.writeState(state);
         const pending = (session.prompts || []).length > 0 || (session.artifact_failures || []).length > 0;
         const result = {
@@ -781,6 +782,7 @@ export class SessionStore {
           ...(wake ? { wake_handouts: 1 } : {}),
         };
       }
+      recordHandout(session, deliveryId ? session.unacked_delivery : null, new Date().toISOString());
       // Delivery clears pending prompts, so retain the attachment ids for a bounded
       // grace window while the polling agent opens the absolute paths it received.
       const deliveredNow = Date.now();
@@ -810,9 +812,16 @@ export class SessionStore {
   async markDeliveryUnsent(key, deliveryId) {
     return this.runExclusive(async () => {
       const state = await this.readState();
-      const delivery = state.sessions[key]?.unacked_delivery;
+      const session = state.sessions[key];
+      const delivery = session?.unacked_delivery;
       if (!delivery || delivery.id !== deliveryId) return false;
       delivery.unsent = true;
+      // It never reached the agent session, so it does not count as handed to it (Folio A1).
+      if (typeof delivery.prior_handout_at === "string" && delivery.prior_handout_at) {
+        session.last_handout_at = delivery.prior_handout_at;
+      } else {
+        delete session.last_handout_at;
+      }
       await this.writeState(state);
       return true;
     });
@@ -1182,6 +1191,14 @@ function retainDeliveredAttachments(session, prompts, deliveredNow) {
 
 function isUnackedDelivery(value) {
   return Boolean(value && typeof value === "object" && typeof value.id === "string" && Array.isArray(value.prompts));
+}
+
+// Folio A1: when feedback was last handed to the page's agent session (`last_handout_at`). A wake
+// hook's wait started before that goes quiet: the session is running a turn. The batch keeps the
+// value it replaced, so a hand-out whose response was never written can be taken back.
+function recordHandout(session, delivery, at) {
+  if (delivery) delivery.prior_handout_at = typeof session.last_handout_at === "string" ? session.last_handout_at : "";
+  session.last_handout_at = at;
 }
 
 function comparablePath(file) {
