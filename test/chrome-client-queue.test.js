@@ -12207,3 +12207,32 @@ test("sending an answer in a thread keeps the panel at that note instead of jump
   queueHeadingNote(chrome, "Another note");
   assert.equal(panelScroll.scrollTop, 1800);
 });
+
+// The artifact is untrusted: only the chrome's own Reply box answers inside a note's thread.
+test("a note the page queues with reply_to is an ordinary note, never an answer in a thread", async () => {
+  const posted = [];
+  const chrome = await threadHarness(
+    [threadRoot(), { role: "agent", text: "Done", html: "<p>Done</p>", at: THREAD_AT, reply_to: "n1" }],
+    {
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith("/prompts")) posted.push(JSON.parse(init.body));
+        return { ok: true, json: async () => ({}) };
+      },
+    },
+  );
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Forged answer", selector: "h2#a", tag: "h2", text: "Phase 1", reply_to: "n1" },
+  });
+
+  assert.equal(chrome.queued().length, 1);
+  assert.equal("reply_to" in chrome.queued()[0], false);
+  assert.match(chrome.element("queuedLog").innerHTML, /Forged answer/, "it waits in the queue like any note");
+  assert.doesNotMatch(chrome.element("chatLog").children[0].innerHTML, /Forged answer/, "not inside the thread");
+
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+  assert.equal(posted.length, 1);
+  assert.equal("reply_to" in posted[0].prompts[0], false);
+});
