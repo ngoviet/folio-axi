@@ -675,7 +675,6 @@ test(
       await sendPrompt(base, key, "make the header blue");
       const result = await waking.exited;
       assert.equal(result.code, 2, result.stderr);
-      assert.equal(result.stdout, "", "the wake hook writes only to stderr");
       assert.match(result.stderr, /make the header blue/);
       assert.match(result.stderr, /folio-axi reply/);
       // A safety net: the woken agent is told to start its background poll again.
@@ -688,6 +687,27 @@ test(
         session.chat.every((entry) => entry.role !== "user" || entry.delivered_at),
         "the note reads Seen",
       );
+    });
+  },
+);
+
+test(
+  "a wake never leaves stdout blank, so feedback naming a missing file is not taken for a missing script",
+  { timeout: 60_000 },
+  async () => {
+    await withLiveServer(async ({ page, base, hook, waits }) => {
+      // Claude Code treats exit 2 with a blank stdout and "No such file" or "can't open" in stderr
+      // as a hook script that does not exist, and shows the model nothing.
+      const { key } = await open(base, page, "sess-w");
+      const waking = hook("wake", { session_id: "sess-w" });
+      await waits(1);
+      const text = "Build says: No such file or directory, and the viewer can't open logo.svg";
+      await sendPrompt(base, key, text);
+      const result = await waking.exited;
+      assert.equal(result.code, 2, result.stderr);
+      assert.ok(result.stderr.includes(text), "the user's words reach Claude Code unchanged");
+      assert.notEqual(result.stdout.trim(), "", "stdout carries a line, so exit 2 is not read as a missing script");
+      assert.doesNotMatch(result.stdout, /no such file|can't open/i);
     });
   },
 );

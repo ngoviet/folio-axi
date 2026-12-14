@@ -251,14 +251,31 @@ function wakeLogger(sessionId) {
   };
 }
 
+// Claude Code reads exit 2 from a Stop hook whose stdout is blank and whose stderr says "No such
+// file" or "can't open" (any case) as a missing script, and shows the model nothing. Feedback may
+// say either, so a wake always puts this line on stdout first. It must not say them itself.
+const WAKE_STDOUT_LINE = "folio-axi wake hook: feedback from a review page follows in the hook message.";
+
+/** Writes all of `text` to `stream`; false when the stream refused it (the reader is gone). */
+function writeAll(/** @type {NodeJS.WriteStream} */ stream, /** @type {string} */ text) {
+  return new Promise((resolve) => {
+    try {
+      stream.write(text, (error) => resolve(!error));
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
 // Exit 2 with the feedback on stderr wakes the idle session (asyncRewake); every other outcome
-// exits 0 and wakes nothing. The batch is acked only once stderr took it, so a Claude Code that is
-// gone (the pipe is closed) leaves it unacked for the next poll or hook.
+// exits 0 and wakes nothing. The batch is acked only once stdout and stderr both took their text,
+// so a Claude Code that is gone (a pipe is closed) leaves it unacked for the next poll or hook.
 async function runWakeCli() {
   let exitCode = 0;
   /** @type {(line: string) => void} */
   let log = () => {};
   process.stderr.on("error", () => {});
+  process.stdout.on("error", () => {});
   try {
     const input = parseHookInput(await readAllStdin());
     const sessionId = String(input?.session_id || "");
@@ -274,9 +291,9 @@ async function runWakeCli() {
       log,
     });
     if (result.exitCode === 2) {
-      const written = await new Promise((resolve) =>
-        process.stderr.write(`${result.text}\n`, (error) => resolve(!error)),
-      );
+      const written =
+        (await writeAll(process.stdout, `${WAKE_STDOUT_LINE}\n`)) &&
+        (await writeAll(process.stderr, `${result.text}\n`));
       if (written) {
         // Claude Code has the text now, so the session wakes even when the ack fails; the batch then
         // stays unacked and the next poll hands it over again, marked `redelivered`.
@@ -288,7 +305,7 @@ async function runWakeCli() {
           log(`woke the session, but the ack failed: ${error?.message || error}`);
         }
       } else {
-        log("stderr is closed: the feedback stays unacked for the next poll or hook");
+        log("stdout or stderr is closed: the feedback stays unacked for the next poll or hook");
       }
     }
   } catch (error) {
