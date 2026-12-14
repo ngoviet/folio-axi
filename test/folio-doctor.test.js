@@ -302,6 +302,60 @@ test(
   },
 );
 
+test(
+  "doctor and the page list count a waiting wake hook as a listener, like the review page does",
+  { timeout: 60_000 },
+  async () => {
+    const { dir, stateDir, project, page, env } = await setup();
+    const stateFile = path.join(stateDir, "state.json");
+    const server = await serve({
+      port: 0,
+      stateFile,
+      version: VERSION,
+      env: {},
+      detectTailscale: null,
+      hosts: ["127.0.0.1"],
+      log: () => {},
+      idleTimeoutMs: null,
+    });
+    const base = `http://127.0.0.1:${server.port}`;
+    const controller = new AbortController();
+    try {
+      // A page another Claude Code session opened; that session is idle with its wake hook waiting.
+      await fetch(`${base}/api/sessions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file: page, owner_session_id: "sess-other" }),
+      });
+      const cli = (args) =>
+        runCli(args, { cwd: project, env: env({ FOLIO_AXI_PORT: String(server.port), FOLIO_AXI_WAKE_HOOK: "0" }) });
+
+      const before = await cli(["doctor"]);
+      assert.match(before.stdout, /polls,info,"?1 of 1 open page in this folder without a poll/);
+      assert.match((await cli([])).stdout, /,none\b/);
+
+      const waiting = fetch(`${base}/api/agent-wait?${new URLSearchParams({ session_id: "sess-other" })}`, {
+        signal: controller.signal,
+      }).catch(() => null);
+      for (let i = 0; i < 100; i++) {
+        if ((await fetch(`${base}/health`).then((response) => response.json())).wake_listeners?.length === 1) break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+
+      const during = await cli(["doctor"]);
+      assert.match(during.stdout, /polls,ok,"?1 open page in this folder, each with a poll or a wake hook waiting/);
+      assert.match((await cli([])).stdout, /,wake-hook\b/);
+
+      controller.abort();
+      await waiting;
+    } finally {
+      controller.abort();
+      await server.close();
+      await rm(dir, { recursive: true, force: true, maxRetries: 10 });
+    }
+  },
+);
+
 // A loopback listener that forwards to `targetPort` and holds every `/health` answer for
 // `delayMs`: a Folio server that is up, with the right identity, on a machine too busy to answer
 // at once.

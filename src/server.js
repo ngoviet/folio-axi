@@ -425,7 +425,20 @@ export async function serve({
   const deliveredFeedback = new Set();
   const pollOwnershipLock = new AsyncMutex();
   // Folio A1: the wake hooks waiting on `/api/agent-wait`, one per agent session.
-  const agentWaits = createAgentWaits({ store, events, activePolls, onConnectionsChanged: () => refreshIdleTimer() });
+  // A page whose owner's wake hook waits counts as listened to, so its presence changes with it.
+  const agentWaits = createAgentWaits({
+    store,
+    events,
+    activePolls,
+    onConnectionsChanged: () => refreshIdleTimer(),
+    onListenedChanged: (keys) => {
+      for (const key of keys) events.emit("agent-presence", key, livePresence(key));
+    },
+  });
+  /** The presence a review tab of `key` is told: a poll, then a waiting wake hook, count as listeners. */
+  function livePresence(key) {
+    return computePresence(key, activePolls, deliveredFeedback, agentWaits.listened);
+  }
   // Keyed by session so a version-driven shutdown can reload the one chrome whose artifact is
   // being reopened and leave every other open review page on screen. Current chromes use a
   // WebSocket, while the legacy SSE route remains available during rolling local upgrades.
@@ -477,8 +490,14 @@ export async function serve({
   // with its rendered html, user entries ship as text with their anchor, never as html.
   events.on("agent-reply", (key, entry) => broadcastLiveEvent("agent-reply", key, entry));
   events.on("chat-sync", (key, session) => broadcastLiveEvent("chat-sync", key, serializeChatSync(session)));
-  events.on("agent-presence", (key, state) =>
-    broadcastLiveEvent("agent-presence", key, presenceEventData(key, state, activePolls, deliveredFeedback)),
+  // Folio A1: the state is computed here, not taken from the emitter, so a page whose wake hook
+  // waits stays listening when a poll on it ends.
+  events.on("agent-presence", (key) =>
+    broadcastLiveEvent(
+      "agent-presence",
+      key,
+      presenceEventData(key, livePresence(key), activePolls, deliveredFeedback, agentWaits.listened),
+    ),
   );
   events.on("layout-warnings", (key, warnings) => broadcastLiveEvent("layout-warnings", key, { warnings }));
   events.on("ended", (key, endedBy) => broadcastLiveEvent("ended", key, { ended_by: endedBy || null }));
@@ -537,8 +556,10 @@ export async function serve({
       return;
     }
     client.sendEvent("chat-sync", serializeChatSync(session));
-    const presence = computePresence(key, activePolls, deliveredFeedback);
-    client.sendEvent("agent-presence", presenceEventData(key, presence, activePolls, deliveredFeedback));
+    client.sendEvent(
+      "agent-presence",
+      presenceEventData(key, livePresence(key), activePolls, deliveredFeedback, agentWaits.listened),
+    );
     client.sendEvent("agent-session", { closed: Boolean(session?.owner_closed_at) });
     // A connection that attaches after the live end event still needs the terminal snapshot.
     if (session?.status === "ended") client.sendEvent("ended", { ended_by: session.ended_by || null });
@@ -946,8 +967,9 @@ export async function serve({
         key,
         label: listenerLabel(holder),
       })),
-      // Folio A1: how many idle agent sessions a wake hook is waiting for.
+      // Folio A1: how many idle agent sessions a wake hook is waiting for, and the pages it listens on.
       agent_waits: agentWaits.size,
+      wake_listeners: [...agentWaits.listened.keys()].map((key) => ({ key })),
     });
   });
 
@@ -3511,6 +3533,11 @@ function endNotFound() {
 // page ended, a batch acked (feedback queued behind it is free now), a poll started or stopped.
 const AGENT_WAIT_EVENTS = ["feedback", "ended", "delivery-acked", "agent-presence"];
 
+// Folio A1: how long a wake hook's pages stay listened to after its wait answered "feedback" or
+// "timeout": the hook takes that feedback or waits again within moments, and the page must not show
+// nobody listening in between. Short, so a hook that died instead is not shown as a listener for long.
+export const AGENT_WAIT_HANDOFF_MS = 2000;
+
 function freshPromptCount(session) {
   return Array.isArray(session?.prompts) ? session.prompts.length : 0;
 }
@@ -3524,13 +3551,67 @@ function freshFailureCount(session) {
  * most one; a wait started later replaces an earlier one, and `floors` keeps a replaced or
  * released wait from registering again. A wait only reports pages: an owned page with fresh
  * feedback, no poll holding it and no batch out with another taker. Taking stays with `/api/poll`.
- * @param {{ store: SessionStore, events: EventEmitter, activePolls: Map<string, any>, onConnectionsChanged: () => void }} options
+ * `listened` holds the pages a waiting hook would wake its session for (open, owned, no batch out),
+ * which the review page shows as listening; `onListenedChanged` names the pages that changed.
+ * @param {{ store: SessionStore, events: EventEmitter, activePolls: Map<string, any>, onConnectionsChanged: () => void, onListenedChanged?: (keys: string[]) => void }} options
  */
-function createAgentWaits({ store, events, activePolls, onConnectionsChanged }) {
+function createAgentWaits({ store, events, activePolls, onConnectionsChanged, onListenedChanged = () => {} }) {
   /** @type {Map<string, { startedAt: number, finish: (body: any) => void }>} */
   const waits = new Map();
   /** @type {Map<string, number>} */
   const floors = new Map();
+  /** Page key -> the agent session whose wake hook listens on it. @type {Map<string, string>} */
+  const listened = new Map();
+  /** Per agent session, the timer that ends a hand-off (`AGENT_WAIT_HANDOFF_MS`). @type {Map<string, NodeJS.Timeout>} */
+  const handOffs = new Map();
+
+  function setListened(/** @type {string} */ sessionId, /** @type {string[]} */ keys) {
+    /** @type {string[]} */
+    const changed = [];
+    for (const [key, owner] of listened) {
+      if (owner === sessionId && !keys.includes(key)) {
+        listened.delete(key);
+        changed.push(key);
+      }
+    }
+    for (const key of keys) {
+      if (listened.get(key) === sessionId) continue;
+      listened.set(key, sessionId);
+      changed.push(key);
+    }
+    if (changed.length > 0) onListenedChanged(changed);
+  }
+
+  function cancelHandOff(/** @type {string} */ sessionId) {
+    const timer = handOffs.get(sessionId);
+    if (!timer) return;
+    clearTimeout(timer);
+    handOffs.delete(sessionId);
+  }
+
+  /** The session's wait ended: its pages stop being listened to, now or after a hand-off. */
+  function stopListening(/** @type {string} */ sessionId, /** @type {boolean} */ handOff) {
+    cancelHandOff(sessionId);
+    if (!handOff) {
+      setListened(sessionId, []);
+      return;
+    }
+    const timer = setTimeout(() => {
+      handOffs.delete(sessionId);
+      if (!waits.has(sessionId)) setListened(sessionId, []);
+    }, AGENT_WAIT_HANDOFF_MS);
+    timer.unref?.();
+    handOffs.set(sessionId, timer);
+  }
+
+  // The hand-off of a page ends when the hook's take reaches it: from then on the take's poll, and
+  // what it delivers, say who is there.
+  events.on("agent-presence", (/** @type {string} */ key) => {
+    const owner = listened.get(key);
+    if (owner === undefined || waits.has(owner) || !activePolls.has(key)) return;
+    listened.delete(key);
+    onListenedChanged([key]);
+  });
 
   /**
    * @param {{ req: import("express").Request, res: import("express").Response, sessionId: string, startedAt: number, timeoutMs: number | null, promptsOnly: boolean }} options
@@ -3547,19 +3628,21 @@ function createAgentWaits({ store, events, activePolls, onConnectionsChanged }) 
     let again = false;
     /** @type {NodeJS.Timeout | null} */
     let timer = null;
-    const cleanup = () => {
+    const cleanup = (handOff = false) => {
       if (timer) clearTimeout(timer);
       for (const name of AGENT_WAIT_EVENTS) events.off(name, onChange);
       res.off("close", onClose);
       if (waits.get(sessionId) === holder) {
         waits.delete(sessionId);
         onConnectionsChanged();
+        stopListening(sessionId, handOff);
       }
     };
     const finish = (/** @type {any} */ body) => {
       if (finished) return;
       finished = true;
-      cleanup();
+      // The hook takes this feedback, or waits again, at once: hand its pages over to that.
+      cleanup(body?.status === "feedback" || body?.status === "timeout");
       if (!res.writableEnded && !res.destroyed) res.json(body);
     };
     const holder = { startedAt, finish };
@@ -3575,6 +3658,13 @@ function createAgentWaits({ store, events, activePolls, onConnectionsChanged }) 
           again = false;
           const owned = (await store.listSessions()).filter((session) => session?.owner_session_id === sessionId);
           if (finished) return;
+          // The pages this wait would wake its session for are the ones it listens on.
+          if (waits.get(sessionId) === holder) {
+            setListened(
+              sessionId,
+              owned.filter((session) => session.status !== "ended" && !session.unacked_delivery).map((s) => s.key),
+            );
+          }
           const fresh = (session) => freshPromptCount(session) > 0 || (!promptsOnly && freshFailureCount(session) > 0);
           // A page the user ended with feedback still waiting counts: that is Send & End's last batch.
           if (!owned.some((session) => session.status !== "ended" || fresh(session))) {
@@ -3604,13 +3694,16 @@ function createAgentWaits({ store, events, activePolls, onConnectionsChanged }) 
       }
     };
     const onChange = () => void evaluate();
+    // The connection dropped: the hook process is gone, and so is the listener.
     const onClose = () => {
       if (finished) return;
       finished = true;
       cleanup();
     };
-    current?.finish({ status: "superseded" });
+    // The new wait is installed before the old one ends, so its pages never show a gap.
+    cancelHandOff(sessionId);
     waits.set(sessionId, holder);
+    current?.finish({ status: "superseded" });
     onConnectionsChanged();
     for (const name of AGENT_WAIT_EVENTS) events.on(name, onChange);
     res.on("close", onClose);
@@ -3622,12 +3715,20 @@ function createAgentWaits({ store, events, activePolls, onConnectionsChanged }) 
     get size() {
       return waits.size;
     },
+    get listened() {
+      return listened;
+    },
     wait,
     /** Ends the session's wait if it started no later than `before`, and refuses such waits after. */
     release(/** @type {string} */ sessionId, /** @type {number} */ before, /** @type {string} */ status) {
       floors.set(sessionId, Math.max(floors.get(sessionId) || 0, before + 1));
       const current = waits.get(sessionId);
-      if (!current || current.startedAt > before) return false;
+      if (!current) {
+        // A hook that answered moments ago is not coming back to this session now.
+        stopListening(sessionId, false);
+        return false;
+      }
+      if (current.startedAt > before) return false;
       current.finish({ status });
       return true;
     },
@@ -3663,27 +3764,37 @@ function clearFeedbackDelivery(key, activePolls, deliveredFeedback, events) {
   }
 }
 
-export function computePresence(key, activePolls, deliveredFeedback) {
+/** No page is listened to by a wake hook. */
+const NO_WAKE_LISTENERS = new Map();
+
+/**
+ * `wakeListened`: pages whose owning agent session has Folio's wake hook waiting (Folio A1). They
+ * count as listening, because what the user sends wakes that session.
+ * @param {{ has: (key: string) => boolean }} [wakeListened]
+ */
+export function computePresence(key, activePolls, deliveredFeedback, wakeListened = NO_WAKE_LISTENERS) {
   if (deliveredFeedback.has(key)) return "working";
-  return activePolls.has(key) ? "listening" : "waiting";
+  return activePolls.has(key) || wakeListened.has(key) ? "listening" : "waiting";
 }
 
 function presenceSignature(key, activePolls, deliveredFeedback) {
   return `${computePresence(key, activePolls, deliveredFeedback)}:${presenceMode(key, activePolls, deliveredFeedback)}`;
 }
 
-export function presenceMode(key, activePolls, deliveredFeedback) {
+/** @param {{ has: (key: string) => boolean }} [wakeListened] */
+export function presenceMode(key, activePolls, deliveredFeedback, wakeListened = NO_WAKE_LISTENERS) {
   if (deliveredFeedback.has(key)) return "agent-busy";
   const holder = activePolls.get(key);
-  if (!holder) return "waiting-on-captain";
+  // A waiting wake hook is the owning agent session's own listener.
+  if (!holder) return wakeListened.has(key) ? "agent-listener" : "waiting-on-captain";
   // --owner is used by a supervisor process listening on behalf of a worker. A bare poll is the
   // agent's own waiting round; an identified holder must not make the composer invite captain
   // input while the owning worker is busy elsewhere.
   return holder.owner ? "external-listener" : "agent-listener";
 }
 
-function presenceEventData(key, state, activePolls, deliveredFeedback) {
-  const mode = presenceMode(key, activePolls, deliveredFeedback);
+function presenceEventData(key, state, activePolls, deliveredFeedback, wakeListened = NO_WAKE_LISTENERS) {
+  const mode = presenceMode(key, activePolls, deliveredFeedback, wakeListened);
   return mode === "waiting-on-captain" ? { state } : { state, mode };
 }
 

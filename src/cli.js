@@ -1805,9 +1805,12 @@ async function createDoctorReport() {
     // No state file yet: no pages.
   }
   const cwd = await canonicalDirectory(process.cwd());
-  const listening = new Set(
+  const polled = new Set(
     ours && Array.isArray(health.listeners) ? health.listeners.map((listener) => listener?.key) : [],
   );
+  // Folio A1: a page whose owning session's wake hook waits is listened to, as its review page says.
+  const wakeListened = new Set(ours ? wakeListenerKeys(health) : []);
+  const listening = new Set([...polled, ...wakeListened]);
   const open = sessions.filter(
     (session) =>
       session && typeof session.file === "string" && session.status !== "ended" && isInsideDirectory(session.file, cwd),
@@ -1828,7 +1831,8 @@ async function createDoctorReport() {
   if (open.length === 0) {
     add("polls", "info", "no open page in this folder");
   } else if (unpolled.length === 0) {
-    add("polls", "ok", `${pages(open.length)}, each with a poll waiting`);
+    const byHook = open.some((session) => wakeListened.has(session.key) && !polled.has(session.key));
+    add("polls", "ok", `${pages(open.length)}, each with a poll${byHook ? " or a wake hook" : ""} waiting`);
   } else if (mine === 0 && holding === 0 && wakeCovered > 0) {
     add(
       "polls",
@@ -2028,11 +2032,20 @@ async function visibleSessions({ all = false } = {}) {
           .map((listener) => [listener.key, listener.label || "agent-listener"])
       : [],
   );
+  // Folio A1: a page whose owning session's wake hook waits; a poll on it is named first.
+  for (const key of wakeListenerKeys(health)) if (!listeners.has(key)) listeners.set(key, "wake-hook");
   return {
     sessions: sessions.map((session) => ({ ...session, listener: listeners.get(session.key) || "none" })),
     hidden,
     elsewhere,
   };
+}
+
+/** Folio A1: the pages `/health` reports a waiting wake hook listening on. */
+function wakeListenerKeys(health) {
+  return Array.isArray(health?.wake_listeners)
+    ? health.wake_listeners.map((listener) => listener?.key).filter((key) => typeof key === "string")
+    : [];
 }
 
 async function assertHtmlFile(file) {

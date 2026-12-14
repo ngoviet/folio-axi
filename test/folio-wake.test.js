@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+
+import WebSocket from "ws";
 
 import {
   createHomeOutput,
@@ -16,7 +19,7 @@ import {
   wakeHookCovers,
 } from "../src/cli.js";
 import { folioHookEntries } from "../src/hooks.js";
-import { serve } from "../src/server.js";
+import { AGENT_WAIT_HANDOFF_MS, serve } from "../src/server.js";
 import { SessionStore } from "../src/session-store.js";
 
 // Folio A1: a Claude Code session that went idle wakes by itself when the user sends from a page it
@@ -358,6 +361,216 @@ test("hook takes over HTTP: fresh=1 skips an unacked batch, in_flight_ms skips a
     assert.equal((await take({ in_flight_ms: "60000" })).status, "waiting");
     const again = await take({});
     assert.equal(again.delivery_id, first.delivery_id, "a plain take still redelivers");
+  });
+});
+
+// ---- what the review page is told: a waiting wake hook is a listener ----
+
+/** Collects the agent-presence events a review tab of `key` receives. */
+async function presenceOf(base, key) {
+  const socket = new WebSocket(`${base.replace(/^http/, "ws")}/events/${key}`, { origin: base });
+  /** @type {any[]} */
+  const seen = [];
+  socket.on("message", (raw) => {
+    const message = JSON.parse(String(raw));
+    if (message.type === "agent-presence") seen.push(message.data);
+  });
+  await once(socket, "open");
+  return {
+    seen,
+    latest: () => seen.at(-1),
+    /** Resolves with the latest event once its state is `state`. */
+    async until(state, ms = 3000) {
+      const deadline = Date.now() + ms;
+      while (seen.at(-1)?.state !== state) {
+        if (Date.now() > deadline) throw new Error(`presence is ${JSON.stringify(seen.at(-1))}, not ${state}`);
+        await tick(10);
+      }
+      return seen.at(-1);
+    },
+    close: () => socket.close(),
+  };
+}
+
+const health = (base) => fetch(`${base}/health`).then((res) => res.json());
+const releaseWait = (base, sessionId) =>
+  fetch(`${base}/api/agent-wait/release`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId }),
+  }).then((res) => res.json());
+
+test("a waiting wake hook is a listener on its session's pages, only while it waits", async () => {
+  await withServer(async ({ base, pages }) => {
+    const a = await open(base, pages.a, "sess-a");
+    const b = await open(base, pages.b, "sess-b");
+    const pa = await presenceOf(base, a.key);
+    const pb = await presenceOf(base, b.key);
+    try {
+      await pa.until("waiting");
+      await pb.until("waiting");
+
+      const first = wait(base, { session_id: "sess-a" });
+      assert.deepEqual(await pa.until("listening"), { state: "listening", mode: "agent-listener" });
+      assert.deepEqual((await health(base)).wake_listeners, [{ key: a.key }]);
+      // A tab that connects while the hook waits is told at once.
+      const late = await presenceOf(base, a.key);
+      assert.equal((await late.until("listening")).state, "listening");
+      late.close();
+      await tick(100);
+      assert.equal(pb.latest().state, "waiting", "another session's page has no listener");
+
+      // UserPromptSubmit releases it: the page is honest again at once.
+      assert.equal((await releaseWait(base, "sess-a")).status, "released");
+      assert.equal((await first.done).status, "released");
+      await pa.until("waiting");
+      assert.deepEqual((await health(base)).wake_listeners, []);
+
+      // SessionEnd ends it.
+      await tick(5);
+      const second = wait(base, { session_id: "sess-a" });
+      await pa.until("listening");
+      await fetch(`${base}/api/agent-session`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ session_id: "sess-a", state: "closed" }),
+      });
+      assert.equal((await second.done).status, "closed");
+      await pa.until("waiting");
+
+      // The hook process dying drops its connection, and the listener with it.
+      await tick(5);
+      const controller = new AbortController();
+      const dying = fetch(
+        `${base}/api/agent-wait?${new URLSearchParams({ session_id: "sess-a", timeoutMs: "5000" })}`,
+        {
+          signal: controller.signal,
+        },
+      ).catch(() => null);
+      await pa.until("listening");
+      controller.abort();
+      await dying;
+      await pa.until("waiting");
+      assert.deepEqual((await health(base)).wake_listeners, []);
+
+      // The next turn's hook replacing this one keeps the page listening throughout.
+      const older = wait(base, { session_id: "sess-a" });
+      await pa.until("listening");
+      const mark = pa.seen.length;
+      await tick(5);
+      const newer = wait(base, { session_id: "sess-a" });
+      assert.equal((await older.done).status, "superseded");
+      await tick(150);
+      assert.ok(
+        pa.seen.slice(mark).every((event) => event.state === "listening"),
+        JSON.stringify(pa.seen.slice(mark)),
+      );
+      await releaseWait(base, "sess-a");
+      await newer.done;
+      await pa.until("waiting");
+    } finally {
+      pa.close();
+      pb.close();
+    }
+  });
+});
+
+test("a wake hook taking feedback or waiting again never shows the page as unattended in between", async () => {
+  await withServer(async ({ base, pages }) => {
+    const a = await open(base, pages.a, "sess-a");
+    const pa = await presenceOf(base, a.key);
+    try {
+      await pa.until("waiting");
+      // A wait slice that times out is followed at once by the hook's next wait.
+      const slice = wait(base, { session_id: "sess-a", timeoutMs: "100" });
+      await pa.until("listening");
+      const mark = pa.seen.length;
+      assert.equal((await slice.done).status, "timeout");
+      const next = wait(base, { session_id: "sess-a" });
+      await tick(150);
+      assert.ok(
+        pa.seen.slice(mark).every((event) => event.state === "listening"),
+        JSON.stringify(pa.seen),
+      );
+
+      // Feedback: the wait answers, the hook takes it, and the page goes from listening to working.
+      const handOff = pa.seen.length;
+      await sendPrompt(base, a.key, "make it blue");
+      assert.equal((await next.done).status, "feedback");
+      const taken = await fetch(
+        `${base}/api/poll?${new URLSearchParams({ file: pages.a, session_id: "sess-a", ack: "1", fresh: "1", timeoutMs: "0" })}`,
+      ).then((res) => res.json());
+      assert.equal(taken.status, "feedback");
+      await fetch(`${base}/api/${a.key}/ack`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ delivery_id: taken.delivery_id }),
+      });
+      await pa.until("working");
+      assert.ok(
+        pa.seen.slice(handOff).every((event) => event.state !== "waiting"),
+        JSON.stringify(pa.seen.slice(handOff)),
+      );
+
+      // The hook took the feedback and exited: the hand-off is over, so once the woken agent
+      // answers, the page says nobody waits, without sitting out the hand-off time.
+      await fetch(`${base}/api/${a.key}/agent-reply`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: "done" }),
+      });
+      await pa.until("waiting", AGENT_WAIT_HANDOFF_MS / 4);
+
+      // A hook that answered and then never came back is not a listener for long.
+      const gone = wait(base, { session_id: "sess-a", timeoutMs: "50" });
+      await pa.until("listening");
+      await gone.done;
+      const startedWaiting = Date.now();
+      await pa.until("waiting", AGENT_WAIT_HANDOFF_MS + 2000);
+      assert.ok(Date.now() - startedWaiting <= AGENT_WAIT_HANDOFF_MS + 500);
+    } finally {
+      pa.close();
+    }
+  });
+});
+
+test("a page the wake hook would not wake for is not shown as listened to", async () => {
+  await withServer(async ({ base, pages }) => {
+    const a = await open(base, pages.a, "sess-a");
+    const b = await open(base, pages.b, "sess-a");
+    // A batch of page a is out with a taker that has not acked it: the hook leaves that page alone.
+    await sendPrompt(base, a.key, "taken, not acked");
+    const taken = await fetch(
+      `${base}/api/poll?${new URLSearchParams({ file: pages.a, session_id: "sess-a", ack: "1", timeoutMs: "0" })}`,
+    ).then((res) => res.json());
+    await fetch(`${base}/api/${a.key}/agent-reply`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "working on it" }),
+    });
+    const pa = await presenceOf(base, a.key);
+    const pb = await presenceOf(base, b.key);
+    try {
+      await pa.until("waiting");
+      const waiting = wait(base, { session_id: "sess-a" });
+      await pb.until("listening");
+      await tick(100);
+      assert.equal(pa.latest().state, "waiting");
+      assert.deepEqual((await health(base)).wake_listeners, [{ key: b.key }]);
+
+      // Once acked, the hook covers it again.
+      await fetch(`${base}/api/${a.key}/ack`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ delivery_id: taken.delivery_id }),
+      });
+      await pa.until("listening");
+      await releaseWait(base, "sess-a");
+      await waiting.done;
+    } finally {
+      pa.close();
+      pb.close();
+    }
   });
 });
 
