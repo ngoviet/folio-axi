@@ -1973,20 +1973,11 @@ async function visibleSessions({ all = false } = {}) {
           .map((listener) => [listener.key, listener.label || "agent-listener"])
       : [],
   );
-  // Folio A1: a page whose owning session's wake hook waits; a poll on it is named first.
-  for (const key of wakeListenerKeys(health)) if (!listeners.has(key)) listeners.set(key, "wake-hook");
   return {
     sessions: sessions.map((session) => ({ ...session, listener: listeners.get(session.key) || "none" })),
     hidden,
     elsewhere,
   };
-}
-
-/** Folio A1: the pages `/health` reports a waiting wake hook listening on. */
-function wakeListenerKeys(health) {
-  return Array.isArray(health?.wake_listeners)
-    ? health.wake_listeners.map((listener) => listener?.key).filter((key) => typeof key === "string")
-    : [];
 }
 
 async function assertHtmlFile(file) {

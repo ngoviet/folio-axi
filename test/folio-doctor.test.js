@@ -354,7 +354,7 @@ test(
 );
 
 test(
-  "doctor asks for a poll on this session's page even while its wake hook waits; the page list names the hook",
+  "doctor asks for a poll on this session's page even while its wake hook waits; the page list shows no listener",
   { timeout: 60_000 },
   async () => {
     const { dir, stateDir, project, page, env, writeHooks, allHooks } = await setup();
@@ -398,8 +398,10 @@ test(
       assert.match(during.stdout, /unpolled\[1\]/);
       assert.match(during.stdout, /folio-axi poll/);
       assert.doesNotMatch(during.stdout, /each with a poll or a wake hook/);
-      // The page list still says who is there.
-      assert.match((await cli([])).stdout, /,wake-hook\b/);
+      // The page list agrees with doctor: only a poll is a listener, so the page shows none.
+      const listed = (await cli([])).stdout;
+      assert.match(listed, /page\.html"?,.*,none$/m);
+      assert.doesNotMatch(listed, /wake-hook/);
 
       controller.abort();
       await waiting;
