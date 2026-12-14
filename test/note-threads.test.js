@@ -247,6 +247,7 @@ test("a restored batch keeps its note ids and mints none", async () => {
 // The ids already handed out are still in the transcript and the pending prompts, and they decide.
 test("a page whose note counter was lost never hands out an id it already used", async () => {
   await withStore(async ({ store, key }) => {
+    /** @param {(session: any) => void} [change] */
     const dropCounter = async (change = () => {}) => {
       const state = JSON.parse(await readFile(store.file, "utf8"));
       delete state.sessions[key].note_seq;
