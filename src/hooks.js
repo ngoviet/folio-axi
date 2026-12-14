@@ -521,9 +521,9 @@ async function reportAgentSession(setAgentSession, sessionId, state) {
 /**
  * Runs one hook event. `deps.pollOnce(file, sessionId)` takes feedback through the server with
  * ack mode; the caller acks the returned `acks` after it wrote the output. `releaseWait` ends the
- * session's wake hook while a turn runs. The Stop hook asks for a background poll whether or not
- * the wake hook is installed: Stop does not run after an interrupt or an API error, so no wake hook
- * starts then, and the poll stays the wake path.
+ * session's wake hook while a turn runs: a prompt's turn, or one a Stop block keeps going (`busy`).
+ * The Stop hook asks for a background poll whether or not the wake hook is installed: Stop does not
+ * run after an interrupt or an API error, so no wake hook starts then, and the poll stays the wake path.
  * @param {string} event
  * @param {{
  *   input: any,
@@ -533,7 +533,7 @@ async function reportAgentSession(setAgentSession, sessionId, state) {
  *   pollOnce: (file: string, sessionId: string) => Promise<any>,
  *   listeningKeys?: () => Promise<Set<string>>,
  *   setAgentSession?: (sessionId: string, state: "closed" | "active") => Promise<unknown>,
- *   releaseWait?: (sessionId: string) => Promise<unknown>,
+ *   releaseWait?: (sessionId: string, options?: { busy?: boolean }) => Promise<unknown>,
  * }} options
  * @returns {Promise<{ output: string, acks: { key: string, deliveryId: string }[] }>}
  */
@@ -619,7 +619,17 @@ export async function runHookEvent(
       await writeStopCounters(stateDirectory, counters).catch(() => {});
     }
     if (hookEventName !== "Stop") return none;
-    return { output: await pollReminder({ sessions, sessionId, stateDirectory, listeningKeys }), acks: [] };
+    const reminder = await pollReminder({ sessions, sessionId, stateDirectory, listeningKeys });
+    // The block keeps the turn going, and no UserPromptSubmit says so: the wake hook started beside
+    // this Stop must not hand the busy session what arrives meanwhile. The next Stop hands it over.
+    if (reminder && releaseWait) {
+      try {
+        await releaseWait(sessionId, { busy: true });
+      } catch {
+        // The wake hook keeps waiting, as before this release existed.
+      }
+    }
+    return { output: reminder, acks: [] };
   }
   if (hookEventName === "Stop" && Number(counters[sessionId]?.count || 0) >= MAX_CONSECUTIVE_STOP_BLOCKS) {
     // The guard against a stop loop: let the agent stop and leave the feedback for `poll`.

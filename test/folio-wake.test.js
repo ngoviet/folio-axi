@@ -451,6 +451,46 @@ test("a batch handed out just before a wait started counts as this turn's, withi
   );
 });
 
+test("a busy release (a Stop block) ends the wait started beside that Stop, even one that registers after it", async () => {
+  await withServer(
+    async ({ base, pages, stateFile }) => {
+      const a = await open(base, pages.a, "sess-a");
+      const release = (body) =>
+        fetch(`${base}/api/agent-wait/release`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        }).then((res) => res.json());
+      // Claude Code starts the wake hook and Stop together; this one registered first.
+      const first = wait(base, { session_id: "sess-a", started_at: String(Date.now()) });
+      await tick();
+      assert.deepEqual(await release({ session_id: "sess-a", busy: true }), { status: "released" });
+      assert.deepEqual(await first.done, { status: "busy" });
+
+      // This one registered a moment after the Stop hook blocked: the turn still runs, so it is
+      // refused, and a follow-up sent meanwhile stays queued as in 0.4.0.
+      await tick(50);
+      const late = wait(base, { session_id: "sess-a", started_at: String(Date.now()) });
+      await sendPrompt(base, a.key, "sent while the agent starts its poll");
+      const answer = await Promise.race([late.done, tick(1500).then(() => ({ status: "still waiting" }))]);
+      assert.deepEqual(answer, { status: "superseded" });
+      const stored = await new SessionStore(stateFile).findByKey(a.key);
+      assert.equal(stored.prompts[0].prompt, "sent while the agent starts its poll");
+      assert.equal(stored.unacked_delivery, undefined);
+
+      // The wait the next Stop starts, once the turn is over, covers the page again.
+      await tick(450);
+      const next = await wait(base, { session_id: "sess-a", started_at: String(Date.now()) }).done;
+      assert.equal(next.status, "feedback");
+      assert.deepEqual(
+        next.pages.map((page) => page.key),
+        [a.key],
+      );
+    },
+    { agentWaitStopGraceMs: 400 },
+  );
+});
+
 test("feedback already waiting when a wait starts is left to the synchronous Stop hook for a moment", async () => {
   await withServer(
     async ({ base, pages }) => {
@@ -971,6 +1011,53 @@ test(
       assert.match(output.reason, /folio-axi poll/);
       assert.match(output.reason, /tracked background task/);
     });
+  },
+);
+
+test(
+  "a follow-up sent while the Stop hook's poll reminder keeps the turn going wakes nothing and stays queued",
+  { timeout: 60_000 },
+  async () => {
+    await withLiveServer(
+      async ({ page, stateFile, base, hook }) => {
+        const { key } = await open(base, page, "sess-w");
+        // The turn ends with no background poll: Claude Code starts both hooks, and Stop blocks to
+        // ask for the poll, so the agent runs on to start it.
+        const stop = hook("stop", { session_id: "sess-w" });
+        const waking = hook("wake", { session_id: "sess-w" });
+        const stopped = await stop.exited;
+        assert.equal(stopped.code, 0, stopped.stderr);
+        assert.match(JSON.parse(stopped.stdout).reason, /folio-axi poll/);
+        // The user sends more while the agent is still starting the poll, after the wake hook's own
+        // Stop grace: the wake hook must not hand it to the busy session.
+        await tick(2000);
+        await sendPrompt(base, key, "sent while the agent starts its poll");
+        const woke = await Promise.race([
+          waking.exited,
+          tick(5000).then(() => {
+            waking.child.kill();
+            return { code: "still waiting", stderr: "" };
+          }),
+        ]);
+        assert.deepEqual([woke.code, woke.stderr], [0, ""]);
+        const session = await new SessionStore(stateFile).findByKey(key);
+        assert.equal(session.prompts[0]?.prompt, "sent while the agent starts its poll", "left queued");
+        assert.equal(session.unacked_delivery, undefined);
+
+        // The wake hook of the next Stop, once that turn is over, covers the page again.
+        const next = hook("wake", { session_id: "sess-w" });
+        const result = await Promise.race([
+          next.exited,
+          tick(20_000).then(() => {
+            next.child.kill();
+            assert.fail("the next turn's wake hook did not cover the page");
+          }),
+        ]);
+        assert.equal(result.code, 2, result.stderr);
+        assert.match(result.stderr, /sent while the agent starts its poll/);
+      },
+      { agentWaitStopGraceMs: 1500 },
+    );
   },
 );
 

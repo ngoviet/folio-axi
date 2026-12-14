@@ -1618,10 +1618,12 @@ async function createDoctorReport() {
   };
 
   // The five hooks (the wake hook among them, unless FOLIO_AXI_WAKE_HOOK turns it off), and
-  // whether the checkout each one runs is still there.
+  // whether the checkout each one runs is still there. The wake hook is only a safety net behind
+  // the poll, so a problem with it alone is a warning.
   const settingsFile = claudeSettingsFile();
   const wakeOn = wakeHookEnabled(process.env);
-  const installHooks = "Run `folio-axi setup hooks --write`, then restart Claude Code sessions";
+  const installHooks =
+    "Installing hooks edits the Claude Code settings and adds the wake hook: ask the owner first, and only with their approval run `folio-axi setup hooks --write`, then restart Claude Code sessions";
   let settings = null;
   let settingsProblem = "";
   try {
@@ -1643,14 +1645,26 @@ async function createDoctorReport() {
       (hook) => wakeOn || hook.name !== WAKE_HOOK || Boolean(hook.command),
     );
     const label = (hook) => (hook.name === WAKE_HOOK ? `${hook.event} (wake)` : hook.event);
-    const missing = hooks.filter((hook) => !hook.command).map(label);
-    const gone = hooks.filter((hook) => hook.entry && !existsSync(hook.entry));
-    const problems = [
-      ...(missing.length ? [`missing: ${missing.join(", ")}`] : []),
-      ...gone.map((hook) => `${label(hook)} runs ${hook.entry}, which does not exist`),
-    ];
-    if (problems.length > 0) {
-      add("hooks", "fail", `${problems.join("; ")} (${settingsFile})`, installHooks);
+    const problemsOf = (list) => {
+      const missing = list.filter((hook) => !hook.command).map(label);
+      return [
+        ...(missing.length ? [`missing: ${missing.join(", ")}`] : []),
+        ...list
+          .filter((hook) => hook.entry && !existsSync(hook.entry))
+          .map((hook) => `${label(hook)} runs ${hook.entry}, which does not exist`),
+      ];
+    };
+    const required = problemsOf(hooks.filter((hook) => hook.name !== WAKE_HOOK));
+    const wake = problemsOf(hooks.filter((hook) => hook.name === WAKE_HOOK));
+    if (required.length > 0) {
+      add("hooks", "fail", `${[...required, ...wake].join("; ")} (${settingsFile})`, installHooks);
+    } else if (wake.length > 0) {
+      add(
+        "hooks",
+        "warn",
+        `${wake.join("; ")} (${settingsFile}); it is only a safety net behind the background poll`,
+        installHooks,
+      );
     } else {
       const entries = [...new Set(hooks.map((hook) => hook.entry || "folio-axi on PATH"))];
       add("hooks", "ok", `${hooks.length} of ${hooks.length} in ${settingsFile}, running ${entries.join(", ")}`);
@@ -3061,7 +3075,7 @@ function createCommandHelp({ agent = "generic" } = {}) {
     open: `Usage: folio-axi <html-file> [--no-open] [--no-gate] [--reopen]\n\nOpen or resume a Folio review session for an HTML artifact. Use --no-open when you need to ensure the server/session exists without opening another browser window. Use --no-gate to skip the open-time layout curtain for this browser open. While the user-ended record exists, this refuses to reopen it and returns guidance instead - pass --reopen when the user asks for further review or something important needs their visual attention. Eligible records are pruned at startup after FOLIO_AXI_ENDED_RETENTION_DAYS (default 7 days), after which a plain open starts a fresh session. Sessions ended by the agent (\`folio-axi end\`) reopen normally without the flag.\n`,
     poll: `Usage: folio-axi poll <html-file> [--owner <label>] [--takeover] [--agent-reply "..."] [--agent-reply-file <path>] [--to <note>]\n\nThis command exclusively long-polls for queued user prompts. Pass --owner <label> to make the active listener visible in session listings; --takeover displaces an existing listener, which receives LISTENER_REPLACED. A second poll without --takeover fails with LISTENER_ACTIVE instead of silently returning waiting.\n\nThis command long-polls indefinitely for queued user prompts. It stays silent while it waits - that is normal, never kill it. Browser-detected layout issues do NOT return this poll: they are filed passively in the user's Layout issues inbox and arrive as an ordinary tag "layout-warnings" prompt only after the user selects them and queues the fixes. Warning lifecycle: an issue stays unresolved and counted while queued, becomes recurring if a newer artifact revision still shows it, and is resolved only after a newer artifact load plus a complete diagnostic pass at the same viewport no longer detects it. A failed or incomplete pass preserves it as unverified rather than clearing it. The only response that arrives without user action is artifact_failures - a fatal failure that made the review surface itself unusable. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ agent })} Use --agent-reply after applying prior feedback to display a concise response in Folio before waiting again. When you are handing a result back and are not about to long-poll, run \`folio-axi reply <html-file> --agent-reply "..."\` instead: that command exits 0 only after the server accepts the reply, so the board stops showing Working without this poll staying open. ${POLL_AGENT_REPLY_RULE} ${POLL_AGENT_REPLY_HELP_POINTER} Do not combine --agent-reply with --agent-reply-file. ${NOTE_THREAD_RULE} --to needs --agent-reply or --agent-reply-file.\n\nExamples:\n  folio-axi poll report.html --agent-reply "Renamed the payment step."\n  folio-axi poll report.html --agent-reply "Left the footer: it is generated." --to n4\n  folio-axi poll report.html --agent-reply-file reply.md\n  folio-axi poll report.html --agent-reply-file -\n\n${POLL_SEND_AND_END_RULE}\n`,
     reply: `Usage: folio-axi reply <html-file> (--agent-reply "..." | --agent-reply-file <path>) [--to <note>]\n\nPost an agent reply to the open Folio session and exit once the server confirms it was accepted. Exit 0 only when the server answers that the reply was sent, which is when the board stops showing Working. If that answer does not arrive within ${AGENT_REPLY_RECEIPT_TIMEOUT_MS / 1000} seconds, exit non-zero with a timeout error. Use this when you are handing a result back and are not about to wait for more feedback. A reply without --to also marks every note the poll delivered to you as Done in the reviewer's panel, so reply once you have handled them. With --to <note> the reply appears under that note and marks only that note's thread Done; the output lists the delivered notes still without an answer, and the board keeps showing Working until none is left. A note that is not on the page is refused with NOT_FOUND and nothing is posted.\n\nUse \`folio-axi poll <html-file> --agent-reply "..."\` instead when the reply should be followed by a long-poll. That command posts the reply and then keeps waiting, so it does not exit when the reply is accepted.\n\nPass exactly one of --agent-reply or --agent-reply-file. ${POLL_AGENT_REPLY_RULE} ${POLL_AGENT_REPLY_HELP_POINTER} Do not combine the two flags. An empty reply is refused. ${NOTE_THREAD_RULE}\n\nExamples:\n  folio-axi reply report.html --agent-reply "Renamed the payment step."\n  folio-axi reply report.html --agent-reply "Kept the old name: the API uses it." --to n3\n  folio-axi reply report.html --agent-reply-file reply.md\n  folio-axi reply report.html --agent-reply-file -\n`,
-    doctor: `Usage: folio-axi doctor\n\nCheck the path feedback takes from a review page to this agent session, and change nothing: the five Claude Code hooks (the wake hook unless FOLIO_AXI_WAKE_HOOK=0) are in ~/.claude/settings.json and the checkout they run still exists; a server of this installation answers, and its version against this CLI's; FOLIO_SESSION_ID is set in this shell; FOLIO_AXI_HOST (or the host in config.json) is an address the server serves; and which open pages of the current folder no poll is waiting on (a page this session opened needs none while the wake hook is installed). It only reads: it never starts or replaces a server, never takes or queues feedback, and writes no file, so it cannot wake a poll. A server that is not running is reported, not counted as a failure, because the next open starts it. Exit 0 when no check failed, 1 when one did, 2 on bad usage.\n`,
+    doctor: `Usage: folio-axi doctor\n\nCheck the path feedback takes from a review page to this agent session, and change nothing: the five Claude Code hooks are in ~/.claude/settings.json and the checkout they run still exists (a missing wake hook is only a warning, since it is a safety net behind the poll, and FOLIO_AXI_WAKE_HOOK=0 stops asking for it; installing hooks needs the owner's approval); a server of this installation answers, and its version against this CLI's; FOLIO_SESSION_ID is set in this shell; FOLIO_AXI_HOST (or the host in config.json) is an address the server serves; and which open pages of the current folder no poll is waiting on (only a poll counts: a waiting wake hook does not). It only reads: it never starts or replaces a server, never takes or queues feedback, and writes no file, so it cannot wake a poll. A server that is not running is reported, not counted as a failure, because the next open starts it. Exit 0 when no check failed, 1 when one did, 2 on bad usage.\n`,
     update: `Usage: folio-axi update\n\nFolio is not published to npm, so it does not update itself. This prints the checkout to update: run \`git pull\` and then \`pnpm run build\` there, and \`folio-axi stop\` so the next open starts the new server. It never contacts the npm registry.\n`,
     end: `Usage: folio-axi end <html-file>\n\nEnd a Folio session as the agent. A session ended this way still reopens normally on the next \`folio-axi <html-file>\`, unlike a user ending it from the browser, which requires --reopen while the ended record exists. Eligible records are pruned at startup after FOLIO_AXI_ENDED_RETENTION_DAYS (default 7 days), after which a plain open starts a fresh session.\n`,
     export: `Usage: folio-axi export <html-file> [--out <path>]\n\nWrite a portable copy of an artifact: one HTML file with its LOCAL assets inlined (relative-path stylesheets, scripts, images, and fonts become inline <style>/<script> blocks and data URIs). Remote CDN/font references (https URLs) are left as links for the browser to load, so the file needs network to render those. Folio makes no outbound requests - it only reads local files, confined to the artifact's directory. Defaults to writing <name>.export.html next to the source; pass --out to choose a path. The Folio annotation SDK is never included in an export.\n`,

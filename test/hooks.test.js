@@ -551,6 +551,42 @@ test("the Stop switch also turns the poll reminder off", async () => {
   });
 });
 
+// A reminder block keeps the turn going without a prompt, so no UserPromptSubmit releases the wake
+// hook Claude Code started beside that Stop: the Stop hook says the session is busy itself.
+test("Stop releases the wake hook as busy only when it blocks to ask for a poll", async () => {
+  await withStateDir(async (dir) => {
+    /** @type {any[]} */
+    const released = [];
+    const record = async (/** @type {string} */ sessionId, /** @type {any} */ options) => {
+      released.push([sessionId, options]);
+    };
+    const stop = (/** @type {any[]} */ sessions, keys = new Set(), releaseWait = record) =>
+      runHookEvent("stop", {
+        input: reminderInput,
+        env: {},
+        stateDirectory: dir,
+        readSessions: async () => sessions,
+        pollOnce: async () => assert.fail("nothing is pending"),
+        listeningKeys: async () => keys,
+        releaseWait,
+      });
+    assert.equal(JSON.parse((await stop([ownedPage("a")])).output).decision, "block");
+    assert.deepEqual(released, [["s1", { busy: true }]]);
+
+    // A Stop that lets the session go idle leaves its wake hook waiting: the safety net stays.
+    assert.equal((await stop([ownedPage("a")])).output, "", "already asked about this delivery");
+    assert.equal((await stop([ownedPage("b")], new Set(["b"]))).output, "", "a poll listens");
+    assert.equal((await stop([ownedPage("c", { owner_session_id: "other" })])).output, "");
+    assert.deepEqual(released, [["s1", { busy: true }]]);
+
+    // A release the server does not take never costs the agent its reminder.
+    const failing = await stop([ownedPage("d")], new Set(), async () => {
+      throw new Error("server is down");
+    });
+    assert.equal(JSON.parse(failing.output).decision, "block");
+  });
+});
+
 // Design item 6: SessionEnd tells the server that this agent session is gone, so its pages can
 // say so; SessionStart on the same id (a resumed session) takes that back.
 const sessionEvent = (event, sessions, { input = /** @type {any} */ (reminderInput), calls = [], env = {} } = {}) =>

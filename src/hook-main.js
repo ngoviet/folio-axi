@@ -183,8 +183,9 @@ export function agentWait(sessionId, { startedAt, promptsOnly, timeoutMs }) {
 }
 
 // Ends this session's wake hook while a turn runs. Best effort and bounded: an older server, or
-// none, simply has no wake hook to end.
-export function releaseAgentWait(sessionId) {
+// none, simply has no wake hook to end. `busy` says a Stop hook blocked: the wake hook started
+// beside that Stop is ended too, even when it registers a moment after this.
+export function releaseAgentWait(sessionId, { busy = false } = {}) {
   return new Promise((resolve) => {
     let settled = false;
     /** @type {import("node:http").ClientRequest | null} */
@@ -198,7 +199,12 @@ export function releaseAgentWait(sessionId) {
     };
     const timer = setTimeout(finish, RELEASE_TIMEOUT_MS);
     try {
-      const body = JSON.stringify({ session_id: sessionId, before: Date.now(), state_id: stateId() });
+      const body = JSON.stringify({
+        session_id: sessionId,
+        before: Date.now(),
+        state_id: stateId(),
+        ...(busy ? { busy: true } : {}),
+      });
       request = http.request(
         {
           host: LOOPBACK_HOST,

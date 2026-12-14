@@ -1835,7 +1835,8 @@ export async function serve({
       return;
     }
     const before = agentWaitTime(req.body?.before);
-    res.json({ status: agentWaits.release(sessionId, before, "released") ? "released" : "none" });
+    const status = req.body?.busy === true ? "busy" : "released";
+    res.json({ status: agentWaits.release(sessionId, before, status) ? "released" : "none" });
   });
 
   // Static export: inline the artifact's local assets into one portable HTML file the user can
@@ -3837,16 +3838,22 @@ function createAgentWaits({
       return listened;
     },
     wait,
-    /** Ends the session's wait if it started no later than `before`, and refuses such waits after. */
+    /**
+     * Ends the session's wait if it started no later than `before`, and refuses such waits after.
+     * A `busy` release comes from a Stop hook that blocked, so the turn goes on: the wait Claude
+     * Code started beside that Stop may register a moment later, so the refusal reaches `stopGraceMs`
+     * further, as a hand-out does.
+     */
     release(/** @type {string} */ sessionId, /** @type {number} */ before, /** @type {string} */ status) {
-      floors.set(sessionId, Math.max(floors.get(sessionId) || 0, before + 1));
+      const until = status === "busy" ? before + stopGraceMs : before;
+      floors.set(sessionId, Math.max(floors.get(sessionId) || 0, until + 1));
       const current = waits.get(sessionId);
       if (!current) {
         // A hook that answered moments ago is not coming back to this session now.
         stopListening(sessionId, false);
         return false;
       }
-      if (current.startedAt > before) return false;
+      if (current.startedAt > until) return false;
       current.finish({ status });
       return true;
     },

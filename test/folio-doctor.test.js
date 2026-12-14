@@ -175,7 +175,11 @@ test("doctor exits 1 and names each broken link, without starting a server or cr
     assert.ok(result.stdout.includes("moved-away"), result.stdout);
     assert.match(result.stdout, /session,fail,.*FOLIO_SESSION_ID/);
     assert.match(result.stdout, /server,info,.*not running/i);
-    assert.match(result.stdout, /folio-axi setup hooks --write/);
+    // `setup hooks --write` installs the wake hook too, so even this next step waits for the owner.
+    assert.match(
+      result.stdout,
+      /ask the owner first, and only with their approval run `folio-axi setup hooks --write`/,
+    );
 
     assert.deepEqual(await snapshot(settingsFile), before);
     assert.equal(existsSync(absentState), false, "doctor created the state directory");
@@ -251,7 +255,7 @@ test(
 );
 
 test(
-  "doctor counts the wake hook: missing fails, switched off it is not asked for, and it never stands in for a poll",
+  "doctor counts the wake hook: missing only warns, switched off it is not asked for, and it never stands in for a poll",
   { timeout: 60_000 },
   async () => {
     const { dir, stateDir, project, page, env, writeHooks, allHooks } = await setup();
@@ -288,9 +292,20 @@ test(
       await writeHooks(hooks);
       const missing = await doctor();
       assert.equal(missing.status, 1, missing.stdout || missing.stderr);
-      assert.match(missing.stdout, /hooks,fail,.*Stop \(wake\)/);
+      // A safety net that is not installed is a warning; the page with no poll is the failure.
+      assert.match(missing.stdout, /hooks,warn,.*Stop \(wake\)/);
+      assert.doesNotMatch(missing.stdout, /hooks,fail/);
       assert.match(missing.stdout, /polls,fail,/);
-      assert.match(missing.stdout, /folio-axi setup hooks --write/);
+      // Installing it edits the owner's Claude Code settings: the next step says to ask first.
+      assert.match(missing.stdout, /only with their approval run `folio-axi setup hooks --write`/);
+
+      // Nothing else wrong (the page is another session's): the missing wake hook alone passes.
+      const alone = await doctor({ FOLIO_SESSION_ID: "sess-other" });
+      assert.equal(alone.status, 0, alone.stdout || alone.stderr);
+      assert.match(alone.stdout, /status: ok/);
+      assert.match(alone.stdout, /failed: 0/);
+      assert.match(alone.stdout, /warnings: 1/);
+      assert.match(alone.stdout, /hooks,warn,.*Stop \(wake\)/);
 
       // Switched off, it is not asked for, and the page needs its poll again.
       const off = await doctor({ FOLIO_AXI_WAKE_HOOK: "0" });
@@ -488,6 +503,22 @@ test("doctor refuses arguments as bad usage", async () => {
     assert.match(help.stdout, /Usage: folio-axi doctor/);
     assert.match(help.stdout, /change nothing/);
     assert.match(help.stdout, /Exit 0 when no check failed, 1 when one did, 2 on bad usage/);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10 });
+  }
+});
+
+// The help is what an agent reads about doctor, and the check counts only polls: the help must not
+// tell an agent that the wake hook spares its page a poll, nor that it may install hooks unasked.
+test("doctor --help never exempts a page from its poll and leaves installing hooks to the owner", async () => {
+  const { dir, project, env } = await setup();
+  try {
+    const help = await runCli(["doctor", "--help"], { cwd: project, env: env() });
+    assert.equal(help.status, 0, help.stdout || help.stderr);
+    assert.doesNotMatch(help.stdout, /needs none|needs no poll|no poll is needed/i);
+    assert.match(help.stdout, /only a poll counts: a waiting wake hook does not/);
+    assert.match(help.stdout, /a missing wake hook is only a warning/);
+    assert.match(help.stdout, /installing hooks needs the owner's approval/);
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 10 });
   }
