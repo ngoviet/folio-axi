@@ -1199,8 +1199,11 @@ const UNSENT_THREAD_REPLY_HINT =
   "A reply you typed under a note is not sent yet. Send it there first, or press Send & End again to end without it.";
 // Armed by that warning, so the next click is the reviewer's answer; new page work disarms it.
 let endOverPageWorkConfirmed = false;
+// The hint showing is that warning: an end from anywhere makes it untrue, so the end takes it down.
+let endWarningShown = false;
 
 function showSendHint(message = DEFAULT_SEND_HINT, holdMs = 2600, focusInput = true) {
+  endWarningShown = false;
   sendHint.textContent = message;
   sendHint.hidden = false;
   clearTimeout(sendHintTimer);
@@ -1222,6 +1225,7 @@ function showSendHint(message = DEFAULT_SEND_HINT, holdMs = 2600, focusInput = t
 
 function hideSendHint(force = false) {
   if (sendHintPersistent && force !== true) return;
+  endWarningShown = false;
   clearTimeout(sendHintTimer);
   sendHint.hidden = true;
   sendHint.textContent = DEFAULT_SEND_HINT;
@@ -2997,6 +3001,7 @@ function sendQueued(endAfter) {
   if (!endOverPageWorkConfirmed && ((approves && holdsUnqueuedPageWork()) || threadWork)) {
     endOverPageWorkConfirmed = true;
     showSendHint(approves && holdsArtifactWork() ? UNQUEUED_PAGE_WORK_HINT : UNSENT_THREAD_REPLY_HINT, null, false);
+    endWarningShown = true;
     if (threadWork) showUnsentThreadReplies();
     return;
   }
@@ -4202,6 +4207,7 @@ function markSessionEnded() {
   if (presenceBanner) presenceBanner.hidden = true;
   if (handoffBanner) handoffBanner.hidden = true;
   if (outdatedBanner) outdatedBanner.hidden = true;
+  if (endWarningShown && !sendHint.hidden) hideSendHint(true);
   // What this tab holds stays readable (and copyable); the ended page takes no further drafts.
   clearTimeout(draftSaveTimer);
   draftSaveTimer = undefined;

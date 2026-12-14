@@ -12300,6 +12300,17 @@ test("a page ended elsewhere keeps the words typed in a Reply box readable and i
   assert.equal(reloaded.element("endedCopyAnswers").hidden, false);
 });
 
+test("a Send & End warning that no longer applies goes when the page is ended elsewhere", async () => {
+  const chrome = await threadHarness(threadWithAnswer());
+  typeThreadReply(chrome, "Call it Audit");
+  await clickSendAndEnd(chrome);
+  assert.equal(chrome.element("sendHint").hidden, false);
+
+  chrome.eventSource().listeners.get("ended")({ data: JSON.stringify({ ended_by: "agent" }) });
+  assert.equal(chrome.element("sendHint").hidden, true, "there is no Send & End left to press again");
+  assert.match(chrome.element("chatLog").children[0].innerHTML, /Not sent<\/small>/, "the words stay");
+});
+
 test("a Send & End that hands the review back also gives back the Reply box with its words", async () => {
   const chrome = await threadHarness(threadWithAnswer(), {
     fetchImpl: async (url) => {
