@@ -3570,6 +3570,11 @@ export const MAX_WAKE_HANDOUTS = 2;
 // wait reports nothing until this long after its hook started.
 export const AGENT_WAIT_STOP_GRACE_MS = 3000;
 
+// How far apart two hooks of one Stop event can start. A wait that close to what that Stop hook did
+// (handing a batch over, or blocking) belongs to the turn it kept running. Keep it well under the
+// time an agent takes to answer and stop again (1.8 s measured), or the next Stop's wait is refused.
+const AGENT_WAIT_SIBLING_MS = 1000;
+
 /** When `session`'s unacked batch is stranded (ms since epoch); 0 for one never sent; null when never. */
 function strandedAt(session, strandedMs) {
   const unacked = session?.unacked_delivery;
@@ -3617,6 +3622,7 @@ function createAgentWaits({
   onConnectionsChanged,
   onListenedChanged = () => {},
 }) {
+  const siblingMs = Math.min(AGENT_WAIT_SIBLING_MS, stopGraceMs);
   /** @type {Map<string, { startedAt: number, finish: (body: any) => void }>} */
   const waits = new Map();
   /** @type {Map<string, number>} */
@@ -3735,7 +3741,7 @@ function createAgentWaits({
           // beside: the session is running a turn that no prompt started, so UserPromptSubmit never
           // released this wait. It ends; the turn's own Stop hook delivers what comes meanwhile, and
           // the wait that Stop starts covers the pages again.
-          const busySince = startedAt - stopGraceMs;
+          const busySince = startedAt - siblingMs;
           if (owned.some((session) => Date.parse(session.last_handout_at || "") > busySince)) {
             finish({ status: "busy" });
             return;
@@ -3841,11 +3847,11 @@ function createAgentWaits({
     /**
      * Ends the session's wait if it started no later than `before`, and refuses such waits after.
      * A `busy` release comes from a Stop hook that blocked, so the turn goes on: the wait Claude
-     * Code started beside that Stop may register a moment later, so the refusal reaches `stopGraceMs`
+     * Code started beside that Stop may register a moment later, so the refusal reaches `siblingMs`
      * further, as a hand-out does.
      */
     release(/** @type {string} */ sessionId, /** @type {number} */ before, /** @type {string} */ status) {
-      const until = status === "busy" ? before + stopGraceMs : before;
+      const until = status === "busy" ? before + siblingMs : before;
       floors.set(sessionId, Math.max(floors.get(sessionId) || 0, until + 1));
       const current = waits.get(sessionId);
       if (!current) {

@@ -11,7 +11,7 @@ import WebSocket from "ws";
 
 import { VERSION } from "../src/cli.js";
 import { folioHookEntries } from "../src/hooks.js";
-import { AGENT_WAIT_HANDOFF_MS, serve } from "../src/server.js";
+import { AGENT_WAIT_HANDOFF_MS, AGENT_WAIT_STOP_GRACE_MS, serve } from "../src/server.js";
 import { SessionStore } from "../src/session-store.js";
 
 // Folio A1: a Claude Code session that went idle wakes by itself when the user sends from a page it
@@ -489,6 +489,49 @@ test("a busy release (a Stop block) ends the wait started beside that Stop, even
     },
     { agentWaitStopGraceMs: 400 },
   );
+});
+
+// Measured on a real session: the agent answered the Stop hook's reminder in 1.8 s, and the hook
+// that the next Stop started was refused, so nothing waited until a later turn ended.
+const statusSoFar = (waiting) =>
+  Promise.race([waiting.done.then((body) => body.status), tick(500).then(() => "waiting")]);
+
+// These two run with the Stop grace users get, not the zero `withServer` sets elsewhere.
+const realGrace = { agentWaitStopGraceMs: AGENT_WAIT_STOP_GRACE_MS };
+
+test("a Stop block refuses the hook started beside it, not the one the next Stop starts seconds later", async () => {
+  await withServer(async ({ base, pages }) => {
+    await open(base, pages.a, "sess-a");
+    await fetch(`${base}/api/agent-wait/release`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ session_id: "sess-a", busy: true }),
+    });
+    await tick(100);
+    const sibling = wait(base, { session_id: "sess-a", started_at: String(Date.now()) });
+    assert.equal(await statusSoFar(sibling), "superseded");
+
+    await tick(1200);
+    const next = wait(base, { session_id: "sess-a", started_at: String(Date.now()) });
+    assert.equal(await statusSoFar(next), "waiting");
+  }, realGrace);
+});
+
+test("a batch handed out seconds before a wait started belongs to an earlier turn", async () => {
+  await withServer(async ({ base, pages }) => {
+    const a = await open(base, pages.a, "sess-a");
+    await sendPrompt(base, a.key, "taken by a Stop hook");
+    const query = new URLSearchParams({ file: pages.a, timeoutMs: "0", ack: "1", session_id: "sess-a" });
+    const stop = await fetch(`${base}/api/poll?${query}`).then((res) => res.json());
+    await fetch(`${base}/api/${a.key}/ack`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ delivery_id: stop.delivery_id }),
+    });
+    await tick(1800);
+    const next = wait(base, { session_id: "sess-a", started_at: String(Date.now()) });
+    assert.equal(await statusSoFar(next), "waiting");
+  }, realGrace);
 });
 
 test("feedback already waiting when a wait starts is left to the synchronous Stop hook for a moment", async () => {
