@@ -365,6 +365,7 @@ export async function serve({
   staleOpenMs: staleOpenMsOption,
   staleSweepDelayMs = STALE_OPEN_SWEEP_DELAY_MS,
   agentWaitStrandedMs = AGENT_WAIT_STRANDED_MS,
+  agentWaitStopGraceMs = AGENT_WAIT_STOP_GRACE_MS,
 } = {}) {
   // Keep the transport dependency off fast metadata paths such as `--version`.
   const { WebSocket, WebSocketServer } = await import("ws");
@@ -432,6 +433,7 @@ export async function serve({
     events,
     activePolls,
     strandedMs: agentWaitStrandedMs,
+    stopGraceMs: agentWaitStopGraceMs,
     onConnectionsChanged: () => refreshIdleTimer(),
     onListenedChanged: (keys) => {
       for (const key of keys) events.emit("agent-presence", key, livePresence(key));
@@ -3557,6 +3559,11 @@ export const AGENT_WAIT_HANDOFF_MS = 2000;
 export const AGENT_WAIT_STRANDED_MS = 30_000;
 export const MAX_WAKE_HANDOUTS = 2;
 
+// Folio A1: Claude Code starts the wake hook and the synchronous Stop hook together. Feedback that
+// is already waiting then belongs to Stop, which hands it over before the session goes idle, so a
+// wait reports nothing until this long after its hook started.
+export const AGENT_WAIT_STOP_GRACE_MS = 3000;
+
 /** When `session`'s unacked batch is stranded (ms since epoch); 0 for one never sent; null when never. */
 function strandedAt(session, strandedMs) {
   const unacked = session?.unacked_delivery;
@@ -3588,16 +3595,19 @@ function freshFailureCount(session) {
  * most one; a wait started later replaces an earlier one, and `floors` keeps a replaced or
  * released wait from registering again. A wait only reports pages: an owned page with fresh
  * feedback, no poll holding it and no batch out with another taker, or one whose batch out is
- * stranded (`strandedAt`), reported with `stranded: true`. Taking stays with `/api/poll`.
+ * stranded (`strandedAt`), reported with `stranded: true`. Nothing is reported until `stopGraceMs`
+ * after the hook started (`started_at`), so the Stop hook keeps what was waiting at the turn's end.
+ * Taking stays with `/api/poll`.
  * `listened` holds the pages a waiting hook would wake its session for (open, owned, no batch out),
  * which the review page shows as listening; `onListenedChanged` names the pages that changed.
- * @param {{ store: SessionStore, events: EventEmitter, activePolls: Map<string, any>, strandedMs?: number, onConnectionsChanged: () => void, onListenedChanged?: (keys: string[]) => void }} options
+ * @param {{ store: SessionStore, events: EventEmitter, activePolls: Map<string, any>, strandedMs?: number, stopGraceMs?: number, onConnectionsChanged: () => void, onListenedChanged?: (keys: string[]) => void }} options
  */
 function createAgentWaits({
   store,
   events,
   activePolls,
   strandedMs = AGENT_WAIT_STRANDED_MS,
+  stopGraceMs = AGENT_WAIT_STOP_GRACE_MS,
   onConnectionsChanged,
   onListenedChanged = () => {},
 }) {
@@ -3673,11 +3683,11 @@ function createAgentWaits({
     let again = false;
     /** @type {NodeJS.Timeout | null} */
     let timer = null;
-    /** Looks again when a batch out with another taker becomes stranded. @type {NodeJS.Timeout | null} */
-    let strandTimer = null;
+    /** Looks again when a batch out becomes stranded or the Stop grace ends. @type {NodeJS.Timeout | null} */
+    let lookTimer = null;
     const cleanup = (handOff = false) => {
       if (timer) clearTimeout(timer);
-      if (strandTimer) clearTimeout(strandTimer);
+      if (lookTimer) clearTimeout(lookTimer);
       for (const name of AGENT_WAIT_EVENTS) events.off(name, onChange);
       res.off("close", onClose);
       if (waits.get(sessionId) === holder) {
@@ -3728,7 +3738,7 @@ function createAgentWaits({
             return;
           }
           const now = Date.now();
-          let nextStrand = Infinity;
+          let nextLook = Infinity;
           const pages = [];
           for (const session of owned) {
             if (activePolls.has(session.key)) continue;
@@ -3747,7 +3757,7 @@ function createAgentWaits({
             if (!strandable(session)) continue;
             const at = /** @type {number} */ (strandedAt(session, strandedMs));
             if (at > now) {
-              nextStrand = Math.min(nextStrand, at);
+              nextLook = Math.min(nextLook, at);
               continue;
             }
             pages.push({
@@ -3758,15 +3768,18 @@ function createAgentWaits({
               stranded: true,
             });
           }
-          if (pages.length > 0) {
+          const graceUntil = startedAt + stopGraceMs;
+          if (pages.length > 0 && Date.now() >= graceUntil) {
             finish({ status: "feedback", pages });
             return;
           }
-          if (strandTimer) clearTimeout(strandTimer);
-          strandTimer = null;
-          if (Number.isFinite(nextStrand)) {
-            strandTimer = setTimeout(onChange, Math.max(0, nextStrand - Date.now()) + 20);
-            strandTimer.unref?.();
+          // Inside the Stop grace, look again when it is over.
+          if (pages.length > 0) nextLook = Math.min(nextLook, graceUntil);
+          if (lookTimer) clearTimeout(lookTimer);
+          lookTimer = null;
+          if (Number.isFinite(nextLook)) {
+            lookTimer = setTimeout(onChange, Math.max(0, nextLook - Date.now()) + 20);
+            lookTimer.unref?.();
           }
         } while (again && !finished);
       } catch {

@@ -92,7 +92,15 @@ async function withServer(fn, options = {}) {
     await writeFile(pages[name], `<!doctype html><title>${name}</title><p>${name}</p>`);
   }
   const stateFile = path.join(dir, "state.json");
-  const server = await serve({ port: 0, stateFile, version: "9.9.9-test", log: () => {}, ...options });
+  // The Stop grace (AGENT_WAIT_STOP_GRACE_MS) has its own test; elsewhere a wait answers at once.
+  const server = await serve({
+    port: 0,
+    stateFile,
+    version: "9.9.9-test",
+    log: () => {},
+    agentWaitStopGraceMs: 0,
+    ...options,
+  });
   const base = `http://127.0.0.1:${server.port}`;
   try {
     await fn({ dir, pages, stateFile, base, server });
@@ -355,6 +363,44 @@ test("a batch its taker never acked is stranded, not a reason to stop listening:
       assert.equal(fresh.pages[0].stranded, undefined);
     },
     { agentWaitStrandedMs: 150 },
+  );
+});
+
+test("feedback already waiting when a wait starts is left to the synchronous Stop hook for a moment", async () => {
+  await withServer(
+    async ({ base, pages }) => {
+      const a = await open(base, pages.a, "sess-a");
+      await sendPrompt(base, a.key, "sent while the agent worked");
+      // Stop and the wake hook start together at the end of the turn: Stop hands this over.
+      const waiting = wait(base, { session_id: "sess-a", started_at: String(Date.now()) });
+      await tick(150);
+      assert.equal(waiting.settled, false, "the wait does not report it during the grace");
+      const stopQuery = new URLSearchParams({
+        file: pages.a,
+        timeoutMs: "0",
+        ack: "1",
+        session_id: "sess-a",
+        in_flight_ms: "10000",
+      });
+      const stop = await fetch(`${base}/api/poll?${stopQuery}`).then((res) => res.json());
+      assert.equal(stop.prompts[0].prompt, "sent while the agent worked");
+      await tick(500);
+      assert.equal(waiting.settled, false, "after the grace the Stop hook has it, so nothing is reported");
+
+      // Nobody took it (the Stop hook is off): the wait reports it once the grace is over.
+      await fetch(`${base}/api/${a.key}/ack`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ delivery_id: stop.delivery_id }),
+      });
+      await sendPrompt(base, a.key, "nobody else takes this");
+      const started = Date.now();
+      const answer = await wait(base, { session_id: "sess-a", started_at: String(started) }).done;
+      assert.equal(answer.status, "feedback");
+      assert.ok(Date.now() - started >= 380, `answered after ${Date.now() - started} ms`);
+      await waiting.done;
+    },
+    { agentWaitStopGraceMs: 400 },
   );
 });
 
@@ -659,6 +705,7 @@ async function withLiveServer(fn, serverOptions = {}) {
     hosts: ["127.0.0.1"],
     log: () => {},
     idleTimeoutMs: null,
+    agentWaitStopGraceMs: 0,
     ...serverOptions,
   });
   const base = `http://127.0.0.1:${server.port}`;
@@ -756,6 +803,32 @@ test(
       assert.notEqual(result.stdout.trim(), "", "stdout carries a line, so exit 2 is not read as a missing script");
       assert.doesNotMatch(result.stdout, /no such file|can't open/i);
     });
+  },
+);
+
+test(
+  "feedback waiting at the end of a turn goes out with the Stop hook, not with the wake hook started beside it",
+  { timeout: 60_000 },
+  async () => {
+    await withLiveServer(
+      async ({ page, base, hook, waits }) => {
+        const { key } = await open(base, page, "sess-w");
+        await sendPrompt(base, key, "sent while the agent worked");
+        // Claude Code starts both at the turn's end.
+        const stop = hook("stop", { session_id: "sess-w" });
+        const waking = hook("wake", { session_id: "sess-w" });
+        const stopped = await stop.exited;
+        assert.equal(stopped.code, 0, stopped.stderr);
+        assert.match(JSON.parse(stopped.stdout).reason, /sent while the agent worked/);
+        await waits(1);
+        await tick(3500);
+        assert.equal(waking.child.exitCode, null, "the wake hook is still waiting: it had nothing to deliver");
+        await hook("prompt-submit", { session_id: "sess-w", hook_event_name: "UserPromptSubmit" }).exited;
+        const woke = await waking.exited;
+        assert.deepEqual([woke.code, woke.stderr], [0, ""]);
+      },
+      { agentWaitStopGraceMs: 3000 },
+    );
   },
 );
 
