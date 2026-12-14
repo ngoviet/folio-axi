@@ -90,10 +90,11 @@ test("installedFolioHooks reports the Folio hook of each event and the script it
     },
   };
   assert.deepEqual(installedFolioHooks(settings), [
-    { event: "SessionStart", command: `node "${entry}" hook session-start`, entry },
-    { event: "Stop", command: "", entry: "" },
-    { event: "UserPromptSubmit", command: "folio-axi hook prompt-submit", entry: "" },
-    { event: "SessionEnd", command: "", entry: "" },
+    { event: "SessionStart", name: "session-start", command: `node "${entry}" hook session-start`, entry },
+    { event: "Stop", name: "stop", command: "", entry: "" },
+    { event: "Stop", name: "wake", command: "", entry: "" },
+    { event: "UserPromptSubmit", name: "prompt-submit", command: "folio-axi hook prompt-submit", entry: "" },
+    { event: "SessionEnd", name: "session-end", command: "", entry: "" },
   ]);
   assert.equal(installedFolioHooks(null).filter((hook) => hook.command).length, 0);
 });
@@ -228,9 +229,10 @@ test(
       });
       const processId = (await fetch(`${base}/health`).then((response) => response.json())).process_id;
 
+      // Without the wake hook (A1), an owned page with no poll cannot reach an idle session.
       const result = await runCli(["doctor"], {
         cwd: project,
-        env: env({ FOLIO_AXI_PORT: String(server.port), FOLIO_AXI_HOST: UNBINDABLE_HOST }),
+        env: env({ FOLIO_AXI_PORT: String(server.port), FOLIO_AXI_HOST: UNBINDABLE_HOST, FOLIO_AXI_WAKE_HOOK: "0" }),
       });
       assert.equal(result.status, 1, result.stdout || result.stderr);
       assert.match(result.stdout, new RegExp(`host,fail,.*${UNBINDABLE_HOST.replaceAll(".", "\\.")}`));
@@ -242,6 +244,57 @@ test(
       const after = await fetch(`${base}/health`).then((response) => response.json());
       assert.equal(after.process_id, processId);
       assert.deepEqual(after.listeners, []);
+    } finally {
+      await server.close();
+      await rm(dir, { recursive: true, force: true, maxRetries: 10 });
+    }
+  },
+);
+
+test(
+  "doctor counts the wake hook: missing fails, installed it covers this session's own pages",
+  { timeout: 60_000 },
+  async () => {
+    const { dir, stateDir, project, page, env, writeHooks, allHooks } = await setup();
+    const stateFile = path.join(stateDir, "state.json");
+    const server = await serve({
+      port: 0,
+      stateFile,
+      version: VERSION,
+      env: {},
+      detectTailscale: null,
+      hosts: ["127.0.0.1"],
+      log: () => {},
+      idleTimeoutMs: null,
+    });
+    try {
+      await writeHooks(allHooks());
+      await fetch(`http://127.0.0.1:${server.port}/api/sessions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file: page, owner_session_id: "sess-doctor" }),
+      });
+      const doctor = (extra = {}) =>
+        runCli(["doctor"], { cwd: project, env: env({ FOLIO_AXI_PORT: String(server.port), ...extra }) });
+
+      const covered = await doctor();
+      assert.equal(covered.status, 0, covered.stdout || covered.stderr);
+      assert.match(covered.stdout, /hooks,ok,"?5 of 5/);
+      assert.match(covered.stdout, /polls,ok,.*wake hook/);
+
+      const hooks = allHooks();
+      hooks.Stop = [{ hooks: [{ type: "command", command: `${hookCommandPrefix()} hook stop`, timeout: 30 }] }];
+      await writeHooks(hooks);
+      const missing = await doctor();
+      assert.equal(missing.status, 1, missing.stdout || missing.stderr);
+      assert.match(missing.stdout, /hooks,fail,.*Stop \(wake\)/);
+      assert.match(missing.stdout, /polls,fail,/);
+      assert.match(missing.stdout, /folio-axi setup hooks --write/);
+
+      // Switched off, it is not asked for, and the page needs its poll again.
+      const off = await doctor({ FOLIO_AXI_WAKE_HOOK: "0" });
+      assert.match(off.stdout, /hooks,ok,"?4 of 4/);
+      assert.match(off.stdout, /polls,fail,/);
     } finally {
       await server.close();
       await rm(dir, { recursive: true, force: true, maxRetries: 10 });
@@ -308,7 +361,10 @@ test(
         body: JSON.stringify({ file: page, owner_session_id: "sess-doctor" }),
       });
 
-      const result = await runCli(["doctor"], { cwd: project, env: env({ FOLIO_AXI_PORT: String(proxy.port) }) });
+      const result = await runCli(["doctor"], {
+        cwd: project,
+        env: env({ FOLIO_AXI_PORT: String(proxy.port), FOLIO_AXI_WAKE_HOOK: "0" }),
+      });
       assert.doesNotMatch(result.stdout, /not running/, result.stdout || result.stderr);
       assert.match(result.stdout, new RegExp(`server,ok,.*${VERSION.replaceAll(".", "\\.")}`));
       assert.match(result.stdout, /host,ok,/);

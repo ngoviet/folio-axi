@@ -94,6 +94,7 @@ test("the compact home output carries only the next steps and points at --help f
   const poll = output.help.find((item) => item.includes("`folio-axi poll <html-file>`"));
   assert.ok(poll.includes(POLL_WAKE_PATH_RULES[0]));
   assert.ok(poll.includes(POLL_WAKE_PATH_RULES[1]));
+  assert.ok(poll.includes(POLL_WAKE_PATH_RULES[2]));
   assert.doesNotMatch(poll, /Codex/);
   const codex = createHomeOutput({ bin: "folio-axi", sessions: [], compact: true, agent: "codex" });
   assert.match(codex.help.join(" "), /Codex detected/);

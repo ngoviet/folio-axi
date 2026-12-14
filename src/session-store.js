@@ -688,8 +688,13 @@ export class SessionStore {
     });
   }
 
-  /** @returns {Promise<any>} */
-  async takeFeedback(key, { ackable = false } = {}) {
+  /**
+   * Folio: `freshOnly` (the wake hook) never hands out a batch another taker has not acked: it
+   * waits for that ack instead. `inFlightMs` (the other hooks) skips a batch handed out less than
+   * that long ago, whose taker is about to ack it, so two takers never both deliver it.
+   * @returns {Promise<any>}
+   */
+  async takeFeedback(key, { ackable = false, freshOnly = false, inFlightMs = 0 } = {}) {
     return this.runExclusive(async () => {
       const state = await this.readState();
       const session = state.sessions[key];
@@ -702,12 +707,16 @@ export class SessionStore {
         // Folio: only a batch an agent actually received is a redelivery. A take whose poll closed
         // before the response was written is marked `unsent` and goes out now as a first delivery.
         const neverSent = unacked.unsent === true;
-        let changed = retainDeliveredAttachments(session, unacked.prompts, Date.now());
+        const handedAt = Date.parse(unacked.handed_at || unacked.at || "");
+        const inFlight = !neverSent && Number.isFinite(handedAt) && Date.now() - handedAt < inFlightMs;
+        if (freshOnly || inFlight) return { status: "waiting" };
+        retainDeliveredAttachments(session, unacked.prompts, Date.now());
         if (neverSent) {
           delete unacked.unsent;
-          changed = true;
         }
-        if (changed) await this.writeState(state);
+        // Every hand-out restarts the in-flight window, so the state is always written.
+        unacked.handed_at = new Date().toISOString();
+        await this.writeState(state);
         const pending = (session.prompts || []).length > 0 || (session.artifact_failures || []).length > 0;
         const result = {
           status: "feedback",
@@ -749,10 +758,12 @@ export class SessionStore {
         ...(deliveryId ? { delivery_id: deliveryId } : {}),
       };
       if (deliveryId) {
+        const takenAt = new Date().toISOString();
         session.unacked_delivery = {
           id: deliveryId,
           seq: freshPrompts.length > 0 ? deliverySeq : 0,
-          at: new Date().toISOString(),
+          at: takenAt,
+          handed_at: takenAt,
           prompts,
           artifact_failures: artifactFailures,
           dom_snapshot: domSnapshot,

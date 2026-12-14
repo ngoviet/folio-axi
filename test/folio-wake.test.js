@@ -1,0 +1,565 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  createHomeOutput,
+  createOpenOutput,
+  createPollOutput,
+  createReplyOutput,
+  POLL_WAKE_PATH_RULES,
+  VERSION,
+  wakeHookCovers,
+} from "../src/cli.js";
+import { folioHookEntries } from "../src/hooks.js";
+import { serve } from "../src/server.js";
+import { SessionStore } from "../src/session-store.js";
+
+// Folio A1: a Claude Code session that went idle wakes by itself when the user sends from a page it
+// opened. The Stop hook `folio-axi hook wake` (asyncRewake) waits on `/api/agent-wait`, takes only
+// fresh feedback, and exits 2 with it on stderr. These tests pin the store and server halves of that.
+
+async function withStore(fn) {
+  const dir = await mkdtemp(path.join(tmpdir(), "folio-wake-store-"));
+  const artifact = path.join(dir, "page.html");
+  await writeFile(artifact, "<!doctype html><title>t</title><p>x</p>");
+  const store = new SessionStore(path.join(dir, "state.json"));
+  const session = await store.upsertSession(artifact, "http://127.0.0.1:1/session/x", { ownerSessionId: "sess-a" });
+  const queue = (text) => store.queuePrompts(session.key, { prompts: [{ prompt: text, tag: "message" }] });
+  try {
+    await fn({ store, key: session.key, queue });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("a fresh-only take never hands out a batch another taker has not acked yet", async () => {
+  await withStore(async ({ store, key, queue }) => {
+    await queue("first");
+    const first = await store.takeFeedback(key, { ackable: true });
+    assert.equal(first.prompts[0].prompt, "first");
+    await queue("second");
+
+    assert.deepEqual(await store.takeFeedback(key, { ackable: true, freshOnly: true }), { status: "waiting" });
+    const session = await store.findByKey(key);
+    assert.equal(session.unacked_delivery.id, first.delivery_id, "the unacked batch is left alone");
+    assert.equal(session.prompts[0].prompt, "second", "the fresh prompt is left queued");
+
+    await store.ackDelivery(key, first.delivery_id);
+    const second = await store.takeFeedback(key, { ackable: true, freshOnly: true });
+    assert.equal(second.status, "feedback");
+    assert.equal(second.prompts[0].prompt, "second");
+    assert.equal(second.redelivered, undefined);
+    assert.ok(second.delivery_id);
+  });
+});
+
+test("a take may skip a batch another taker was handed moments ago, and redelivers it later", async () => {
+  await withStore(async ({ store, key, queue }) => {
+    await queue("in flight");
+    const first = await store.takeFeedback(key, { ackable: true });
+    assert.deepEqual(await store.takeFeedback(key, { ackable: true, inFlightMs: 60_000 }), { status: "waiting" });
+
+    // Without the window, or once it has passed, the batch is handed out again as before.
+    const again = await store.takeFeedback(key, { ackable: true });
+    assert.equal(again.delivery_id, first.delivery_id);
+    assert.equal(again.redelivered, true);
+    // Each hand-out restarts the window: the redelivery is in flight now.
+    assert.deepEqual(await store.takeFeedback(key, { ackable: true, inFlightMs: 60_000 }), { status: "waiting" });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const late = await store.takeFeedback(key, { ackable: true, inFlightMs: 10 });
+    assert.equal(late.delivery_id, first.delivery_id);
+  });
+});
+
+test("a batch whose poll closed before it was sent is not in flight", async () => {
+  await withStore(async ({ store, key, queue }) => {
+    await queue("never sent");
+    const first = await store.takeFeedback(key, { ackable: true });
+    await store.markDeliveryUnsent(key, first.delivery_id);
+    const taken = await store.takeFeedback(key, { ackable: true, inFlightMs: 60_000 });
+    assert.equal(taken.delivery_id, first.delivery_id);
+    assert.equal(taken.redelivered, undefined);
+  });
+});
+
+// ---- the server half: /api/agent-wait ----
+
+async function withServer(fn, options = {}) {
+  const dir = await mkdtemp(path.join(tmpdir(), "folio-wake-"));
+  const pages = {};
+  for (const name of ["a", "b"]) {
+    pages[name] = path.join(dir, `${name}.html`);
+    await writeFile(pages[name], `<!doctype html><title>${name}</title><p>${name}</p>`);
+  }
+  const stateFile = path.join(dir, "state.json");
+  const server = await serve({ port: 0, stateFile, version: "9.9.9-test", log: () => {}, ...options });
+  const base = `http://127.0.0.1:${server.port}`;
+  try {
+    await fn({ dir, pages, stateFile, base, server });
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 10 });
+  }
+}
+
+async function open(base, file, ownerSessionId) {
+  return fetch(`${base}/api/sessions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ file, owner_session_id: ownerSessionId }),
+  }).then((res) => res.json());
+}
+
+async function sendPrompt(base, key, text) {
+  const res = await fetch(`${base}/api/${key}/prompts`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: base },
+    body: JSON.stringify({ prompts: [{ prompt: text, tag: "message" }] }),
+  });
+  assert.equal(res.status, 200);
+}
+
+// A fatal artifact failure as the chrome records it; the route itself needs a live artifact load.
+async function recordFailure(stateFile, key) {
+  const store = new SessionStore(stateFile);
+  await store.runExclusive(async () => {
+    const state = await store.readState();
+    state.sessions[key].artifact_failures = [{ kind: "artifact-asset-unavailable", detail: "logo.png did not load" }];
+    await store.writeState(state);
+  });
+}
+
+/** Starts a wait and reports whether it has answered yet. */
+function wait(base, params) {
+  const query = new URLSearchParams({ timeoutMs: "5000", ...params });
+  const state = { settled: false, status: 0, body: /** @type {any} */ (null) };
+  // A wait still open when its test ends is cut by the server closing, which is not a failure.
+  const done = fetch(`${base}/api/agent-wait?${query}`)
+    .then(async (res) => {
+      state.status = res.status;
+      state.body = await res.json();
+      state.settled = true;
+      return state.body;
+    })
+    .catch(() => null);
+  return Object.assign(state, { done });
+}
+
+const tick = (ms = 60) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("agent-wait answers when an owned page gets a prompt, without taking it", async () => {
+  await withServer(async ({ base, pages, stateFile }) => {
+    const a = await open(base, pages.a, "sess-a");
+    await open(base, pages.b, "sess-b");
+    const waiting = wait(base, { session_id: "sess-a" });
+    await tick();
+    assert.equal(waiting.settled, false, "nothing to wake for yet");
+
+    const b = (await new SessionStore(stateFile).listSessions()).find((session) => session.file !== a.file);
+    await sendPrompt(base, b.key, "for the other session");
+    await tick();
+    assert.equal(waiting.settled, false, "another session's page does not wake this one");
+
+    await sendPrompt(base, a.key, "make the header blue");
+    const answer = await waiting.done;
+    assert.equal(answer.status, "feedback");
+    assert.deepEqual(
+      answer.pages.map((page) => [page.key, page.prompts]),
+      [[a.key, 1]],
+    );
+    assert.equal(answer.pages[0].file, a.file);
+    const stored = await new SessionStore(stateFile).findByKey(a.key);
+    assert.equal(stored.prompts[0].prompt, "make the header blue", "the wait only reports; the hook takes");
+  });
+});
+
+test("agent-wait answers at once for feedback already waiting, and leaves a polled page to its poll", async () => {
+  await withServer(async ({ base, pages }) => {
+    const a = await open(base, pages.a, "sess-a");
+    await sendPrompt(base, a.key, "sent while the agent was busy");
+    assert.equal((await wait(base, { session_id: "sess-a" }).done).status, "feedback");
+
+    // The agent's own poll takes the queued prompt, then keeps the page.
+    const controller = new AbortController();
+    const first = await fetch(`${base}/api/poll?${new URLSearchParams({ file: pages.a, session_id: "sess-a" })}`, {
+      signal: controller.signal,
+    }).then((res) => res.text());
+    assert.match(first, /sent while the agent was busy/);
+    const polling = fetch(`${base}/api/poll?${new URLSearchParams({ file: pages.a, session_id: "sess-a" })}`, {
+      signal: controller.signal,
+    })
+      .then((res) => res.text())
+      .catch(() => "");
+    try {
+      for (let i = 0; i < 100; i++) {
+        const health = await fetch(`${base}/health`).then((res) => res.json());
+        if (health.listeners.length === 1) break;
+        await tick(20);
+      }
+      const waiting = wait(base, { session_id: "sess-a" });
+      await sendPrompt(base, a.key, "for the poll");
+      assert.match(await polling, /for the poll/);
+      await tick();
+      assert.equal(waiting.settled, false, "the poll had the page, so the hook does not wake");
+    } finally {
+      controller.abort();
+    }
+  });
+});
+
+test("a newer wait of the same session replaces the older one, and an older one is refused", async () => {
+  await withServer(async ({ base, pages }) => {
+    await open(base, pages.a, "sess-a");
+    const older = wait(base, { session_id: "sess-a", started_at: "1000" });
+    await tick();
+    const newer = wait(base, { session_id: "sess-a", started_at: "2000" });
+    assert.deepEqual(await older.done, { status: "superseded" });
+    const stale = await wait(base, { session_id: "sess-a", started_at: "1500" }).done;
+    assert.deepEqual(stale, { status: "superseded" });
+    await tick();
+    assert.equal(newer.settled, false, "the newest wait keeps waiting");
+  });
+});
+
+test("the prompt hook's release ends the session's wait and keeps an older one out", async () => {
+  await withServer(async ({ base, pages }) => {
+    await open(base, pages.a, "sess-a");
+    const waiting = wait(base, { session_id: "sess-a", started_at: "1000" });
+    await tick();
+    const release = (body) =>
+      fetch(`${base}/api/agent-wait/release`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }).then((res) => res.json());
+    assert.deepEqual(await release({ session_id: "sess-a", before: 1500 }), { status: "released" });
+    assert.deepEqual(await waiting.done, { status: "released" });
+    assert.deepEqual(await wait(base, { session_id: "sess-a", started_at: "1200" }).done, { status: "superseded" });
+    const later = wait(base, { session_id: "sess-a", started_at: "2000" });
+    await tick();
+    assert.equal(later.settled, false, "a wait started after the release is let in");
+    assert.deepEqual(await release({ session_id: "sess-b", before: 3000 }), { status: "none" });
+  });
+});
+
+test("agent-wait ends when the agent session ends or has no open page left", async () => {
+  await withServer(async ({ base, pages }) => {
+    const a = await open(base, pages.a, "sess-a");
+    const waiting = wait(base, { session_id: "sess-a" });
+    await tick();
+    const closed = await fetch(`${base}/api/agent-session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ session_id: "sess-a", state: "closed" }),
+    });
+    assert.equal(closed.status, 200);
+    assert.deepEqual(await waiting.done, { status: "closed" });
+
+    assert.deepEqual(await wait(base, { session_id: "sess-none" }).done, { status: "idle" });
+
+    // A resumed session keeps its id, and its next wait (a later Stop) is let in.
+    await tick(5);
+    const before = wait(base, { session_id: "sess-a" });
+    await tick();
+    await fetch(`${base}/api/${a.key}/end`, { method: "POST", headers: { origin: base } });
+    assert.deepEqual(await before.done, { status: "idle" });
+  });
+});
+
+test("a page whose batch is unacked wakes nobody until the ack, then its fresh feedback does", async () => {
+  await withServer(async ({ base, pages }) => {
+    const a = await open(base, pages.a, "sess-a");
+    await sendPrompt(base, a.key, "first");
+    const query = new URLSearchParams({ file: pages.a, timeoutMs: "0", ack: "1", session_id: "sess-a" });
+    const taken = await fetch(`${base}/api/poll?${query}`).then((res) => res.json());
+    await sendPrompt(base, a.key, "second");
+    const waiting = wait(base, { session_id: "sess-a" });
+    await tick();
+    assert.equal(waiting.settled, false, "the first batch is still with its taker");
+    await fetch(`${base}/api/${a.key}/ack`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ delivery_id: taken.delivery_id }),
+    });
+    const answer = await waiting.done;
+    assert.equal(answer.status, "feedback");
+    assert.equal(answer.pages[0].prompts, 1);
+  });
+});
+
+test("prompts_only leaves a page with only artifact failures to the active session", async () => {
+  await withServer(async ({ base, pages, stateFile }) => {
+    const a = await open(base, pages.a, "sess-a");
+    await recordFailure(stateFile, a.key);
+    const plain = await wait(base, { session_id: "sess-a" }).done;
+    assert.equal(plain.status, "feedback");
+    assert.deepEqual([plain.pages[0].prompts, plain.pages[0].failures], [0, 1]);
+    const waiting = wait(base, { session_id: "sess-a", prompts_only: "1" });
+    await tick();
+    assert.equal(waiting.settled, false);
+    await sendPrompt(base, a.key, "now a person wrote");
+    assert.equal((await waiting.done).status, "feedback");
+  });
+});
+
+test("agent-wait refuses a foreign origin, a missing session and another installation", async () => {
+  await withServer(async ({ base }) => {
+    const foreign = await fetch(`${base}/api/agent-wait?session_id=sess-a&timeoutMs=0`, {
+      headers: { origin: "http://evil.example" },
+    });
+    assert.equal(foreign.status, 403);
+    const missing = await fetch(`${base}/api/agent-wait?timeoutMs=0`);
+    assert.equal(missing.status, 400);
+    const other = await fetch(`${base}/api/agent-wait?session_id=sess-a&timeoutMs=0&state_id=not-this-one`);
+    assert.equal(other.status, 409);
+  });
+});
+
+test("a waiting agent-wait keeps an idle server up, and dropping it lets the server stop", async () => {
+  await withServer(
+    async ({ base, pages, server }) => {
+      await open(base, pages.a, "sess-a");
+      const controller = new AbortController();
+      const waiting = fetch(`${base}/api/agent-wait?session_id=sess-a`, { signal: controller.signal }).catch(
+        () => null,
+      );
+      await tick(400);
+      const stillUp = await fetch(`${base}/health`).then(
+        (res) => res.ok,
+        () => false,
+      );
+      assert.equal(stillUp, true, "the server stayed up while the hook waited");
+      controller.abort();
+      await waiting;
+      const stopped = await Promise.race([server.done.then(() => true), tick(3000).then(() => false)]);
+      assert.equal(stopped, true, "the idle timer ran once the wait was gone");
+    },
+    { idleTimeoutMs: 200 },
+  );
+});
+
+test("hook takes over HTTP: fresh=1 skips an unacked batch, in_flight_ms skips a young one", async () => {
+  await withServer(async ({ base, pages }) => {
+    const a = await open(base, pages.a, "sess-a");
+    await sendPrompt(base, a.key, "taken");
+    const take = (extra) =>
+      fetch(
+        `${base}/api/poll?${new URLSearchParams({ file: pages.a, timeoutMs: "0", ack: "1", session_id: "sess-a", ...extra })}`,
+      ).then((res) => res.json());
+    const first = await take({});
+    assert.equal(first.status, "feedback");
+    await sendPrompt(base, a.key, "fresh");
+    assert.equal((await take({ fresh: "1" })).status, "waiting");
+    assert.equal((await take({ in_flight_ms: "60000" })).status, "waiting");
+    const again = await take({});
+    assert.equal(again.delivery_id, first.delivery_id, "a plain take still redelivers");
+  });
+});
+
+// ---- what the agent is told ----
+
+test("with the wake hook, open, poll and reply tell the agent to finish its turn instead of polling", () => {
+  const file = path.join(tmpdir(), "report.html");
+  const loopback = "http://127.0.0.1:4388/session/x";
+  const opened = createOpenOutput({ file, url: loopback, status: "opened", wakeHook: true });
+  assert.ok(opened.next_step.includes(POLL_WAKE_PATH_RULES[0]), "the rule text itself");
+  assert.match(opened.next_step, /finish your turn/i);
+  assert.match(opened.next_step, /folio-axi reply/);
+  assert.doesNotMatch(opened.next_step, /Now you must run `folio-axi poll|Once the poll is running/);
+  const plain = createOpenOutput({ file, url: loopback, status: "opened" });
+  assert.match(plain.next_step, /Now you must run `folio-axi poll/);
+
+  // A link the user must be given still is, without waiting for a poll that is not coming.
+  const remote = createOpenOutput({ file, url: "http://192.168.1.5:4388/session/x", status: "opened", wakeHook: true });
+  assert.match(remote.next_step, /Include the review link http:\/\/192\.168\.1\.5:4388\/session\/x/);
+  const noBrowser = createOpenOutput({ file, url: loopback, status: "ready", wakeHook: true });
+  assert.match(noBrowser.next_step, /give the user the review link/);
+  assert.doesNotMatch(noBrowser.next_step, /once the poll is running/i);
+
+  const feedback = { status: "feedback", prompts: [{ prompt: "x", tag: "message" }], dom_snapshot: "" };
+  const polled = createPollOutput({ file, response: feedback, wakeHook: true });
+  assert.match(polled.next_step, /folio-axi reply/);
+  assert.match(polled.next_step, /finish your turn/i);
+  assert.doesNotMatch(polled.next_step, /--agent-reply "<message for the user>"` without --timeout-ms/);
+  assert.match(createPollOutput({ file, response: feedback }).next_step, /keep polling/);
+
+  assert.match(createReplyOutput(file, {}, { wakeHook: true }).next_step, /Finish your turn/);
+  assert.match(createReplyOutput(file, {}).next_step, /Run `folio-axi poll/);
+
+  const home = createHomeOutput({ bin: "folio-axi", sessions: [], compact: true, wakeHook: true });
+  const next = home.help.find((item) => item.includes("`folio-axi poll <html-file>`"));
+  assert.match(next, /^Then finish your turn/);
+  for (const rule of POLL_WAKE_PATH_RULES.slice(0, 3)) assert.ok(next.includes(rule));
+});
+
+test("wakeHookCovers needs a session id, the installed hook and the switch on", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "folio-wake-covers-"));
+  try {
+    const env = (extra = {}) => ({ CLAUDE_CONFIG_DIR: dir, FOLIO_SESSION_ID: "sess-a", ...extra });
+    assert.equal(wakeHookCovers(env()), false, "no settings file");
+    await writeFile(path.join(dir, "settings.json"), JSON.stringify({ hooks: { Stop: [folioHookEntries().Stop] } }));
+    assert.equal(wakeHookCovers(env()), true);
+    assert.equal(wakeHookCovers(env({ FOLIO_SESSION_ID: "" })), false, "a page opened here has no owner");
+    assert.equal(wakeHookCovers(env({ FOLIO_AXI_WAKE_HOOK: "0" })), false);
+    const stopOnly = { hooks: { Stop: [{ hooks: [folioHookEntries().Stop.hooks[0]] }] } };
+    await writeFile(path.join(dir, "settings.json"), JSON.stringify(stopOnly));
+    assert.equal(wakeHookCovers(env()), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ---- the hook process: `folio-axi hook wake` against a real server ----
+
+const CLI = fileURLToPath(new URL("../bin/folio-axi.js", import.meta.url));
+
+async function withLiveServer(fn) {
+  const dir = await mkdtemp(path.join(tmpdir(), "folio-wake-live-"));
+  const stateDir = path.join(dir, "state");
+  const configDir = path.join(dir, "claude");
+  await mkdir(stateDir);
+  await mkdir(configDir);
+  const page = path.join(dir, "page.html");
+  await writeFile(page, "<!doctype html><title>wake</title><p>wake</p>");
+  const stateFile = path.join(stateDir, "state.json");
+  const server = await serve({
+    port: 0,
+    stateFile,
+    version: VERSION,
+    env: {},
+    detectTailscale: null,
+    hosts: ["127.0.0.1"],
+    log: () => {},
+    idleTimeoutMs: null,
+  });
+  const base = `http://127.0.0.1:${server.port}`;
+  const env = (extra = {}) => ({
+    ...process.env,
+    CLAUDE_CONFIG_DIR: configDir,
+    FOLIO_AXI_STATE_DIR: stateDir,
+    FOLIO_AXI_PORT: String(server.port),
+    FOLIO_AXI_HOST: "127.0.0.1",
+    FOLIO_AXI_NO_OPEN: "1",
+    FOLIO_AXI_WAKE_HOOK: "",
+    FOLIO_SESSION_ID: "",
+    CLAUDE_SESSION_ID: "",
+    CLAUDE_CODE_SESSION_ID: "",
+    ...extra,
+  });
+  const children = [];
+  const hook = (event, input, { extraEnv = {}, closeStderr = false } = {}) => {
+    const child = spawn(process.execPath, [CLI, "hook", event], {
+      cwd: dir,
+      env: env(extraEnv),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    children.push(child);
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    if (closeStderr) child.stderr.destroy();
+    else child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.stdin.end(JSON.stringify({ hook_event_name: "Stop", cwd: dir, ...input }));
+    const exited = new Promise((resolve) => {
+      child.on("close", (code) => resolve({ code, stdout, stderr }));
+    });
+    return { child, exited };
+  };
+  const waits = async (count) => {
+    for (let i = 0; i < 200; i++) {
+      const health = await fetch(`${base}/health`).then((res) => res.json());
+      if (health.agent_waits === count) return;
+      await tick(25);
+    }
+    assert.fail(`agent_waits never reached ${count}`);
+  };
+  try {
+    await fn({ dir, page, stateFile, base, hook, waits });
+  } finally {
+    for (const child of children) if (child.exitCode === null) child.kill();
+    await server.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 10 });
+  }
+}
+
+test(
+  "the wake hook waits while idle, exits 2 with the prompt sent from the page, and acks it",
+  { timeout: 60_000 },
+  async () => {
+    await withLiveServer(async ({ page, stateFile, base, hook, waits }) => {
+      const { key } = await open(base, page, "sess-w");
+      const waking = hook("wake", { session_id: "sess-w" });
+      await waits(1);
+      await sendPrompt(base, key, "make the header blue");
+      const result = await waking.exited;
+      assert.equal(result.code, 2, result.stderr);
+      assert.equal(result.stdout, "", "the wake hook writes only to stderr");
+      assert.match(result.stderr, /make the header blue/);
+      assert.match(result.stderr, /folio-axi reply/);
+      const session = await new SessionStore(stateFile).findByKey(key);
+      assert.equal(session.unacked_delivery, undefined, "acked once Claude Code had it");
+      assert.deepEqual(session.prompts, []);
+      assert.ok(
+        session.chat.every((entry) => entry.role !== "user" || entry.delivered_at),
+        "the note reads Seen",
+      );
+    });
+  },
+);
+
+test(
+  "the wake hook leaves at once when switched off or when the session owns no open page",
+  { timeout: 60_000 },
+  async () => {
+    await withLiveServer(async ({ page, base, hook }) => {
+      await open(base, page, "sess-w");
+      const off = await hook("wake", { session_id: "sess-w" }, { extraEnv: { FOLIO_AXI_WAKE_HOOK: "0" } }).exited;
+      assert.deepEqual([off.code, off.stdout, off.stderr], [0, "", ""]);
+      const stranger = await hook("wake", { session_id: "sess-nobody" }).exited;
+      assert.deepEqual([stranger.code, stranger.stderr], [0, ""]);
+    });
+  },
+);
+
+test("SessionEnd and a new turn's UserPromptSubmit both end a waiting wake hook", { timeout: 60_000 }, async () => {
+  await withLiveServer(async ({ page, base, hook, waits }) => {
+    await open(base, page, "sess-w");
+    const first = hook("wake", { session_id: "sess-w" });
+    await waits(1);
+    const submitted = await hook("prompt-submit", { session_id: "sess-w", hook_event_name: "UserPromptSubmit" }).exited;
+    assert.equal(submitted.code, 0);
+    assert.deepEqual([(await first.exited).code, (await first.exited).stderr], [0, ""]);
+
+    await tick(5);
+    const second = hook("wake", { session_id: "sess-w" });
+    await waits(1);
+    await hook("session-end", { session_id: "sess-w", hook_event_name: "SessionEnd", reason: "other" }).exited;
+    assert.deepEqual([(await second.exited).code, (await second.exited).stderr], [0, ""]);
+  });
+});
+
+test(
+  "a wake hook whose Claude Code is gone leaves the batch unacked for the next taker",
+  { timeout: 60_000 },
+  async () => {
+    await withLiveServer(async ({ page, stateFile, base, hook, waits }) => {
+      const { key } = await open(base, page, "sess-w");
+      const orphan = hook("wake", { session_id: "sess-w" }, { closeStderr: true });
+      await waits(1);
+      await sendPrompt(base, key, "nobody reads this pipe");
+      const result = await orphan.exited;
+      assert.equal(result.code, 0, "no wake without a reader");
+      const session = await new SessionStore(stateFile).findByKey(key);
+      assert.equal(session.unacked_delivery.prompts[0].prompt, "nobody reads this pipe");
+      // The session's next poll gets the batch: it was taken, never lost.
+      const query = new URLSearchParams({ file: page, timeoutMs: "0", ack: "1", session_id: "sess-w" });
+      const redelivered = await fetch(`${base}/api/poll?${query}`).then((res) => res.json());
+      assert.equal(redelivered.prompts[0].prompt, "nobody reads this pipe");
+    });
+  },
+);

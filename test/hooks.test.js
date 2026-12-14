@@ -14,9 +14,14 @@ import {
   folioHookEntries,
   formatHookFeedback,
   HOOK_CONTEXT_LIMIT,
+  installedFolioHooks,
   isInsideDirectory,
   MAX_CONSECUTIVE_STOP_BLOCKS,
   runHookEvent,
+  runWakeHook,
+  WAKE_DEADLINE_MARGIN_MS,
+  WAKE_HOOK_TIMEOUT_SECONDS,
+  wakeHookInstalled,
 } from "../src/hooks.js";
 import { NO_SYMLINKS } from "./helpers/symlinks.js";
 
@@ -588,6 +593,312 @@ test("SessionStart names a page whose owning session has closed", () => {
   const context = createSessionStartContext({ sessions, cwd, sessionId: "s1" });
   assert.match(context, /owner: closed session/);
   assert.match(context, /--takeover/);
+});
+
+// ---- A1: the wake hook (`folio-axi hook wake`, asyncRewake on Stop) ----
+
+test("hook setup installs the wake hook beside the Stop hook, in the background and with a long timeout", () => {
+  const stop = folioHookEntries().Stop.hooks;
+  assert.deepEqual(stop[0], { type: "command", command: "folio-axi hook stop", timeout: 30 });
+  assert.deepEqual(stop[1], {
+    type: "command",
+    command: "folio-axi hook wake",
+    asyncRewake: true,
+    timeout: WAKE_HOOK_TIMEOUT_SECONDS,
+  });
+  assert.ok(WAKE_HOOK_TIMEOUT_SECONDS * 1000 > WAKE_DEADLINE_MARGIN_MS);
+  // An older install (Stop hook only) and a stale wake hook are both replaced by the current group.
+  const stale = { hooks: [{ type: "command", command: "old/path/folio-axi hook wake", asyncRewake: true }] };
+  const [updated] = computeClaudeHookUpdate({ hooks: { Stop: [stale] } });
+  assert.deepEqual(updated.hooks.Stop, [folioHookEntries().Stop]);
+  const nodeForm = 'node "D:/code/folio-axi/bin/folio-axi.js"';
+  const installed = installedFolioHooks({ hooks: { Stop: [folioHookEntries(nodeForm).Stop] } });
+  assert.deepEqual(
+    installed.filter((hook) => hook.event === "Stop"),
+    [
+      { event: "Stop", name: "stop", command: `${nodeForm} hook stop`, entry: "D:/code/folio-axi/bin/folio-axi.js" },
+      { event: "Stop", name: "wake", command: `${nodeForm} hook wake`, entry: "D:/code/folio-axi/bin/folio-axi.js" },
+    ],
+  );
+  assert.equal(wakeHookInstalled({ hooks: { Stop: [folioHookEntries().Stop] } }), true);
+  assert.equal(
+    wakeHookInstalled({ hooks: { Stop: [{ hooks: [{ type: "command", command: "folio-axi hook stop" }] }] } }),
+    false,
+  );
+  assert.equal(wakeHookInstalled(null), false);
+});
+
+/**
+ * Runs the wake hook against scripted answers. `waits` are the answers of successive waits (an
+ * Error is a connection failure), `takes` maps a file to the answers of successive takes.
+ */
+/**
+ * @param {string} dir
+ * @param {{ sessions?: any[] | (() => any[]), waits?: any[], takes?: Record<string, any[]>, env?: Record<string, string>, lifetimeMs?: number }} [options]
+ */
+async function wake(
+  dir,
+  { sessions = [ownedPage("a")], waits = [], takes = {}, env = {}, lifetimeMs = WAKE_DEADLINE_MARGIN_MS + 60_000 } = {},
+) {
+  const calls = { waits: /** @type {any[]} */ ([]), takes: /** @type {string[]} */ ([]), ensured: 0, slept: 0 };
+  const result = await runWakeHook({
+    input: { session_id: "s1", cwd },
+    env,
+    stateDirectory: dir,
+    readSessions: async () => (typeof sessions === "function" ? sessions() : sessions),
+    waitForFeedback: async (sessionId, options) => {
+      calls.waits.push({ sessionId, ...options });
+      const next = waits.shift() ?? { status: "superseded" };
+      if (next instanceof Error) throw next;
+      return next;
+    },
+    takeFresh: async (file, sessionId) => {
+      assert.equal(sessionId, "s1");
+      calls.takes.push(file);
+      const queue = takes[file] || [];
+      const next = queue.shift() ?? { status: "waiting" };
+      if (next instanceof Error) throw next;
+      return next;
+    },
+    ensureServer: async () => {
+      calls.ensured += 1;
+    },
+    sleep: async () => {
+      calls.slept += 1;
+    },
+    lifetimeMs,
+  });
+  return { ...result, calls };
+}
+
+const fileOf = (name) => ownedPage(name).file;
+const feedbackFor = (name, extra = {}) => ({
+  status: "feedback",
+  pages: [{ key: name, file: fileOf(name), prompts: 1, failures: 0, ...extra }],
+});
+const batch = (prompt, extra = {}) => ({
+  status: "feedback",
+  delivery_id: `d-${prompt}`,
+  prompts: prompt ? [{ prompt, tag: "message" }] : [],
+  dom_snapshot: "",
+  ...extra,
+});
+
+test("the wake hook stays out of the way when it is off, has no session, or the session owns no open page", async () => {
+  await withStateDir(async (dir) => {
+    for (const env of [
+      { FOLIO_AXI_WAKE_HOOK: "0" },
+      { FOLIO_AXI_WAKE_HOOK: "off" },
+      { FOLIO_AXI_WAKE_HOOK: "false" },
+    ]) {
+      const off = await wake(dir, { env, waits: [feedbackFor("a")] });
+      assert.equal(off.exitCode, 0);
+      assert.equal(off.calls.waits.length, 0, "a switched-off hook never waits");
+    }
+    const noPages = await wake(dir, {
+      sessions: [ownedPage("a", { status: "ended" }), ownedPage("b", { owner_session_id: "other" })],
+      waits: [feedbackFor("a")],
+    });
+    assert.deepEqual([noPages.exitCode, noPages.calls.waits.length], [0, 0]);
+    const anonymous = await runWakeHook({
+      input: { cwd },
+      env: {},
+      stateDirectory: dir,
+      readSessions: async () => [ownedPage("a")],
+      waitForFeedback: async () => assert.fail("no session to wake"),
+      takeFresh: async () => assert.fail("no session to wake"),
+    });
+    assert.equal(anonymous.exitCode, 0);
+  });
+});
+
+test("the wake hook takes fresh feedback, hands it over with exit 2 and acks only what fit", async () => {
+  await withStateDir(async (dir) => {
+    const result = await wake(dir, {
+      waits: [feedbackFor("a")],
+      takes: { [fileOf("a")]: [batch("make the header blue")] },
+    });
+    assert.equal(result.exitCode, 2);
+    assert.match(result.text, /make the header blue/);
+    assert.ok(result.text.includes(fileOf("a")));
+    // The answer goes on the page with `reply`, and the next message wakes the session again.
+    assert.match(result.text, /folio-axi reply/);
+    assert.match(result.text, /finish your turn/i);
+    assert.doesNotMatch(result.text, /run_in_background/);
+    assert.deepEqual(result.acks, [{ key: "a", deliveryId: "d-make the header blue" }]);
+    assert.equal(result.calls.waits[0].sessionId, "s1");
+    assert.equal(result.calls.waits[0].promptsOnly, false);
+  });
+});
+
+test("the wake hook waits again when someone else took the feedback first, with the same start", async () => {
+  await withStateDir(async (dir) => {
+    const result = await wake(dir, {
+      waits: [feedbackFor("a"), { status: "timeout" }, feedbackFor("a")],
+      takes: { [fileOf("a")]: [{ status: "waiting" }, batch("second")] },
+    });
+    assert.equal(result.exitCode, 2);
+    assert.match(result.text, /second/);
+    assert.equal(result.calls.waits.length, 3);
+    assert.equal(new Set(result.calls.waits.map((call) => call.startedAt)).size, 1, "one hook, one start time");
+  });
+});
+
+test("a take refused by the page (another owner, a poll holding it) is skipped", async () => {
+  await withStateDir(async (dir) => {
+    const result = await wake(dir, {
+      waits: [{ status: "feedback", pages: [...feedbackFor("a").pages, ...feedbackFor("b").pages] }],
+      takes: { [fileOf("a")]: [new Error("NOT_OWNER")], [fileOf("b")]: [batch("from b")] },
+    });
+    assert.equal(result.exitCode, 2);
+    assert.match(result.text, /from b/);
+    assert.deepEqual(
+      result.acks.map((ack) => ack.key),
+      ["b"],
+    );
+  });
+});
+
+test("the wake hook exits 0 when replaced, released, closed, idle, or the server cannot host it", async () => {
+  await withStateDir(async (dir) => {
+    for (const status of ["superseded", "released", "closed", "idle", "foreign"]) {
+      const result = await wake(dir, { waits: [{ status }] });
+      assert.deepEqual([status, result.exitCode, result.acks], [status, 0, []]);
+    }
+    // A server too old for agent-wait is replaced once (ensureServer), then the hook gives up.
+    const old = await wake(dir, { waits: [{ status: "unsupported" }, { status: "unsupported" }] });
+    assert.deepEqual([old.exitCode, old.calls.ensured, old.calls.waits.length], [0, 1, 2]);
+  });
+});
+
+test("the wake hook stops waiting before Claude Code's timeout would kill it", async () => {
+  await withStateDir(async (dir) => {
+    const result = await wake(dir, {
+      waits: Array.from({ length: 50 }, () => ({ status: "timeout" })),
+      lifetimeMs: WAKE_DEADLINE_MARGIN_MS + 5,
+    });
+    assert.equal(result.exitCode, 0);
+    assert.ok(result.calls.waits.length >= 1);
+    for (const call of result.calls.waits) assert.ok(call.timeoutMs <= 5, `waited ${call.timeoutMs} ms`);
+  });
+});
+
+test("wakes with no human prompt are capped: after two, the hook waits for a prompt", async () => {
+  await withStateDir(async (dir) => {
+    const failureOnly = () =>
+      wake(dir, {
+        waits: [feedbackFor("a", { prompts: 0, failures: 1 })],
+        takes: { [fileOf("a")]: [batch("", { artifact_failures: [{ kind: "fatal", detail: "x" }] })] },
+      });
+    assert.equal((await failureOnly()).exitCode, 2);
+    const second = await failureOnly();
+    assert.equal(second.exitCode, 2);
+    assert.equal(second.calls.waits[0].promptsOnly, false);
+    const third = await failureOnly();
+    assert.equal(third.calls.waits[0].promptsOnly, true, "a third automatic wake waits for a person");
+    // A wake that carries a prompt resets the count.
+    const prompted = await wake(dir, {
+      waits: [feedbackFor("a")],
+      takes: { [fileOf("a")]: [batch("a person wrote")] },
+    });
+    assert.equal(prompted.calls.waits[0].promptsOnly, true);
+    assert.equal(prompted.exitCode, 2);
+    assert.equal((await failureOnly()).calls.waits[0].promptsOnly, false);
+  });
+});
+
+test("the wake hook does not wake when it cannot record the wake, and leaves the batch unacked", async () => {
+  await withStateDir(async (dir) => {
+    const blocked = path.join(dir, "not-a-directory");
+    await writeFile(blocked, "x");
+    const result = await wake(blocked, { waits: [feedbackFor("a")], takes: { [fileOf("a")]: [batch("kept")] } });
+    assert.deepEqual([result.exitCode, result.acks], [0, []]);
+  });
+});
+
+test("a lost server is waited for, then restarted, and the hook gives up after a bounded number of tries", async () => {
+  await withStateDir(async (dir) => {
+    const down = () => new Error("ECONNREFUSED");
+    const recovered = await wake(dir, {
+      waits: [down(), down(), down(), down(), down(), feedbackFor("a")],
+      takes: { [fileOf("a")]: [batch("after the restart")] },
+    });
+    assert.equal(recovered.exitCode, 2);
+    assert.ok(recovered.calls.ensured >= 1, "a server that stays away is started again");
+    assert.equal(recovered.calls.slept, 5);
+
+    const gone = await wake(dir, { waits: Array.from({ length: 40 }, down) });
+    assert.equal(gone.exitCode, 0);
+    assert.ok(gone.calls.waits.length < 40, `gave up after ${gone.calls.waits.length} tries`);
+
+    // While the server is away the pages may all end: then there is nothing left to wait for.
+    let reads = 0;
+    const ended = await wake(dir, {
+      sessions: () => (reads++ === 0 ? [ownedPage("a")] : [ownedPage("a", { status: "ended" })]),
+      waits: [down(), down(), feedbackFor("a")],
+    });
+    assert.deepEqual([ended.exitCode, ended.calls.waits.length], [0, 1]);
+  });
+});
+
+test("UserPromptSubmit releases the session's wake hook while the session is busy", async () => {
+  await withStateDir(async (dir) => {
+    const released = [];
+    const submit = (sessions) =>
+      runHookEvent("prompt-submit", {
+        input: reminderInput,
+        env: {},
+        stateDirectory: dir,
+        readSessions: async () => sessions,
+        pollOnce: async () => assert.fail("nothing is pending"),
+        releaseWait: async (sessionId) => {
+          released.push(sessionId);
+        },
+      });
+    assert.equal((await submit([ownedPage("a")])).output, "");
+    assert.deepEqual(released, ["s1"]);
+    await submit([ownedPage("b", { owner_session_id: "other" }), ownedPage("c", { status: "ended" })]);
+    assert.deepEqual(released, ["s1"], "a session with no open page has no wake hook waiting");
+    const failing = await runHookEvent("prompt-submit", {
+      input: reminderInput,
+      env: {},
+      stateDirectory: dir,
+      readSessions: async () => [ownedPage("a")],
+      pollOnce: async () => assert.fail("nothing is pending"),
+      releaseWait: async () => {
+        throw new Error("server is down");
+      },
+    });
+    assert.deepEqual(failing, { output: "", acks: [] });
+  });
+});
+
+test("with the wake hook on, Stop asks for no poll and hook feedback says to finish the turn", async () => {
+  await withStateDir(async (dir) => {
+    const quiet = await runHookEvent("stop", {
+      input: reminderInput,
+      env: {},
+      stateDirectory: dir,
+      readSessions: async () => [ownedPage("a")],
+      pollOnce: async () => assert.fail("nothing is pending"),
+      listeningKeys: async () => new Set(),
+      wakeHookActive: async () => true,
+    });
+    assert.equal(quiet.output, "", "the wake hook covers the idle session");
+
+    const delivered = await runHookEvent("prompt-submit", {
+      input: reminderInput,
+      env: {},
+      stateDirectory: dir,
+      readSessions: async () => [ownedPage("a", { prompts: [{ prompt: "p" }] })],
+      pollOnce: async () => batch("while busy"),
+      wakeHookActive: async () => true,
+    });
+    const context = JSON.parse(delivered.output).hookSpecificOutput.additionalContext;
+    assert.match(context, /while busy/);
+    assert.match(context, /finish your turn/i);
+    assert.doesNotMatch(context, /run_in_background|tracked background task/);
+  });
 });
 
 test("hook setup installs and recognizes the SessionEnd hook", () => {
