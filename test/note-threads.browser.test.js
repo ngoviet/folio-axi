@@ -241,6 +241,7 @@ test(
         wait(2000);
         const after = evaluate(REPLY_STATE);
         assert.equal(after.ended, true, JSON.stringify(after));
+        assert.equal(after.hint, "", "no Send & End is left to press again");
         assert.equal(after.input, null, "the ended page takes no more answers");
         assert.match(String(after.unsent), /Keep <Audit> short$/, JSON.stringify(after));
         assert.equal(after.copyShown, true);
@@ -249,4 +250,27 @@ test(
       },
       { answerSecond: false },
     ),
+);
+
+test(
+  "Send & End pressed again over words in a Reply box ends without approving the page",
+  { skip: !runBrowserE2e, timeout: 300_000 },
+  () =>
+    withReview(async ({ folio, chrome, evaluate, wait, artifact }) => {
+      evaluate(OPEN_REPLY);
+      chrome("type", "Keep <Audit> short");
+      const click = `() => { document.getElementById("sendAndEnd").click(); return "ok"; }`;
+      evaluate(click);
+      wait(1000);
+      assert.equal(evaluate(REPLY_STATE).ended, false, "the first click only warns");
+      evaluate(click);
+      wait(2000);
+
+      const after = evaluate(REPLY_STATE);
+      assert.equal(after.ended, true, JSON.stringify(after));
+      assert.match(String(after.unsent), /Keep <Audit> short$/, JSON.stringify(after));
+      const delivered = folio("poll", artifact, "--timeout-ms", "3000");
+      assert.match(delivered, /No further comments\./, delivered);
+      assert.doesNotMatch(delivered, /Review accepted/, delivered);
+    }),
 );
