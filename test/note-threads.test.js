@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -237,6 +237,30 @@ test("a restored batch keeps its note ids and mints none", async () => {
     assert.deepEqual(again.prompts, taken.prompts);
     await store.queuePrompts(key, { prompts: [message("Next")] });
     assert.equal((await store.findByKey(key)).chat.at(-1).note_id, "n3");
+  });
+});
+
+// An older Folio (0.4.0) rewrites a session field by field and drops the counter it does not know.
+// The ids already handed out are still in the transcript and the pending prompts, and they decide.
+test("a page whose note counter was lost never hands out an id it already used", async () => {
+  await withStore(async ({ store, key }) => {
+    const dropCounter = async (change = () => {}) => {
+      const state = JSON.parse(await readFile(store.file, "utf8"));
+      delete state.sessions[key].note_seq;
+      change(state.sessions[key]);
+      await writeFile(store.file, JSON.stringify(state));
+    };
+    await store.queuePrompts(key, { prompts: [heading("Rename"), message("Footer")] });
+    await dropCounter();
+    await store.queuePrompts(key, { prompts: [message("After the old CLI")] });
+    assert.equal((await store.findByKey(key)).chat.at(-1).note_id, "n3");
+
+    // The transcript lost its oldest entries too: the notes still waiting for the agent count.
+    await dropCounter((session) => {
+      session.chat = [];
+    });
+    await store.queuePrompts(key, { prompts: [message("After the trim")] });
+    assert.equal((await store.findByKey(key)).chat.at(-1).note_id, "n4");
   });
 });
 

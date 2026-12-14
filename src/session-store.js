@@ -342,14 +342,16 @@ export class SessionStore {
     // on the prompt the agent receives, and a thread answer is tied to its note's thread here.
     const userMessages = [];
     if (!restoring) {
+      let noteSeq = lastNoteNumber(session);
       for (const prompt of acceptedPrompts) {
         // Only a restore keeps a note id it was handed: the server numbers new notes itself.
         delete prompt.note;
         resolveThreadAnswer(prompt, session.chat);
         const entry = chatEntryForPrompt(prompt, at);
         if (!entry) continue;
-        session.note_seq = normalizeRevision(session.note_seq) + 1;
-        prompt.note = "n" + session.note_seq;
+        noteSeq += 1;
+        session.note_seq = noteSeq;
+        prompt.note = "n" + noteSeq;
         entry.note_id = prompt.note;
         userMessages.push(entry);
       }
@@ -1201,6 +1203,22 @@ function normalizePrompt(prompt) {
   const note = normalizeNoteId(prompt.note);
   if (note) normalized.note = note;
   return { prompt: normalized, malformed };
+}
+
+// Folio: the highest note number this page has handed out. `note_seq` is the counter, but an older
+// Folio rewrites a session without fields it does not know, so the ids already in the transcript and
+// in the prompts waiting for (or held for) the agent count too: an id is never handed out twice.
+function lastNoteNumber(session) {
+  let highest = normalizeRevision(session.note_seq);
+  const consider = (value) => {
+    const id = normalizeNoteId(value);
+    if (id) highest = Math.max(highest, Number(id.slice(1)));
+  };
+  for (const entry of Array.isArray(session.chat) ? session.chat : []) consider(entry?.note_id);
+  for (const prompt of Array.isArray(session.prompts) ? session.prompts : []) consider(prompt?.note);
+  const held = session.unacked_delivery?.prompts;
+  for (const prompt of Array.isArray(held) ? held : []) consider(prompt?.note);
+  return highest;
 }
 
 // Folio: a reviewer's answer inside a thread names the note it answers. Resolved to the thread's
