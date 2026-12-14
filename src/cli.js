@@ -1748,28 +1748,24 @@ async function createDoctorReport() {
   const polled = new Set(
     ours && Array.isArray(health.listeners) ? health.listeners.map((listener) => listener?.key) : [],
   );
-  // Folio A1: a page whose owning session's wake hook waits is listened to, as its review page says.
-  const wakeListened = new Set(ours ? wakeListenerKeys(health) : []);
-  const listening = new Set([...polled, ...wakeListened]);
   const open = sessions.filter(
     (session) =>
       session && typeof session.file === "string" && session.status !== "ended" && isInsideDirectory(session.file, cwd),
   );
   const isMine = (session) => Boolean(sessionId) && session.owner_session_id === sessionId;
+  // Folio A1: only a poll counts. A waiting wake hook is a safety net for a poll that died, and it
+  // stops waiting whenever its session runs a turn, so it never stands in for the poll.
   const unpolled = selectHomeSessions(
-    open.filter((session) => !listening.has(session.key)),
+    open.filter((session) => !polled.has(session.key)),
     { all: true },
   ).shown.sort((a, b) => Number(isMine(b)) - Number(isMine(a)));
-  // A wake hook that is not waiting right now covers nothing: the wake hook is only a safety net,
-  // so this session's own page without a poll is still a problem.
   const mine = unpolled.filter(isMine).length;
   const holding = unpolled.filter((session) => waitingPrompts(session) > 0).length;
   const pages = (count) => `${count} open page${count === 1 ? "" : "s"} in this folder`;
   if (open.length === 0) {
     add("polls", "info", "no open page in this folder");
   } else if (unpolled.length === 0) {
-    const byHook = open.some((session) => wakeListened.has(session.key) && !polled.has(session.key));
-    add("polls", "ok", `${pages(open.length)}, each with a poll${byHook ? " or a wake hook" : ""} waiting`);
+    add("polls", "ok", `${pages(open.length)}, each with a poll waiting`);
   } else if (mine > 0 || holding > 0) {
     add(
       "polls",

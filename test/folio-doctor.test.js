@@ -339,10 +339,10 @@ test(
 );
 
 test(
-  "doctor and the page list count a waiting wake hook as a listener, like the review page does",
+  "doctor asks for a poll on this session's page even while its wake hook waits; the page list names the hook",
   { timeout: 60_000 },
   async () => {
-    const { dir, stateDir, project, page, env } = await setup();
+    const { dir, stateDir, project, page, env, writeHooks, allHooks } = await setup();
     const stateFile = path.join(stateDir, "state.json");
     const server = await serve({
       port: 0,
@@ -357,20 +357,15 @@ test(
     const base = `http://127.0.0.1:${server.port}`;
     const controller = new AbortController();
     try {
-      // A page another Claude Code session opened; that session is idle with its wake hook waiting.
+      await writeHooks(allHooks());
+      // This session opened the page, ended its turn without a background poll, and its wake hook waits.
       await fetch(`${base}/api/sessions`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ file: page, owner_session_id: "sess-other" }),
+        body: JSON.stringify({ file: page, owner_session_id: "sess-doctor" }),
       });
-      const cli = (args) =>
-        runCli(args, { cwd: project, env: env({ FOLIO_AXI_PORT: String(server.port), FOLIO_AXI_WAKE_HOOK: "0" }) });
-
-      const before = await cli(["doctor"]);
-      assert.match(before.stdout, /polls,info,"?1 of 1 open page in this folder without a poll/);
-      assert.match((await cli([])).stdout, /,none\b/);
-
-      const waiting = fetch(`${base}/api/agent-wait?${new URLSearchParams({ session_id: "sess-other" })}`, {
+      const cli = (args) => runCli(args, { cwd: project, env: env({ FOLIO_AXI_PORT: String(server.port) }) });
+      const waiting = fetch(`${base}/api/agent-wait?${new URLSearchParams({ session_id: "sess-doctor" })}`, {
         signal: controller.signal,
       }).catch(() => null);
       for (let i = 0; i < 100; i++) {
@@ -378,8 +373,17 @@ test(
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
 
+      // The wake hook is only a safety net: the page still needs its poll.
       const during = await cli(["doctor"]);
-      assert.match(during.stdout, /polls,ok,"?1 open page in this folder, each with a poll or a wake hook waiting/);
+      assert.equal(during.status, 1, during.stdout || during.stderr);
+      assert.match(
+        during.stdout,
+        /polls,fail,"?1 of 1 open page in this folder without a poll: 1 opened by this session/,
+      );
+      assert.match(during.stdout, /unpolled\[1\]/);
+      assert.match(during.stdout, /folio-axi poll/);
+      assert.doesNotMatch(during.stdout, /each with a poll or a wake hook/);
+      // The page list still says who is there.
       assert.match((await cli([])).stdout, /,wake-hook\b/);
 
       controller.abort();
