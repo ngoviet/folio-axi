@@ -101,7 +101,9 @@ function setupHooksEnv(homeDir, stateDir) {
 }
 
 function assertObservablePollWakePath(text) {
+  // Folio A1: the wake hook is only a safety net, so the background poll stays the wake path.
   assert.match(text, /In Claude Code, run the poll as a tracked background task/i);
+  assert.doesNotMatch(text, /needs no poll|no poll is needed/i);
   assert.match(text, /A poll ends at every delivery/i);
   assert.match(text, /return the feedback directly to the agent/i);
   assert.match(text, /harness-native tracked background-job facility/i);
@@ -2367,6 +2369,8 @@ test("setup hooks previews the Claude Code hooks without writing", async () => {
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /not-installed/);
     assert.match(result.stdout, /bin\/folio-axi\.js\\" hook stop/);
+    // A1: the wake hook is previewed too, as a background (asyncRewake) Stop hook.
+    assert.match(result.stdout, /Stop,"node \\"[^\n]*bin\/folio-axi\.js\\" hook wake",86400,true/);
     assert.equal(existsSync(path.join(homeDir, ".claude", "settings.json")), false);
   } finally {
     await rm(stateDir, { force: true, recursive: true });
@@ -2389,6 +2393,9 @@ test("setup hooks --write merges Folio hooks and keeps the user's other hooks", 
     assert.equal(settings.model, "x");
     assert.deepEqual(settings.hooks.Stop[0], other);
     assert.match(settings.hooks.Stop[1].hooks[0].command, /folio-axi.js" hook stop/);
+    assert.match(settings.hooks.Stop[1].hooks[1].command, /folio-axi.js" hook wake/);
+    assert.equal(settings.hooks.Stop[1].hooks[1].asyncRewake, true);
+    assert.equal(settings.hooks.Stop[1].hooks[1].timeout, 86400);
     assert.match(settings.hooks.SessionStart[0].hooks[0].command, /folio-axi.js" hook session-start/);
     assert.match(settings.hooks.UserPromptSubmit[0].hooks[0].command, /folio-axi.js" hook prompt-submit/);
 

@@ -688,8 +688,19 @@ export class SessionStore {
     });
   }
 
-  /** @returns {Promise<any>} */
-  async takeFeedback(key, { ackable = false } = {}) {
+  /**
+   * Folio: `freshOnly` (the wake hook) never hands out a batch another taker has not acked: it
+   * waits for that ack instead. `inFlightMs` (the other hooks) skips a batch handed out less than
+   * that long ago, whose taker is about to ack it, so two takers never both deliver it.
+   * `wake` (the wake hook) counts its hand-outs on the batch (`wake_handouts`); with
+   * `maxWakeHandouts`, a batch it already handed out that often, never acked, is not handed to it
+   * again, so a batch nobody acks cannot keep waking the session.
+   * @returns {Promise<any>}
+   */
+  async takeFeedback(
+    key,
+    { ackable = false, freshOnly = false, inFlightMs = 0, wake = false, maxWakeHandouts = 0 } = {},
+  ) {
     return this.runExclusive(async () => {
       const state = await this.readState();
       const session = state.sessions[key];
@@ -702,12 +713,22 @@ export class SessionStore {
         // Folio: only a batch an agent actually received is a redelivery. A take whose poll closed
         // before the response was written is marked `unsent` and goes out now as a first delivery.
         const neverSent = unacked.unsent === true;
-        let changed = retainDeliveredAttachments(session, unacked.prompts, Date.now());
+        const handedAt = Date.parse(unacked.handed_at || unacked.at || "");
+        const inFlight = !neverSent && Number.isFinite(handedAt) && Date.now() - handedAt < inFlightMs;
+        if (freshOnly || inFlight) return { status: "waiting" };
+        const wakeHandouts = Number(unacked.wake_handouts) || 0;
+        if (wake && maxWakeHandouts > 0 && !neverSent && wakeHandouts >= maxWakeHandouts) {
+          return { status: "waiting" };
+        }
+        retainDeliveredAttachments(session, unacked.prompts, Date.now());
         if (neverSent) {
           delete unacked.unsent;
-          changed = true;
         }
-        if (changed) await this.writeState(state);
+        if (wake) unacked.wake_handouts = wakeHandouts + 1;
+        // Every hand-out restarts the in-flight window, so the state is always written.
+        unacked.handed_at = new Date().toISOString();
+        recordHandout(session, unacked, unacked.handed_at);
+        await this.writeState(state);
         const pending = (session.prompts || []).length > 0 || (session.artifact_failures || []).length > 0;
         const result = {
           status: "feedback",
@@ -749,15 +770,19 @@ export class SessionStore {
         ...(deliveryId ? { delivery_id: deliveryId } : {}),
       };
       if (deliveryId) {
+        const takenAt = new Date().toISOString();
         session.unacked_delivery = {
           id: deliveryId,
           seq: freshPrompts.length > 0 ? deliverySeq : 0,
-          at: new Date().toISOString(),
+          at: takenAt,
+          handed_at: takenAt,
           prompts,
           artifact_failures: artifactFailures,
           dom_snapshot: domSnapshot,
+          ...(wake ? { wake_handouts: 1 } : {}),
         };
       }
+      recordHandout(session, deliveryId ? session.unacked_delivery : null, new Date().toISOString());
       // Delivery clears pending prompts, so retain the attachment ids for a bounded
       // grace window while the polling agent opens the absolute paths it received.
       const deliveredNow = Date.now();
@@ -787,9 +812,16 @@ export class SessionStore {
   async markDeliveryUnsent(key, deliveryId) {
     return this.runExclusive(async () => {
       const state = await this.readState();
-      const delivery = state.sessions[key]?.unacked_delivery;
+      const session = state.sessions[key];
+      const delivery = session?.unacked_delivery;
       if (!delivery || delivery.id !== deliveryId) return false;
       delivery.unsent = true;
+      // It never reached the agent session, so it does not count as handed to it (Folio A1).
+      if (typeof delivery.prior_handout_at === "string" && delivery.prior_handout_at) {
+        session.last_handout_at = delivery.prior_handout_at;
+      } else {
+        delete session.last_handout_at;
+      }
       await this.writeState(state);
       return true;
     });
@@ -1159,6 +1191,14 @@ function retainDeliveredAttachments(session, prompts, deliveredNow) {
 
 function isUnackedDelivery(value) {
   return Boolean(value && typeof value === "object" && typeof value.id === "string" && Array.isArray(value.prompts));
+}
+
+// Folio A1: when feedback was last handed to the page's agent session (`last_handout_at`). A wake
+// hook's wait started before that goes quiet: the session is running a turn. The batch keeps the
+// value it replaced, so a hand-out whose response was never written can be taken back.
+function recordHandout(session, delivery, at) {
+  if (delivery) delivery.prior_handout_at = typeof session.last_handout_at === "string" ? session.last_handout_at : "";
+  session.last_handout_at = at;
 }
 
 function comparablePath(file) {

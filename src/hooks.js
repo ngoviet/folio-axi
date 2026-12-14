@@ -1,18 +1,24 @@
 // Folio: Claude Code hooks. They tie each review page to the agent session that opened it and
-// make sure feedback the user sent from the page reaches that session. Hooks only run while the
-// session is active; waking an idle session takes a background `folio-axi poll`, so Stop also
-// asks for one:
+// make sure feedback the user sent from the page reaches that session. The synchronous hooks only
+// run while the session is active. A background `folio-axi poll` is what reaches an idle session;
+// the wake hook is the safety net for a poll that died or was never started:
 //
 //   SessionStart      exports FOLIO_SESSION_ID through CLAUDE_ENV_FILE and lists this
 //                     directory's open pages in under HOOK_CONTEXT_LIMIT characters.
-//   Stop              blocks the stop and hands over feedback that is still waiting, or asks
-//                     once for a background poll on an owned page nobody is polling.
-//   UserPromptSubmit  adds waiting feedback to the user's next chat turn.
+//   Stop              blocks the stop and hands over feedback that is still waiting, or asks once
+//                     for a background poll on an owned page nobody polls.
+//   Stop (wake)       `asyncRewake`: runs in the background after each turn, waits on the server
+//                     while the session is idle, and exits 2 with fresh feedback, which wakes it.
+//                     It leaves a page a poll listens on to that poll.
+//   UserPromptSubmit  adds waiting feedback to the user's next chat turn, and releases the wake
+//                     hook while the session is busy (Stop hands over what arrives meanwhile).
 //   SessionEnd        tells the server this session is gone, so its pages say that nobody is
-//                     left to read what is sent. SessionStart takes it back on a resumed session.
+//                     left to read what is sent, and its wake hook stops. SessionStart takes it
+//                     back on a resumed session.
 //
 // Hooks never fail the agent: every error degrades to "no output".
-import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import crypto from "node:crypto";
+import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -24,9 +30,41 @@ export const HOOK_EVENTS = Object.freeze({
   "prompt-submit": "UserPromptSubmit",
   "session-end": "SessionEnd",
 });
+// The background hook beside Stop. It is not in HOOK_EVENTS: it never runs the Stop logic.
+export const WAKE_HOOK = "wake";
+// Every Folio hook `setup hooks` installs, as [argument, Claude Code event].
+export const FOLIO_HOOKS = Object.freeze([
+  ["session-start", "SessionStart"],
+  ["stop", "Stop"],
+  [WAKE_HOOK, "Stop"],
+  ["prompt-submit", "UserPromptSubmit"],
+  ["session-end", "SessionEnd"],
+]);
 export const HOOK_CONTEXT_LIMIT = 1500;
 export const HOOK_FEEDBACK_LIMIT = 9000;
 export const MAX_CONSECUTIVE_STOP_BLOCKS = 3;
+// Claude Code kills a hook at its `timeout`, `asyncRewake` included. The wake hook stops waiting
+// WAKE_DEADLINE_MARGIN_MS before that, so it is never killed between taking feedback and handing
+// it over. A hook killed while it only waits loses nothing: the next Stop starts another.
+export const WAKE_HOOK_TIMEOUT_SECONDS = 24 * 60 * 60;
+export const WAKE_DEADLINE_MARGIN_MS = 60_000;
+// One wait on the server lasts at most this long; between waits the hook re-reads state.json.
+export const WAKE_WAIT_SLICE_MS = 10 * 60 * 1000;
+// Wakes in a row that carried no prompt from a person (only fatal artifact failures, which the
+// page reports by itself). Past this, the hook waits for a person, so a page that keeps failing
+// cannot keep waking the session.
+export const MAX_UNPROMPTED_WAKES = 2;
+// A batch another taker was handed this recently is about to be acked: the synchronous hooks
+// leave it alone instead of handing it over a second time.
+export const HOOK_IN_FLIGHT_MS = 10_000;
+const WAKE_RECONNECT_ATTEMPTS = 10;
+// How long the wake hook waits before trying again after it could not record a wake.
+const WAKE_RECORD_RETRY_MS = 5000;
+// The pause after a wait reported feedback that the hook then did not get, doubling to the cap.
+const WAKE_EMPTY_TAKE_PAUSE_MS = 500;
+const WAKE_EMPTY_TAKE_PAUSE_MAX_MS = 8000;
+// Like a waiting poll: the first failed tries only wait for the server to come back.
+const WAKE_RECONNECT_WAIT_ONLY_ATTEMPTS = 4;
 // A page untouched for longer than this is not worth holding the agent's stop for.
 export const POLL_REMINDER_WINDOW_MS = 24 * 60 * 60 * 1000;
 const POLL_REMINDER_PAGE_LIMIT = 5;
@@ -124,6 +162,7 @@ const SNAPSHOT_TRIMMED = "[snapshot trimmed]";
  * The DOM snapshot is optional context with no size cap of its own (the server drops it too when a
  * send is too large), so it is trimmed to the room left instead of cutting the batch: counting it
  * whole left a big page's batch unacked and handed over again on every Stop and prompt.
+ * The wake hook uses the same footer: it is only a safety net, so the agent still starts its poll.
  * @param {string} file
  * @param {any} response
  * @param {number} budget
@@ -133,14 +172,28 @@ export function formatHookFeedback(file, response, budget = HOOK_FEEDBACK_LIMIT)
   const prompts = Array.isArray(response?.prompts) ? response.prompts : [];
   const failures = Array.isArray(response?.artifact_failures) ? response.artifact_failures : [];
   const snapshot = typeof response?.dom_snapshot === "string" ? response.dom_snapshot : "";
-  const header = `Feedback from the folio-axi review page ${file}:`;
+  // A batch handed out before and never acked (its taker died, or its ack was lost): marked as a
+  // poll marks it, because the agent may already have it.
+  const redelivered = response?.redelivered === true;
+  const header = redelivered
+    ? `Feedback from the folio-axi review page ${file}, delivered before without an ack (redelivered): you may have handled it already.`
+    : `Feedback from the folio-axi review page ${file}:`;
   const footer = response?.session_ended
     ? response.ended_by === "user"
       ? "The user ended this page with this feedback. Answer in the chat; do not reopen the page uninvited."
       : "The page has ended."
     : `Apply it to ${file}, then answer on the page with \`folio-axi reply ${quotedFile} --agent-reply "<message>"\` (add \`--to <note>\` to answer one note in its thread) and keep \`folio-axi poll ${quotedFile}\` running as a tracked background task so the next message wakes this session.`;
   const render = (/** @type {string} */ domSnapshot) =>
-    [header, JSON.stringify({ prompts, artifact_failures: failures, dom_snapshot: domSnapshot }), footer].join("\n");
+    [
+      header,
+      JSON.stringify({
+        ...(redelivered ? { redelivered: true } : {}),
+        prompts,
+        artifact_failures: failures,
+        dom_snapshot: domSnapshot,
+      }),
+      footer,
+    ].join("\n");
   let text = render(snapshot);
   if (text.length > budget && snapshot && render("").length + SNAPSHOT_TRIMMED.length + 2 <= budget) {
     // JSON escaping makes the encoded snapshot longer than its characters, so shrink until it fits.
@@ -246,6 +299,216 @@ async function pollReminder({ sessions, sessionId, stateDirectory, listeningKeys
   });
 }
 
+export function wakeHookEnabled(env = process.env) {
+  return !["0", "off", "false"].includes(String(env.FOLIO_AXI_WAKE_HOOK || "").toLowerCase());
+}
+
+// One record per agent session, so a hook only ever rewrites its own session's count: a shared
+// file rewritten from a stale read erased the counts of other sessions.
+const WAKE_GUARD_DIR = "hook-wake";
+const WAKE_GUARD_TTL_MS = 24 * 60 * 60 * 1000;
+
+function wakeGuardFile(stateDirectory, sessionId) {
+  const name = crypto.createHash("sha256").update(String(sessionId)).digest("hex").slice(0, 32);
+  return path.join(stateDirectory, WAKE_GUARD_DIR, `${name}.json`);
+}
+
+/**
+ * The session's wake record: `unprompted` counts its wakes in a row that carried no prompt from a
+ * person. A record older than a day counts as none.
+ * @returns {Promise<{ unprompted: number, at: number }>}
+ */
+export async function readWakeGuard(stateDirectory, sessionId) {
+  try {
+    const value = JSON.parse(await readFile(wakeGuardFile(stateDirectory, sessionId), "utf8"));
+    const at = Number(value?.at || 0);
+    if (Date.now() - at < WAKE_GUARD_TTL_MS) return { unprompted: Math.max(0, Number(value.unprompted) || 0), at };
+  } catch {
+    // No record yet, or an unreadable one: no wakes counted.
+  }
+  return { unprompted: 0, at: 0 };
+}
+
+/** Writes the record through a temp file; Windows refuses a rename onto a busy file for a moment. */
+export async function writeWakeGuard(stateDirectory, sessionId, guard) {
+  const file = wakeGuardFile(stateDirectory, sessionId);
+  await mkdir(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  await writeFile(temp, `${JSON.stringify({ unprompted: guard.unprompted, at: guard.at })}\n`);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(temp, file);
+      return;
+    } catch (error) {
+      if (["EPERM", "EACCES", "EBUSY"].includes(error?.code) && attempt < 20) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        continue;
+      }
+      await rm(temp, { force: true }).catch(() => {});
+      throw error;
+    }
+  }
+}
+
+// Records of sessions not seen for a day go. Best effort: a record left behind is only a file.
+async function pruneWakeGuards(stateDirectory) {
+  const directory = path.join(stateDirectory, WAKE_GUARD_DIR);
+  try {
+    for (const name of await readdir(directory)) {
+      const file = path.join(directory, name);
+      const info = await stat(file).catch(() => null);
+      if (info && Date.now() - info.mtimeMs > WAKE_GUARD_TTL_MS) await rm(file, { force: true }).catch(() => {});
+    }
+  } catch {
+    // No directory yet.
+  }
+}
+
+// A page the wake hook has something to wait for: open, or ended with feedback still waiting
+// (the last batch of Send & End).
+function wakePages(sessions, sessionId) {
+  return sessions.filter(
+    (session) => session?.owner_session_id === sessionId && (session.status !== "ended" || hasPending(session)),
+  );
+}
+
+/**
+ * Folio A1: `folio-axi hook wake`, installed beside Stop with `asyncRewake`. Claude Code starts it
+ * after every turn and keeps it in the background; exit 2 wakes the idle session with what the
+ * hook wrote to stderr. It waits on the server (`deps.waitForFeedback`, which only reports pages)
+ * and takes with `deps.take`, which never hands out a batch another taker has not acked, so a poll
+ * or another hook never delivers the same batch. The exception is a page the wait reports
+ * `stranded`: its batch was handed out and never acked, and `take(..., { stranded: true })` hands
+ * it over again (redelivered) a bounded number of times. The caller writes `text` to stderr and
+ * acks `acks` only once that write succeeded; an exit 0 wakes nothing.
+ * @param {{
+ *   input: any,
+ *   env?: NodeJS.ProcessEnv,
+ *   stateDirectory: string,
+ *   readSessions: () => Promise<any[]>,
+ *   waitForFeedback: (sessionId: string, options: { startedAt: number, promptsOnly: boolean, timeoutMs: number }) => Promise<any>,
+ *   take: (file: string, sessionId: string, options?: { stranded?: boolean }) => Promise<any>,
+ *   ensureServer?: () => Promise<unknown>,
+ *   sleep?: (ms: number) => Promise<unknown>,
+ *   lifetimeMs?: number,
+ *   log?: (line: string) => void,
+ * }} options
+ * @returns {Promise<{ exitCode: 0 | 2, text: string, acks: { key: string, deliveryId: string }[] }>}
+ */
+export async function runWakeHook({
+  input,
+  env = process.env,
+  stateDirectory,
+  readSessions,
+  waitForFeedback,
+  take,
+  ensureServer = async () => {},
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  lifetimeMs = WAKE_HOOK_TIMEOUT_SECONDS * 1000,
+  log = () => {},
+}) {
+  const none = { exitCode: /** @type {0} */ (0), text: "", acks: [] };
+  if (!wakeHookEnabled(env)) return none;
+  const sessionId = normalizeOwnerSessionId(input?.session_id) || agentSessionId(env);
+  if (!sessionId) return none;
+  // Most turns end with no page open: the hook leaves at once, before any server call.
+  if (wakePages(await readSessions(), sessionId).length === 0) return none;
+  const startedAt = Date.now();
+  const deadline = startedAt + lifetimeMs - WAKE_DEADLINE_MARGIN_MS;
+  let failures = 0;
+  let emptyTakes = 0;
+  let replacedServer = false;
+  const record = (/** @type {number} */ unprompted) =>
+    writeWakeGuard(stateDirectory, sessionId, { unprompted, at: Date.now() }).then(
+      () => true,
+      (error) => {
+        log(`could not record the wake: ${error?.message || error}`);
+        return false;
+      },
+    );
+  while (Date.now() < deadline) {
+    const guard = await readWakeGuard(stateDirectory, sessionId);
+    const promptsOnly = guard.unprompted >= MAX_UNPROMPTED_WAKES;
+    let answer;
+    try {
+      answer = await waitForFeedback(sessionId, {
+        startedAt,
+        promptsOnly,
+        timeoutMs: Math.max(0, Math.min(WAKE_WAIT_SLICE_MS, deadline - Date.now())),
+      });
+      failures = 0;
+    } catch (error) {
+      // The server went away (stopped, replaced, restarting). Like a waiting poll, wait for it,
+      // then start it again, and give up after a bounded number of tries.
+      failures += 1;
+      log(`wait failed (${failures}): ${error?.message || error}`);
+      if (failures > WAKE_RECONNECT_ATTEMPTS) return none;
+      await sleep(Math.min(500 * 2 ** (failures - 1), 8000));
+      if (wakePages(await readSessions(), sessionId).length === 0) return none;
+      if (failures > WAKE_RECONNECT_WAIT_ONLY_ATTEMPTS) await ensureServer().catch(() => {});
+      continue;
+    }
+    const status = answer?.status;
+    log(`wait answered ${status}`);
+    if (status === "timeout") continue;
+    if (status === "unsupported" && !replacedServer) {
+      // A server older than this hook: an up-to-date CLI replaces it once.
+      replacedServer = true;
+      await ensureServer().catch(() => {});
+      continue;
+    }
+    if (status !== "feedback") return none;
+
+    // The wake is recorded before anything is taken, as one without a person's prompt (the count
+    // that is never too low); a prompt in hand lowers it afterwards. A wake that cannot be recorded
+    // takes nothing, so no batch is ever taken and then not handed over: it stays on the page for
+    // a poll or the next hook, and this hook tries again later.
+    if (!(await record(guard.unprompted + 1))) {
+      await sleep(WAKE_RECORD_RETRY_MS);
+      continue;
+    }
+    const blocks = [];
+    const acks = [];
+    let budget = HOOK_FEEDBACK_LIMIT;
+    let prompted = false;
+    for (const page of Array.isArray(answer.pages) ? answer.pages : []) {
+      if (budget < 400 || typeof page?.file !== "string") break;
+      let response;
+      try {
+        response = await take(page.file, sessionId, { stranded: page.stranded === true });
+      } catch (error) {
+        // NOT_OWNER (the page moved to another session) or LISTENER_ACTIVE (a poll has it).
+        log(`take refused for ${page.file}: ${error?.message || error}`);
+        continue;
+      }
+      if (response?.status !== "feedback") continue;
+      const { text, complete } = formatHookFeedback(page.file, response, budget);
+      blocks.push(text);
+      budget -= text.length;
+      if (Array.isArray(response.prompts) && response.prompts.length > 0) prompted = true;
+      if (complete && response.delivery_id) acks.push({ key: page.key, deliveryId: response.delivery_id });
+    }
+    if (blocks.length === 0) {
+      // Someone else (a poll, the Stop hook, a prompt) took it first, or every take failed: no wake
+      // happened, so the count goes back, and the hook keeps waiting. A take that keeps failing
+      // (the page's file is gone, say) would answer at once each time, so the pause grows.
+      await record(guard.unprompted);
+      emptyTakes += 1;
+      await sleep(Math.min(WAKE_EMPTY_TAKE_PAUSE_MS * 2 ** (emptyTakes - 1), WAKE_EMPTY_TAKE_PAUSE_MAX_MS));
+      continue;
+    }
+    // A failed write leaves the count one too high, which only delays an automatic wake.
+    if (prompted) await record(0);
+    await pruneWakeGuards(stateDirectory);
+    return {
+      exitCode: 2,
+      text: `The user sent feedback from a folio-axi review page while this session was idle.\n\n${blocks.join("\n\n")}`,
+      acks,
+    };
+  }
+  return none;
+}
+
 // Hooks never fail the agent, so a report the server did not take is simply dropped.
 async function reportAgentSession(setAgentSession, sessionId, state) {
   try {
@@ -257,7 +520,10 @@ async function reportAgentSession(setAgentSession, sessionId, state) {
 
 /**
  * Runs one hook event. `deps.pollOnce(file, sessionId)` takes feedback through the server with
- * ack mode; `deps.ack(key, deliveryId)` confirms it after the caller wrote the output.
+ * ack mode; the caller acks the returned `acks` after it wrote the output. `releaseWait` ends the
+ * session's wake hook while a turn runs: a prompt's turn, or one a Stop block keeps going (`busy`).
+ * The Stop hook asks for a background poll whether or not the wake hook is installed: Stop does not
+ * run after an interrupt or an API error, so no wake hook starts then, and the poll stays the wake path.
  * @param {string} event
  * @param {{
  *   input: any,
@@ -267,12 +533,13 @@ async function reportAgentSession(setAgentSession, sessionId, state) {
  *   pollOnce: (file: string, sessionId: string) => Promise<any>,
  *   listeningKeys?: () => Promise<Set<string>>,
  *   setAgentSession?: (sessionId: string, state: "closed" | "active") => Promise<unknown>,
+ *   releaseWait?: (sessionId: string, options?: { busy?: boolean }) => Promise<unknown>,
  * }} options
  * @returns {Promise<{ output: string, acks: { key: string, deliveryId: string }[] }>}
  */
 export async function runHookEvent(
   event,
-  { input, env = process.env, stateDirectory, readSessions, pollOnce, listeningKeys, setAgentSession },
+  { input, env = process.env, stateDirectory, readSessions, pollOnce, listeningKeys, setAgentSession, releaseWait },
 ) {
   const none = { output: "", acks: [] };
   const hookEventName = HOOK_EVENTS[event];
@@ -335,6 +602,15 @@ export async function runHookEvent(
     return none;
   }
   const sessions = await readSessions();
+  // A busy session needs no wake hook: this turn's Stop hands over what arrives meanwhile, and the
+  // Stop that ends it starts a new wake hook.
+  if (hookEventName === "UserPromptSubmit" && releaseWait && wakePages(sessions, sessionId).length > 0) {
+    try {
+      await releaseWait(sessionId);
+    } catch {
+      // A wake hook left waiting only delivers sooner; the next Stop replaces it.
+    }
+  }
   const owned = sessions.filter((session) => session?.owner_session_id === sessionId && hasPending(session));
   const counters = hookEventName === "Stop" ? await readStopCounters(stateDirectory) : {};
   if (owned.length === 0) {
@@ -343,7 +619,17 @@ export async function runHookEvent(
       await writeStopCounters(stateDirectory, counters).catch(() => {});
     }
     if (hookEventName !== "Stop") return none;
-    return { output: await pollReminder({ sessions, sessionId, stateDirectory, listeningKeys }), acks: [] };
+    const reminder = await pollReminder({ sessions, sessionId, stateDirectory, listeningKeys });
+    // The block keeps the turn going, and no UserPromptSubmit says so: the wake hook started beside
+    // this Stop must not hand the busy session what arrives meanwhile. The next Stop hands it over.
+    if (reminder && releaseWait) {
+      try {
+        await releaseWait(sessionId, { busy: true });
+      } catch {
+        // The wake hook keeps waiting, as before this release existed.
+      }
+    }
+    return { output: reminder, acks: [] };
   }
   if (hookEventName === "Stop" && Number(counters[sessionId]?.count || 0) >= MAX_CONSECUTIVE_STOP_BLOCKS) {
     // The guard against a stop loop: let the agent stop and leave the feedback for `poll`.
@@ -411,7 +697,18 @@ export function claudeSettingsFile(env = process.env, homeDir = os.homedir()) {
 export function folioHookEntries(command = "folio-axi") {
   return {
     SessionStart: { hooks: [{ type: "command", command: `${command} hook session-start`, timeout: 10 }] },
-    Stop: { hooks: [{ type: "command", command: `${command} hook stop`, timeout: 30 }] },
+    Stop: {
+      hooks: [
+        { type: "command", command: `${command} hook stop`, timeout: 30 },
+        // `asyncRewake` runs it in the background and wakes the idle session when it exits 2.
+        {
+          type: "command",
+          command: `${command} hook ${WAKE_HOOK}`,
+          asyncRewake: true,
+          timeout: WAKE_HOOK_TIMEOUT_SECONDS,
+        },
+      ],
+    },
     UserPromptSubmit: { hooks: [{ type: "command", command: `${command} hook prompt-submit`, timeout: 15 }] },
     SessionEnd: { hooks: [{ type: "command", command: `${command} hook session-end`, timeout: 5 }] },
   };
@@ -424,7 +721,10 @@ function isFolioHook(hook) {
   const match = hook.command
     .trim()
     .match(
-      new RegExp(`^(${token})(?:\\s+(${token}))?\\s+hook\\s+(session-start|stop|prompt-submit|session-end)\\s*$`, "i"),
+      new RegExp(
+        `^(${token})(?:\\s+(${token}))?\\s+hook\\s+(session-start|stop|wake|prompt-submit|session-end)\\s*$`,
+        "i",
+      ),
     );
   if (!match) return false;
   const executable = (value) =>
@@ -448,17 +748,17 @@ function hookEntryPath(command) {
 }
 
 /**
- * Folio: which Folio hook a Claude Code settings object holds for each event, for `folio-axi
- * doctor`. Read-only: `command` is "" when the event has none, `entry` is the script it runs.
- * @returns {{ event: string, command: string, entry: string }[]}
+ * Folio: which Folio hook a Claude Code settings object holds for each of FOLIO_HOOKS, for
+ * `folio-axi doctor`. Read-only: `command` is "" when there is none, `entry` is the script it runs.
+ * @returns {{ event: string, name: string, command: string, entry: string }[]}
  */
 export function installedFolioHooks(settings) {
-  return Object.entries(HOOK_EVENTS).map(([name, event]) => {
+  return FOLIO_HOOKS.map(([name, event]) => {
     const groups = Array.isArray(settings?.hooks?.[event]) ? settings.hooks[event] : [];
     const hook = groups
       .flatMap((group) => (Array.isArray(group?.hooks) ? group.hooks : []))
       .find((candidate) => isFolioHook(candidate) && candidate.command.trim().toLowerCase().endsWith(` ${name}`));
-    return { event, command: hook?.command ?? "", entry: hook ? hookEntryPath(hook.command) : "" };
+    return { event, name, command: hook?.command ?? "", entry: hook ? hookEntryPath(hook.command) : "" };
   });
 }
 
