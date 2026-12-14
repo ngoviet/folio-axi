@@ -138,7 +138,7 @@ export function formatHookFeedback(file, response, budget = HOOK_FEEDBACK_LIMIT)
     ? response.ended_by === "user"
       ? "The user ended this page with this feedback. Answer in the chat; do not reopen the page uninvited."
       : "The page has ended."
-    : `Apply it to ${file}, then answer on the page with \`folio-axi reply ${quotedFile} --agent-reply "<message>"\` and keep \`folio-axi poll ${quotedFile}\` running as a tracked background task so the next message wakes this session.`;
+    : `Apply it to ${file}, then answer on the page with \`folio-axi reply ${quotedFile} --agent-reply "<message>"\` (add \`--to <note>\` to answer one note in its thread) and keep \`folio-axi poll ${quotedFile}\` running as a tracked background task so the next message wakes this session.`;
   const render = (/** @type {string} */ domSnapshot) =>
     [header, JSON.stringify({ prompts, artifact_failures: failures, dom_snapshot: domSnapshot }), footer].join("\n");
   let text = render(snapshot);

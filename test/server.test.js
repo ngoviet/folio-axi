@@ -5988,7 +5988,7 @@ test("a disconnect during event-driven feedback take requeues the batch without 
       const feedback = await next.json();
       assert.equal(feedback.status, "feedback");
       assert.equal(feedback.dom_snapshot, queued.domSnapshot);
-      assert.deepEqual(feedback.prompts, [queued.prompts[0]]);
+      assert.deepEqual(feedback.prompts, [{ note: "n1", ...queued.prompts[0] }]);
       // This delivery reached the agent, so it is the one that counts as Seen.
       assert.deepEqual(
         JSON.parse(await readFile(stateFile, "utf8")).sessions[key].chat.map((entry) => entry.delivered_seq),
@@ -6890,6 +6890,7 @@ test("the prompts route returns the transcript and syncs it live at send time", 
         text: "Rename this",
         prompt_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
         anchor: { kind: "element", label: "<h2>", excerpt: "Phase 1: Inventory", selector: "h2#phase-1" },
+        note_id: "n1",
       },
     ];
     const withoutTimestamps = (chat) => chat.map(({ at: _at, ...entry }) => entry);
@@ -6996,7 +6997,7 @@ test("the live transcript carries rendered html for agent replies and never for 
       chat.map(({ at: _at, ...entry }) => entry),
       [
         { role: "agent", text: "Done.\n\n- one\n- two", html: "<p>Done.</p><ul><li>one</li><li>two</li></ul>" },
-        { role: "user", kind: "message", text: "<b>keep</b>" },
+        { role: "user", kind: "message", text: "<b>keep</b>", note_id: "n1" },
       ],
     );
 

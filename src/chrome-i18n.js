@@ -105,6 +105,11 @@ const VI_EXACT = {
   Save: "Lưu",
   "Edit queued prompt": "Sửa ghi chú đang chờ",
   "Remove queued prompt": "Xoá ghi chú đang chờ",
+  // Note threads
+  Reply: "Trả lời",
+  "Reply to this note": "Trả lời ghi chú này",
+  "Send reply": "Gửi trả lời",
+  "Remove queued reply": "Xoá câu trả lời đang chờ",
   "Image expired": "Ảnh đã hết hạn",
   "Uploading…": "Đang tải lên…",
   Retry: "Thử lại",

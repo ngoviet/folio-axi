@@ -58,8 +58,9 @@ test("queued prompts are returned with DOM snapshot context and then cleared", a
 
     const first = feedbackResult(await store.takeFeedback(session.key));
     assert.equal(first.dom_snapshot, 'uid=1 h1 "Hello"');
+    // The note id (n1) is how the agent answers this one note in its thread.
     assert.deepEqual(first.prompts, [
-      { uid: "1", prompt: "Make this warmer", selector: "h1", tag: "h1", text: "Hello" },
+      { note: "n1", uid: "1", prompt: "Make this warmer", selector: "h1", tag: "h1", text: "Hello" },
     ]);
 
     const second = await store.takeFeedback(session.key);
@@ -94,7 +95,15 @@ test("queued text selection prompts preserve range anchors", async () => {
 
     const result = feedbackResult(await store.takeFeedback(session.key));
     assert.deepEqual(result.prompts, [
-      { uid: "", prompt: "Make this phrase punchier", selector: "p#intro", tag: "text", text: target.text, target },
+      {
+        note: "n1",
+        uid: "",
+        prompt: "Make this phrase punchier",
+        selector: "p#intro",
+        tag: "text",
+        text: target.text,
+        target,
+      },
     ]);
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -2371,14 +2380,16 @@ test("every accepted prompt enters the chat history with its anchor, in batch or
           kind: "annotation",
           text: "Rename this",
           anchor: { kind: "element", label: "<h2>", excerpt: "Phase 1: Inventory", selector: "h2#phase-1" },
+          note_id: "n1",
         },
         {
           role: "user",
           kind: "annotation",
           text: "Say design system",
           anchor: { kind: "text", label: "text", excerpt: "marketing site", selector: "main > p" },
+          note_id: "n2",
         },
-        { role: "user", kind: "message", text: "Keep the table" },
+        { role: "user", kind: "message", text: "Keep the table", note_id: "n3" },
       ],
     );
   });

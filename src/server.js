@@ -55,7 +55,14 @@ import {
   splitExportWarnings,
 } from "./export-bundle.js";
 import { hostRejectedShareWrite, publishedDespiteError, publishToHtmlApp } from "./html-app.js";
-import { serializeChat, serializeChatAckIds, serializeChatSync } from "./chat-messages.js";
+import {
+  findNoteRoot,
+  normalizeNoteId,
+  openDeliveryNotes,
+  serializeChat,
+  serializeChatAckIds,
+  serializeChatSync,
+} from "./chat-messages.js";
 import {
   DraftTooLargeError,
   MAX_DRAFT_PROMPTS,
@@ -1020,9 +1027,9 @@ export async function serve({
     }
   });
 
-  async function publishAgentReply(key, text, { requireOpen = false } = {}) {
-    const session = await store.addAgentReply(key, text, { requireOpen });
-    if (!session || (requireOpen && session.status === "ended")) return session;
+  async function publishAgentReply(key, text, { requireOpen = false, replyTo = "" } = {}) {
+    const session = await store.addAgentReply(key, text, { requireOpen, replyTo });
+    if (!session || session.note_not_found || (requireOpen && session.status === "ended")) return session;
     const lastEntry = session.chat?.at(-1);
     const entry = serializeChat([
       lastEntry?.role === "agent" ? lastEntry : { role: "agent", text, at: session.updated_at },
@@ -1031,9 +1038,30 @@ export async function serve({
     events.emit("chat-sync", key, session);
     events.emit("agent-session", key, false);
     // The reply concludes the delivered-feedback "working" state. Human sends remain available
-    // while working because the server queues them for the next poll.
-    clearFeedbackDelivery(key, activePolls, deliveredFeedback, events);
+    // while working because the server queues them for the next poll. Folio: a reply aimed at one
+    // note concludes it only once no note the agent was handed this round is left unanswered.
+    if (!replyTo || openDeliveryNotes(session.chat, session.closed_delivery_seq).length === 0) {
+      clearFeedbackDelivery(key, activePolls, deliveredFeedback, events);
+    }
     return session;
+  }
+
+  // Folio: `reply_to` in a request body. Absent is "", a malformed value is null (refused with 400).
+  function requestedReplyTo(body) {
+    if (body?.reply_to === undefined || body.reply_to === null || body.reply_to === "") return "";
+    return normalizeNoteId(body.reply_to) || null;
+  }
+
+  function malformedReplyTo(res, error = "reply_to must be a note id from the poll output, such as n7") {
+    res.status(400).json({ status: "error", code: "VALIDATION_ERROR", error });
+  }
+
+  function noteNotFound(res, replyTo) {
+    res.status(404).json({
+      status: "error",
+      code: "NOTE_NOT_FOUND",
+      error: `note ${replyTo} is not on this page`,
+    });
   }
 
   const handlePoll = async (req, res, next) => {
@@ -1046,6 +1074,12 @@ export async function serve({
     }
     if (req.method === "POST" && (agentReply === null ? !takeover : !agentReply.trim())) {
       res.status(405).json({ error: "POST /api/poll requires agent_reply or takeover=1" });
+      return;
+    }
+    // Folio: `reply_to` aims the agent reply at one note's thread, so it needs a reply.
+    const replyTo = req.method === "POST" ? requestedReplyTo(req.body) : "";
+    if (replyTo === null || (replyTo && agentReply === null)) {
+      malformedReplyTo(res, replyTo === null ? undefined : "reply_to needs an agent_reply to post");
       return;
     }
     const pollSessionId = normalizeOwnerSessionId(req.query.session_id);
@@ -1111,8 +1145,8 @@ export async function serve({
       // moves ownership. That covers raw polls too: they consume what they take, so a sessionless
       // raw poll would remove the owner's feedback without the owner ever seeing it.
       const ackable = req.query.ack === "1";
-      const { holder, previousPresence, conflict, missing, invalidTakeover } = await pollOwnershipLock.runExclusive(
-        async () => {
+      const { holder, previousPresence, conflict, missing, invalidTakeover, noteMissing } =
+        await pollOwnershipLock.runExclusive(async () => {
           const currentHolder = activePolls.get(key);
           const ownedSession = await store.findByKey(key);
           const ownerSessionId = ownedSession?.owner_session_id || "";
@@ -1141,6 +1175,9 @@ export async function serve({
           if (currentHolder && !takeover && !sameSession) {
             return { conflict: listenerConflict(currentHolder, "LISTENER_ACTIVE") };
           }
+          // Folio: a reply aimed at a note that is not on the page changes nothing, not even the
+          // listener or the owner, so the agent can correct the note id and run the same poll again.
+          if (replyTo && ownedSession && !findNoteRoot(ownedSession.chat, replyTo)) return { noteMissing: true };
           if (pollSessionId && ownedSession && ownerSessionId !== pollSessionId)
             await store.setOwnerSession(key, pollSessionId);
           // Folio: whoever owns the page now is polling it, so it is no longer a closed session's.
@@ -1172,15 +1209,14 @@ export async function serve({
           // Attaching a fresh round retires the prior delivery marker; releasing a poll never does.
           deliveredFeedback.delete(key);
           if (agentReply !== null) {
-            const session = await publishAgentReply(key, agentReply);
-            if (!session) {
+            const session = await publishAgentReply(key, agentReply, { replyTo });
+            if (!session || session.note_not_found) {
               activePolls.delete(key);
-              return { missing: true };
+              return session ? { noteMissing: true } : { missing: true };
             }
           }
           return { holder: nextHolder, previousPresence: priorPresence };
-        },
-      );
+        });
       if (invalidTakeover) {
         detachRequestClose();
         res.status(400).json({
@@ -1199,6 +1235,11 @@ export async function serve({
       if (missing) {
         detachRequestClose();
         res.status(404).json({ error: "session not found" });
+        return;
+      }
+      if (noteMissing) {
+        detachRequestClose();
+        noteNotFound(res, replyTo);
         return;
       }
       const timeoutMs =
@@ -1630,10 +1671,17 @@ export async function serve({
       // Folio: the user usually closes a review with Send & End, and the agent's answer to that
       // last batch belongs in the transcript. The reply never reopens the session; a session the
       // agent ended itself still refuses, as before.
+      // Folio: `reply_to` aims the reply at one note's thread (`folio-axi reply --to <note>`).
+      const replyTo = requestedReplyTo(req.body);
+      if (replyTo === null) {
+        malformedReplyTo(res);
+        return;
+      }
       const existing = await store.findByKey(req.params.key);
       const userEnded = existing?.status === "ended" && existing.ended_by === "user";
       const session = await publishAgentReply(req.params.key, String(req.body?.text || ""), {
         requireOpen: !userEnded,
+        replyTo,
       });
       if (!session) {
         res.status(404).json({ error: "session not found" });
@@ -1643,8 +1691,19 @@ export async function serve({
         res.status(409).json({ status: "ended", ended_by: session.ended_by });
         return;
       }
+      if (session.note_not_found) {
+        noteNotFound(res, replyTo);
+        return;
+      }
       res.json({
         status: "sent",
+        // The thread the reply joined, and the notes of this round still without an answer.
+        ...(replyTo
+          ? {
+              reply_to: session.chat.at(-1)?.reply_to || replyTo,
+              unanswered: openDeliveryNotes(session.chat, session.closed_delivery_seq),
+            }
+          : {}),
         ...(session.status === "ended" ? { session_ended: true, ended_by: session.ended_by } : {}),
       });
     } catch (error) {

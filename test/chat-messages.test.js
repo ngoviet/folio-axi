@@ -7,8 +7,11 @@ import {
   chatEntryForPrompt,
   collectChatAckIds,
   confirmDelivery,
+  findNoteRoot,
   markPreReceipt,
   MAX_CHAT_STORED_BYTES,
+  normalizeNoteId,
+  openDeliveryNotes,
   RECEIPT_NONE,
   renderChatMarkdown,
   reserveDelivery,
@@ -592,4 +595,67 @@ test("pre-receipt entries are marked once and excluded from every stamp", () => 
   assert.equal(stampWorking(chat, at), true);
   assert.equal(stampDone(chat, at), true);
   assert.deepEqual(chat[0], userEntry("Old", { receipt: RECEIPT_NONE }));
+});
+
+// Threads (docs/reference.md, Note threads): a note keeps a short server id, a thread answer names
+// the note it answers, and an agent reply aimed at one note concludes only that note's thread.
+
+test("note ids are short n<number> tokens, and the bare number is read as one", () => {
+  assert.equal(normalizeNoteId("n7"), "n7");
+  assert.equal(normalizeNoteId(" N12 "), "n12");
+  assert.equal(normalizeNoteId("7"), "n7");
+  for (const bad of ["", "n0", "n07", "x7", "n7a", "n1234567890", 7, null, undefined, {}]) {
+    assert.equal(normalizeNoteId(bad), "", `${JSON.stringify(bad)} is not a note id`);
+  }
+});
+
+test("a thread answer becomes a reply entry quoting the note it answers", () => {
+  const entry = chatEntryForPrompt(
+    { uid: "", prompt: "Keep it", selector: "h2#a", tag: "reply", text: "Rename the heading", reply_to: "n3" },
+    at,
+  );
+  assert.deepEqual(entry, {
+    role: "user",
+    kind: "reply",
+    text: "Keep it",
+    at,
+    reply_to: "n3",
+    anchor: { kind: "reply", label: "reply", excerpt: "Rename the heading", selector: "h2#a" },
+  });
+  const unaddressed = chatEntryForPrompt({ prompt: "Keep it", tag: "reply", text: "Gone", reply_to: "bogus" }, at);
+  assert.equal("reply_to" in unaddressed, false, "a malformed target is dropped, not stored");
+  assert.equal(unaddressed.anchor.kind, "reply");
+});
+
+test("a note's thread root is the note itself, or the note a thread answer belongs to", () => {
+  const chat = [
+    userEntry("Rename", { note_id: "n1" }),
+    { role: "agent", text: "Renamed", at, reply_to: "n1" },
+    userEntry("Shorter", { kind: "reply", note_id: "n2", reply_to: "n1" }),
+    userEntry("Unrelated", { note_id: "n3" }),
+  ];
+  assert.equal(findNoteRoot(chat, "n1"), "n1");
+  assert.equal(findNoteRoot(chat, "n2"), "n1");
+  assert.equal(findNoteRoot(chat, "2"), "n1");
+  assert.equal(findNoteRoot(chat, "n3"), "n3");
+  assert.equal(findNoteRoot(chat, "n9"), "", "a note that is not in the transcript has no thread");
+  assert.equal(findNoteRoot(chat, "nonsense"), "");
+});
+
+test("a reply aimed at one note marks only that note's thread done", () => {
+  const chat = [
+    userEntry("A", { note_id: "n1", delivered_at: at, delivered_seq: 1 }),
+    userEntry("B", { note_id: "n2", delivered_at: at, delivered_seq: 1 }),
+    userEntry("A again", { kind: "reply", note_id: "n3", reply_to: "n1", delivered_at: at, delivered_seq: 1 }),
+    userEntry("C", { note_id: "n4" }),
+  ];
+  assert.equal(stampDone(chat, "2026-09-15T12:05:00.000Z", 0, "n1"), true);
+  assert.deepEqual(
+    chat.map((entry) => Boolean(entry.done_at)),
+    [true, false, true, false],
+  );
+  assert.deepEqual(openDeliveryNotes(chat), ["n2"], "n2 was seen and has no answer yet");
+  assert.equal(stampDone(chat, "2026-09-15T12:06:00.000Z", 0, "n1"), false, "nothing left in that thread");
+  assert.equal(stampDone(chat, "2026-09-15T12:07:00.000Z"), true, "an untargeted reply still answers the rest");
+  assert.deepEqual(openDeliveryNotes(chat), []);
 });

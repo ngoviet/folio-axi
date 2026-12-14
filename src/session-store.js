@@ -21,8 +21,11 @@ import {
   chatEntryForPrompt,
   collectChatAckIds,
   confirmDelivery,
+  findNoteRoot,
   markPreReceipt,
+  normalizeNoteId,
   normalizePromptId,
+  noteQuote,
   reserveDelivery,
   stampDelivered,
   stampDone,
@@ -174,6 +177,9 @@ export class SessionStore {
       closed_delivery_seq: normalizeRevision(
         existing.status === "ended" ? existing.delivery_seq : existing.closed_delivery_seq,
       ),
+      // Folio: the last note id minted (`n<seq>`). Carried so a reopened page never reuses an id
+      // the agent may still answer with `--to`.
+      note_seq: normalizeRevision(existing.note_seq),
       // Folio: the agent session that opened the page owns its feedback. Opening is an explicit
       // act, so a different agent session that opens the same file takes ownership over.
       ...(normalizeOwnerSessionId(ownerSessionId) || existing.owner_session_id
@@ -332,10 +338,22 @@ export class SessionStore {
     session.layout_warnings = warnings;
     // Every accepted prompt with something to display joins the transcript, not only composer
     // messages: the notes a reviewer sends are the half of the conversation the panel used to
-    // lose on send.
-    const userMessages = restoring
-      ? []
-      : acceptedPrompts.map((prompt) => chatEntryForPrompt(prompt, at)).filter(Boolean);
+    // lose on send. Folio: each such note gets the page's next note id, on its transcript entry and
+    // on the prompt the agent receives, and a thread answer is tied to its note's thread here.
+    const userMessages = [];
+    if (!restoring) {
+      for (const prompt of acceptedPrompts) {
+        // Only a restore keeps a note id it was handed: the server numbers new notes itself.
+        delete prompt.note;
+        resolveThreadAnswer(prompt, session.chat);
+        const entry = chatEntryForPrompt(prompt, at);
+        if (!entry) continue;
+        session.note_seq = normalizeRevision(session.note_seq) + 1;
+        prompt.note = "n" + session.note_seq;
+        entry.note_id = prompt.note;
+        userMessages.push(entry);
+      }
+    }
     const existingPrompts = Array.isArray(session.prompts) ? session.prompts : [];
     const storedPrompts = restoring ? acceptedPrompts : acceptedPrompts.map(agentFacingPrompt);
     session.prompts = restoring ? [...storedPrompts, ...existingPrompts] : [...existingPrompts, ...storedPrompts];
@@ -935,7 +953,9 @@ export class SessionStore {
     });
   }
 
-  async addAgentReply(key, text, { requireOpen = false } = {}) {
+  // Folio: `replyTo` aims the reply at one note's thread. A note that is not in the transcript is
+  // refused with `{ note_not_found: true }` and nothing is written.
+  async addAgentReply(key, text, { requireOpen = false, replyTo = "" } = {}) {
     return this.runExclusive(async () => {
       const state = await this.readState();
       const session = state.sessions[key];
@@ -943,11 +963,17 @@ export class SessionStore {
         return null;
       }
       if (requireOpen && session.status === "ended") return session;
+      const root = replyTo ? findNoteRoot(session.chat, replyTo) : "";
+      if (replyTo && !root) return { note_not_found: true, status: session.status };
       const at = new Date().toISOString();
       // Done (docs/delivery-acks.md): the reply answers what the agent has seen. Stamped in the same
       // write as the reply, with the reply's own time, and never on an entry no poll has delivered.
-      stampDone(session.chat, at, normalizeRevision(session.closed_delivery_seq));
-      session.chat = [...(session.chat || []), { role: "agent", text: String(text || ""), at }];
+      // A reply aimed at one note answers only that note's thread.
+      stampDone(session.chat, at, normalizeRevision(session.closed_delivery_seq), root);
+      session.chat = [
+        ...(session.chat || []),
+        { role: "agent", text: String(text || ""), at, ...(root ? { reply_to: root } : {}) },
+      ];
       // Folio: a reply proves an agent is on this page, whatever SessionEnd said earlier.
       delete session.owner_closed_at;
       applyTranscriptBound(session);
@@ -1168,16 +1194,48 @@ function normalizePrompt(prompt) {
   if (target) normalized.target = target;
   const { refs, malformed } = normalizeAttachmentRefs(prompt.attachments);
   if (refs.length > 0) normalized.attachments = refs;
+  // Folio: the thread a reviewer's answer was written in, checked against the transcript by
+  // `resolveThreadAnswer`. `note` survives only for a restore; a new note is numbered on accept.
+  const replyTo = normalizeNoteId(prompt.reply_to);
+  if (replyTo) normalized.reply_to = replyTo;
+  const note = normalizeNoteId(prompt.note);
+  if (note) normalized.note = note;
   return { prompt: normalized, malformed };
 }
 
+// Folio: a reviewer's answer inside a thread names the note it answers. Resolved to the thread's
+// note (threads are one level deep), it quotes that note in `text` and points at the note's element,
+// so the agent can tell what it is about without the page. A note no longer in the transcript
+// leaves a plain reply with no thread.
+function resolveThreadAnswer(prompt, chat) {
+  if (!prompt.reply_to) return;
+  const root = findNoteRoot(chat, prompt.reply_to);
+  if (!root) {
+    delete prompt.reply_to;
+    return;
+  }
+  const note = chat.find((entry) => entry?.role === "user" && entry.note_id === root);
+  prompt.reply_to = root;
+  prompt.tag = "reply";
+  prompt.text = noteQuote(note);
+  prompt.selector = String(note?.anchor?.selector || "");
+  delete prompt.target;
+}
+
 // Settlement identity is transcript-owned. The agent-facing prompt list must not carry it:
-// poll output stays the reviewer's words, and a restore replay never re-appends chat.
+// poll output stays the reviewer's words, and a restore replay never re-appends chat. Folio: the
+// note id, and the thread a reply belongs to, lead the prompt so the agent sees what to answer.
 function agentFacingPrompt(prompt) {
-  if (!prompt || typeof prompt !== "object" || prompt.prompt_id === undefined) return prompt;
+  if (!prompt || typeof prompt !== "object") return prompt;
   const rest = { ...prompt };
   delete rest.prompt_id;
-  return rest;
+  delete rest.note;
+  delete rest.reply_to;
+  return {
+    ...(prompt.note ? { note: prompt.note } : {}),
+    ...(prompt.reply_to ? { reply_to: prompt.reply_to } : {}),
+    ...rest,
+  };
 }
 
 function layoutWarningPromptIds(prompt) {
