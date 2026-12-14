@@ -1197,8 +1197,10 @@ const UNQUEUED_PAGE_WORK_HINT =
 // Shown instead of ending while a note's Reply box holds words: any Send & End would leave them unsent.
 const UNSENT_THREAD_REPLY_HINT =
   "A reply you typed under a note is not sent yet. Send it there first, or press Send & End again to end without it.";
-// Armed by that warning, so the next click is the reviewer's answer; new page work disarms it.
-let endOverPageWorkConfirmed = false;
+// Armed by that warning, so the next click is the reviewer's answer; new page work disarms it. The
+// page warning answers for all the page held, the Reply box one only for the words in Reply boxes.
+/** @type {"" | "page" | "thread"} */
+let endConfirmedOver = "";
 // Which of those warnings the hint shows ("page" or "thread"), if any. An end from anywhere makes
 // it untrue, and so does sending or emptying the Reply box it is about, so each takes it down.
 /** @type {"" | "page" | "thread"} */
@@ -1724,7 +1726,7 @@ chatLog.addEventListener("input", (event) => {
   else threadDrafts.delete(noteId);
   persistThreadDrafts();
   // New words are new work: a Send & End warning already given asks again.
-  endOverPageWorkConfirmed = false;
+  endConfirmedOver = "";
   retireThreadWarningWhenAnswered();
   if (unsentThreadReplies().length !== held) renderAgentSession();
 });
@@ -2037,7 +2039,7 @@ function setChromeOutdated(visible, reason = chromeOutdatedReason) {
 function setReviewState(patch) {
   const state = patch ? { ...lastReviewState, ...patch } : null;
   lastReviewState = state;
-  endOverPageWorkConfirmed = false;
+  endConfirmedOver = "";
   // Card typing reaches the server after a pause, and on hide (`flushDraftsOnHide`).
   scheduleDraftSave();
   // The artifact reported a card, so its anchor exists: whatever miss was recorded is answered.
@@ -3020,11 +3022,12 @@ function sendQueued(endAfter) {
   // must not cover that failure with a promise the next click cannot keep.
   const ends = acceptsEmptyReview || queued.length > 0 || preparations.length > 0;
   const threadWork = shouldEnd && ends && unsentThreadReplies().length > 0;
-  if (!endOverPageWorkConfirmed && ((approves && holdsUnqueuedPageWork()) || threadWork)) {
-    endOverPageWorkConfirmed = true;
-    const pageWork = approves && holdsArtifactWork();
+  const pageWork = approves && holdsArtifactWork();
+  const answered = pageWork ? endConfirmedOver === "page" : endConfirmedOver !== "";
+  if (!answered && ((approves && holdsUnqueuedPageWork()) || threadWork)) {
+    endConfirmedOver = pageWork ? "page" : "thread";
     showSendHint(pageWork ? UNQUEUED_PAGE_WORK_HINT : UNSENT_THREAD_REPLY_HINT, null, false);
-    endWarningShown = pageWork ? "page" : "thread";
+    endWarningShown = endConfirmedOver;
     if (threadWork) showUnsentThreadReplies();
     return;
   }
@@ -3042,6 +3045,7 @@ function sendQueued(endAfter) {
     };
     terminalSubmission = terminal;
     updateSendState();
+    for (const noteId of noteBubbles.keys()) renderNoteBubble(noteId);
     finishTerminalPreparation(terminal, preparations);
     return;
   }

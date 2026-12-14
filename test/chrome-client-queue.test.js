@@ -12270,6 +12270,28 @@ test("Send & End with queued notes warns before it drops a reply typed in a thre
   assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["Separate note"] }]);
 });
 
+test("a Reply box warning answered once still warns about text on a card before an empty Send & End", async () => {
+  const posts = [];
+  const chrome = await threadHarness(threadWithAnswer(), { fetchImpl: transcriptFetch(posts) });
+  reportPageWork(chrome, { card: { selector: "h1", text: "Fix the numbers" } });
+  queueHeadingNote(chrome, "Separate note");
+  typeThreadReply(chrome, "Call it Audit");
+
+  // With a note queued the click would not approve the page, so only the Reply box is named.
+  await clickSendAndEnd(chrome);
+  assert.match(chrome.element("sendHint").textContent, /reply you typed under a note is not sent/);
+
+  // Without it the next click would approve the page over the card, which no warning has named yet.
+  chrome.element("queued-remove-0").dispatch("click", { stopPropagation() {} });
+  await clickSendAndEnd(chrome);
+  assert.deepEqual(postedSummary(posts), []);
+  assert.equal(chrome.element("chatInput").disabled, false, "the review stays open");
+  assert.match(chrome.element("sendHint").textContent, /not queued yet/);
+
+  await clickSendAndEnd(chrome);
+  assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["No further comments."] }]);
+});
+
 // A visible layout-fix preparation failure is the one thing an empty Send & End must not talk over,
 // so there it ends nothing; a warning about a Reply box must not stand in for that failure.
 function failingLayoutPreparation(posts) {
@@ -12414,6 +12436,10 @@ test("a Send & End that hands the review back also gives back the Reply box with
   typeThreadReply(chrome, "Call it Audit");
   await clickSendAndEnd(chrome);
   chrome.element("sendAndEnd").click();
+
+  // Once Send & End holds the batch, the open box takes no more words; they stay readable instead.
+  assert.doesNotMatch(log.children[0].innerHTML, /thread-input/);
+  assert.match(log.children[0].innerHTML, /Not sent<\/small>[\s\S]*Call it Audit/);
 
   // While Send & End holds the batch, a transcript sync redraws the note: the words stay readable.
   chrome.eventSource().listeners.get("chat-sync")({ data: JSON.stringify({ chat: threadWithAnswer() }) });
