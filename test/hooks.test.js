@@ -17,10 +17,12 @@ import {
   installedFolioHooks,
   isInsideDirectory,
   MAX_CONSECUTIVE_STOP_BLOCKS,
+  readWakeGuard,
   runHookEvent,
   runWakeHook,
   WAKE_DEADLINE_MARGIN_MS,
   WAKE_HOOK_TIMEOUT_SECONDS,
+  writeWakeGuard,
 } from "../src/hooks.js";
 import { NO_SYMLINKS } from "./helpers/symlinks.js";
 
@@ -818,12 +820,58 @@ test("wakes with no human prompt are capped: after two, the hook waits for a pro
   });
 });
 
-test("the wake hook does not wake when it cannot record the wake, and leaves the batch unacked", async () => {
+test("the wake hook never takes a batch it cannot record a wake for", async () => {
   await withStateDir(async (dir) => {
     const blocked = path.join(dir, "not-a-directory");
     await writeFile(blocked, "x");
     const result = await wake(blocked, { waits: [feedbackFor("a")], takes: { [fileOf("a")]: [batch("kept")] } });
     assert.deepEqual([result.exitCode, result.acks], [0, []]);
+    // Taking it would leave an unacked batch nobody hands over; the page keeps it for a poll.
+    assert.deepEqual(result.calls.takes, [], "nothing taken");
+  });
+});
+
+test("each session's wake count is its own: another session's hook never erases it", async () => {
+  await withStateDir(async (dir) => {
+    const failure = { artifact_failures: [{ kind: "fatal", detail: "x" }] };
+    const failureOnly = () =>
+      wake(dir, {
+        waits: [feedbackFor("a", { prompts: 0, failures: 1 })],
+        takes: { [fileOf("a")]: [batch("", failure)] },
+      });
+    // s2's hook starts first and answers only after s1 has woken twice without a person.
+    let answer = () => {};
+    const s2Answer = new Promise((resolve) => (answer = resolve));
+    const otherPage = ownedPage("b", { owner_session_id: "s2" });
+    const s2 = runWakeHook({
+      input: { session_id: "s2", cwd },
+      env: {},
+      stateDirectory: dir,
+      readSessions: async () => [otherPage],
+      waitForFeedback: (() => {
+        let calls = 0;
+        return async () => (calls++ === 0 ? s2Answer : { status: "superseded" });
+      })(),
+      takeFresh: async () => batch("", failure),
+      sleep: async () => {},
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal((await failureOnly()).exitCode, 2);
+    assert.equal((await failureOnly()).exitCode, 2);
+    answer({ status: "feedback", pages: [{ key: "b", file: otherPage.file, prompts: 0, failures: 1 }] });
+    assert.equal((await s2).exitCode, 2);
+    const third = await failureOnly();
+    assert.equal(third.calls.waits[0].promptsOnly, true, "s1's count survived s2's wake");
+  });
+});
+
+test("wake records written at the same moment all land (Windows refuses a busy rename for a moment)", async () => {
+  await withStateDir(async (dir) => {
+    await Promise.all(
+      Array.from({ length: 60 }, (_, index) => writeWakeGuard(dir, "s1", { unprompted: index % 2, at: Date.now() })),
+    );
+    const guard = await readWakeGuard(dir, "s1");
+    assert.ok(guard.unprompted === 0 || guard.unprompted === 1);
   });
 });
 

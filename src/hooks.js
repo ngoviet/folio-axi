@@ -17,7 +17,8 @@
 //                     back on a resumed session.
 //
 // Hooks never fail the agent: every error degrades to "no output".
-import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import crypto from "node:crypto";
+import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -57,6 +58,8 @@ export const MAX_UNPROMPTED_WAKES = 2;
 // leave it alone instead of handing it over a second time.
 export const HOOK_IN_FLIGHT_MS = 10_000;
 const WAKE_RECONNECT_ATTEMPTS = 10;
+// How long the wake hook waits before trying again after it could not record a wake.
+const WAKE_RECORD_RETRY_MS = 5000;
 // Like a waiting poll: the first failed tries only wait for the server to come back.
 const WAKE_RECONNECT_WAIT_ONLY_ATTEMPTS = 4;
 // A page untouched for longer than this is not worth holding the agent's stop for.
@@ -297,29 +300,65 @@ export function wakeHookEnabled(env = process.env) {
   return !["0", "off", "false"].includes(String(env.FOLIO_AXI_WAKE_HOOK || "").toLowerCase());
 }
 
-function wakeGuardFile(stateDirectory) {
-  return path.join(stateDirectory, "hook-wake.json");
+// One record per agent session, so a hook only ever rewrites its own session's count: a shared
+// file rewritten from a stale read erased the counts of other sessions.
+const WAKE_GUARD_DIR = "hook-wake";
+const WAKE_GUARD_TTL_MS = 24 * 60 * 60 * 1000;
+
+function wakeGuardFile(stateDirectory, sessionId) {
+  const name = crypto.createHash("sha256").update(String(sessionId)).digest("hex").slice(0, 32);
+  return path.join(stateDirectory, WAKE_GUARD_DIR, `${name}.json`);
 }
 
-async function readWakeGuard(stateDirectory) {
+/**
+ * The session's wake record: `unprompted` counts its wakes in a row that carried no prompt from a
+ * person. A record older than a day counts as none.
+ * @returns {Promise<{ unprompted: number, at: number }>}
+ */
+export async function readWakeGuard(stateDirectory, sessionId) {
   try {
-    const value = JSON.parse(await readFile(wakeGuardFile(stateDirectory), "utf8"));
-    return value && typeof value === "object" ? value : {};
+    const value = JSON.parse(await readFile(wakeGuardFile(stateDirectory, sessionId), "utf8"));
+    const at = Number(value?.at || 0);
+    if (Date.now() - at < WAKE_GUARD_TTL_MS) return { unprompted: Math.max(0, Number(value.unprompted) || 0), at };
   } catch {
-    return {};
+    // No record yet, or an unreadable one: no wakes counted.
+  }
+  return { unprompted: 0, at: 0 };
+}
+
+/** Writes the record through a temp file; Windows refuses a rename onto a busy file for a moment. */
+export async function writeWakeGuard(stateDirectory, sessionId, guard) {
+  const file = wakeGuardFile(stateDirectory, sessionId);
+  await mkdir(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  await writeFile(temp, `${JSON.stringify({ unprompted: guard.unprompted, at: guard.at })}\n`);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(temp, file);
+      return;
+    } catch (error) {
+      if (["EPERM", "EACCES", "EBUSY"].includes(error?.code) && attempt < 20) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        continue;
+      }
+      await rm(temp, { force: true }).catch(() => {});
+      throw error;
+    }
   }
 }
 
-async function writeWakeGuard(stateDirectory, guard) {
-  const now = Date.now();
-  const kept = Object.fromEntries(
-    Object.entries(guard).filter(([, entry]) => now - Number(entry?.at || 0) < 24 * 60 * 60 * 1000),
-  );
-  await mkdir(stateDirectory, { recursive: true });
-  const file = wakeGuardFile(stateDirectory);
-  const temp = `${file}.${process.pid}.tmp`;
-  await writeFile(temp, `${JSON.stringify(kept)}\n`);
-  await rename(temp, file);
+// Records of sessions not seen for a day go. Best effort: a record left behind is only a file.
+async function pruneWakeGuards(stateDirectory) {
+  const directory = path.join(stateDirectory, WAKE_GUARD_DIR);
+  try {
+    for (const name of await readdir(directory)) {
+      const file = path.join(directory, name);
+      const info = await stat(file).catch(() => null);
+      if (info && Date.now() - info.mtimeMs > WAKE_GUARD_TTL_MS) await rm(file, { force: true }).catch(() => {});
+    }
+  } catch {
+    // No directory yet.
+  }
 }
 
 // A page the wake hook has something to wait for: open, or ended with feedback still waiting
@@ -373,9 +412,17 @@ export async function runWakeHook({
   const deadline = startedAt + lifetimeMs - WAKE_DEADLINE_MARGIN_MS;
   let failures = 0;
   let replacedServer = false;
+  const record = (/** @type {number} */ unprompted) =>
+    writeWakeGuard(stateDirectory, sessionId, { unprompted, at: Date.now() }).then(
+      () => true,
+      (error) => {
+        log(`could not record the wake: ${error?.message || error}`);
+        return false;
+      },
+    );
   while (Date.now() < deadline) {
-    const guard = await readWakeGuard(stateDirectory);
-    const promptsOnly = Number(guard[sessionId]?.unprompted || 0) >= MAX_UNPROMPTED_WAKES;
+    const guard = await readWakeGuard(stateDirectory, sessionId);
+    const promptsOnly = guard.unprompted >= MAX_UNPROMPTED_WAKES;
     let answer;
     try {
       answer = await waitForFeedback(sessionId, {
@@ -406,6 +453,14 @@ export async function runWakeHook({
     }
     if (status !== "feedback") return none;
 
+    // The wake is recorded before anything is taken, as one without a person's prompt (the count
+    // that is never too low); a prompt in hand lowers it afterwards. A wake that cannot be recorded
+    // takes nothing, so no batch is ever taken and then not handed over: it stays on the page for
+    // a poll or the next hook, and this hook tries again later.
+    if (!(await record(guard.unprompted + 1))) {
+      await sleep(WAKE_RECORD_RETRY_MS);
+      continue;
+    }
     const blocks = [];
     const acks = [];
     let budget = HOOK_FEEDBACK_LIMIT;
@@ -427,16 +482,15 @@ export async function runWakeHook({
       if (Array.isArray(response.prompts) && response.prompts.length > 0) prompted = true;
       if (complete && response.delivery_id) acks.push({ key: page.key, deliveryId: response.delivery_id });
     }
-    // Someone else (a poll, the Stop hook, a prompt) took it first: keep waiting.
-    if (blocks.length === 0) continue;
-    guard[sessionId] = { unprompted: prompted ? 0 : Number(guard[sessionId]?.unprompted || 0) + 1, at: Date.now() };
-    // An unrecorded wake would make the cap unenforceable. The batch stays unacked instead, and
-    // the next poll or hook of this session hands it out again.
-    const recorded = await writeWakeGuard(stateDirectory, guard).then(
-      () => true,
-      () => false,
-    );
-    if (!recorded) return none;
+    if (blocks.length === 0) {
+      // Someone else (a poll, the Stop hook, a prompt) took it first: no wake happened, so the
+      // count goes back, and the hook keeps waiting.
+      await record(guard.unprompted);
+      continue;
+    }
+    // A failed write leaves the count one too high, which only delays an automatic wake.
+    if (prompted) await record(0);
+    await pruneWakeGuards(stateDirectory);
     return {
       exitCode: 2,
       text: `The user sent feedback from a folio-axi review page while this session was idle.\n\n${blocks.join("\n\n")}`,
