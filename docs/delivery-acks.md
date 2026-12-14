@@ -70,6 +70,11 @@ the stamps with no new wire shape.
   reload with nothing delivered changes nothing and writes nothing.
 - **Done stamps delivered-and-not-done entries.** `addAgentReply` does it in the same write as the
   reply. An entry that was sent but never delivered is not marked done: the agent has not seen it.
+  Folio: a reply aimed at one note (`--to <note>`, see [Note threads](reference.md#note-threads))
+  stamps only that note and the answers in its thread (`stampDone` with the root note id). The
+  session-wide working state then ends only once `openDeliveryNotes` finds no delivered note of the
+  round left without Done; an untargeted reply still ends it at once. A new poll attach ends it too,
+  as before.
 - **Working and Done stay inside one review round.** Reopening an ended session records the last
   take so far as `session.closed_delivery_seq`, and neither stamp lands on an entry delivered at or
   before it. A note `folio-axi end` left at Seen stays Seen: a later round's edit or reply is about

@@ -330,6 +330,9 @@ const threadDrafts = loadThreadDrafts();
 const openThreadEditors = new Set(threadDrafts.keys());
 // Notes whose bubble showed a queued answer at the last render, so render() rebuilds only those.
 let threadQueuedNotes = new Set();
+// The queue markup render() last drew; null until the first render, which always scrolls.
+/** @type {string | null} */
+let renderedQueuedHtml = null;
 // Settlement is by per-submission identity, not displayed content: two tabs can queue notes
 // whose chat projection is identical (same selected text under one container, different range
 // boundaries) without settling each other, and a reload after a lost POST response still
@@ -1051,9 +1054,14 @@ function render() {
       : null;
   editFocusPending = false;
   // An answer to a note on screen waits inside that note's thread, not here.
-  queuedLog.innerHTML = queued
+  const queuedHtml = queued
     .map((prompt, index) => (isQueuedThreadAnswer(prompt) ? "" : queuedBubbleHtml(prompt, index)))
     .join("");
+  // The queue sits at the bottom of the panel, so the panel follows it there when it changes. An
+  // answer sent inside a thread leaves the queue as it was, and the reviewer stays at that note.
+  const queueChanged = queuedHtml !== renderedQueuedHtml;
+  renderedQueuedHtml = queuedHtml;
+  queuedLog.innerHTML = queuedHtml;
   renderQueuedThreads();
 
   for (const button of queuedLog.querySelectorAll(".queued-remove")) {
@@ -1081,7 +1089,7 @@ function render() {
   postQueuedAnchors();
   postQueuedQuestions();
   updateSendState();
-  scrollPanelToBottom();
+  if (queueChanged) scrollPanelToBottom();
   renderSheetSummary();
   renderAgentSession();
 }
@@ -1514,7 +1522,7 @@ function threadEditorHtml(noteId) {
 function renderNoteBubble(noteId, focusEditor = false) {
   const note = noteBubbles.get(noteId);
   if (!note) return;
-  const caret = threadEditorCaret(noteId);
+  const focus = threadFocusState();
   const pending = queuedThreadAnswers(noteId);
   const editing = openThreadEditors.has(noteId) && canAnswerThreads();
   const entries = note.thread.map(threadEntryHtml).concat(pending.map(queuedThreadEntryHtml));
@@ -1530,19 +1538,35 @@ function renderNoteBubble(noteId, focusEditor = false) {
         noteId +
         '">Reply</button></div>'
       : "");
-  if (editing && (focusEditor || caret)) focusThreadEditor(noteId, caret);
+  if (focus?.noteId === noteId) restoreThreadFocus(focus);
+  else if (editing && focusEditor) focusThreadEditor(noteId);
 }
 
-// Where the reviewer's caret sits in a note's Reply box, if they are typing there now.
-function threadEditorCaret(noteId) {
+// Which thread control has keyboard focus (a note's Reply box, with the caret, or its Reply
+// button), so a redraw of the note or of the whole log can give it back.
+function threadFocusState() {
   const active = /** @type {HTMLTextAreaElement | null} */ (document.activeElement);
-  if (!active || !active.classList?.contains?.("thread-input") || active.dataset?.note !== noteId) return null;
+  const noteId = threadNoteId(active?.dataset?.note);
+  if (!active || !noteId || !active.classList) return null;
+  if (active.classList.contains("thread-reply")) return { noteId, input: false, caret: null };
+  if (!active.classList.contains("thread-input")) return null;
   return {
-    start: active.selectionStart,
-    end: active.selectionEnd,
-    direction: active.selectionDirection,
-    scrollTop: active.scrollTop,
+    noteId,
+    input: true,
+    caret: {
+      start: active.selectionStart,
+      end: active.selectionEnd,
+      direction: active.selectionDirection,
+      scrollTop: active.scrollTop,
+    },
   };
+}
+
+function restoreThreadFocus(focus) {
+  const note = noteBubbles.get(focus.noteId);
+  if (!note) return;
+  if (focus.input) focusThreadEditor(focus.noteId, focus.caret);
+  else /** @type {HTMLElement | null} */ (note.el.querySelector?.(".thread-reply") || null)?.focus();
 }
 
 function focusThreadEditor(noteId, caret = null) {
@@ -1602,6 +1626,8 @@ function sendThreadReply(noteId) {
   pushQueuedPrompt(prompt);
   requestSnapshot("submit", [prompt], false, null);
   render();
+  // Keyboard focus stays at the note, on the control that answers it again.
+  /** @type {HTMLElement | null} */ (note.el.querySelector?.(".thread-reply") || null)?.focus();
 }
 
 function removeQueuedThreadReply(identity, event) {
@@ -1769,8 +1795,7 @@ function syncChat(chat, revision) {
   }
   if (nextRevision !== null) chatRevision = nextRevision;
   displayedChat = nextChat.slice();
-  const typingIn = [...openThreadEditors].find((noteId) => threadEditorCaret(noteId));
-  const caret = typingIn ? threadEditorCaret(typingIn) : null;
+  const threadFocus = threadFocusState();
   for (const el of [...chatLog.querySelectorAll(".bubble.user,.bubble.agent:not(.agent-working)")]) {
     el.remove();
   }
@@ -1780,13 +1805,15 @@ function syncChat(chat, revision) {
   for (const item of nextChat) lastChatBubble = addChat(item, false) || lastChatBubble;
   // The rebuilt notes already draw this tab's answers on their way; the queue drops them too.
   if (queued.some((prompt) => threadNoteId(prompt?.reply_to))) render();
-  if (typingIn) focusThreadEditor(typingIn, caret);
+  if (threadFocus) restoreThreadFocus(threadFocus);
   if (workingBubble) chatLog.appendChild(workingBubble);
   // Handed-back drafts were written at the end of the conversation, and a rebuild re-appends the
   // whole transcript - so without this they end up above it, where the scroll below would leave
   // them off-screen. They are the one thing here the user cannot recover anywhere else.
   for (const note of retiredDraftNodes) chatLog.appendChild(note);
-  const anchor = retiredDraftNodes[retiredDraftNodes.length - 1] || workingBubble || lastChatBubble;
+  // Someone working in a thread stays at that note; otherwise the newest thing comes into view.
+  const focusedNote = threadFocus ? noteBubbles.get(threadFocus.noteId)?.el : null;
+  const anchor = retiredDraftNodes[retiredDraftNodes.length - 1] || focusedNote || workingBubble || lastChatBubble;
   if (anchor) scrollElementIntoView(anchor);
   renderAgentSession();
   return true;

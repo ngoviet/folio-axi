@@ -12175,3 +12175,35 @@ test("a transcript sync keeps each thread under its note and an answer that fail
   assert.equal(chrome.queued().length, 0);
   assert.doesNotMatch(log.children[0].innerHTML, /Shorter/);
 });
+
+test("sending an answer in a thread keeps the panel at that note instead of jumping to the queue", async () => {
+  const chrome = await threadHarness(
+    [threadRoot(), { role: "agent", text: "Done", html: "<p>Done</p>", at: THREAD_AT, reply_to: "n1" }],
+    {
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/prompts")) {
+          return {
+            ok: true,
+            json: async () => ({ status: "queued", chat: [], ack_ids: [chrome.queued()[0]?.prompt_id] }),
+          };
+        }
+        return { ok: true, json: async () => ({}) };
+      },
+    },
+  );
+  const panelScroll = chrome.element("panelScroll");
+  panelScroll.scrollHeight = 1800;
+  panelScroll.scrollTop = 120;
+  const log = chrome.element("chatLog");
+  log.dispatch("click", { target: threadNode(["thread-reply"], "n1") });
+  log.dispatch("input", { target: threadNode(["thread-input"], "n1", { value: "Shorter" }) });
+  log.dispatch("click", { target: threadNode(["thread-send"], "n1") });
+  chrome.sendSnapshot("uid=1 body");
+  for (let i = 0; i < 5; i += 1) await flushPromises();
+  assert.equal(chrome.queued().length, 0, "the answer was accepted");
+  assert.equal(panelScroll.scrollTop, 120);
+
+  // A note queued from the page still brings the panel down to the queue.
+  queueHeadingNote(chrome, "Another note");
+  assert.equal(panelScroll.scrollTop, 1800);
+});

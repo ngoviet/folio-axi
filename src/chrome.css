@@ -1506,9 +1506,10 @@ html[lang="vi"] .chat:empty::before {
   margin-top: 8px;
 }
 .queued-edit-actions button {
-  border: 0;
+  /* Transparent, so a forced-colors theme still draws the button's edge. */
+  border: 1px solid transparent;
   border-radius: var(--radius-md);
-  padding: 6px 10px;
+  padding: 5px 9px;
   font-family: inherit;
   font-size: 12px;
   font-weight: var(--w-bold);
@@ -2421,8 +2422,10 @@ body.layout-gate-active iframe#artifact {
   .thread-input {
     font-size: max(16px, 1em);
   }
-  .thread-reply {
-    min-height: 36px;
+  /* A thumb, not a pointer: the thread's controls get a 44px target. */
+  .thread-reply,
+  .thread-editor .queued-edit-actions button {
+    min-height: 44px;
   }
 }
 @media (max-width: 860px) and (prefers-reduced-motion: reduce) {
