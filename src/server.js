@@ -1797,7 +1797,7 @@ export async function serve({
       res.status(400).json({ error: "agent-wait needs a session_id" });
       return;
     }
-    const startedAt = Number(req.query.started_at) || Date.now();
+    const startedAt = agentWaitTime(req.query.started_at);
     const timeoutMs =
       req.query.timeoutMs === undefined ? null : Math.max(0, Math.min(Number(req.query.timeoutMs) || 0, 2147483647));
     agentWaits.wait({ req, res, sessionId, startedAt, timeoutMs, promptsOnly: req.query.prompts_only === "1" });
@@ -1817,7 +1817,7 @@ export async function serve({
       res.status(400).json({ error: "agent-wait release needs a session_id" });
       return;
     }
-    const before = Number(req.body?.before) || Date.now();
+    const before = agentWaitTime(req.body?.before);
     res.json({ status: agentWaits.release(sessionId, before, "released") ? "released" : "none" });
   });
 
@@ -3537,6 +3537,14 @@ const AGENT_WAIT_EVENTS = ["feedback", "ended", "delivery-acked", "agent-presenc
 // "timeout": the hook takes that feedback or waits again within moments, and the page must not show
 // nobody listening in between. Short, so a hook that died instead is not shown as a listener for long.
 export const AGENT_WAIT_HANDOFF_MS = 2000;
+
+// Folio A1: a wait's start or a release time as the hook sent it, never later than now. Both set
+// the session's floor, so one value from the future would keep every later wait of it out.
+function agentWaitTime(value) {
+  const now = Date.now();
+  const time = Number(value);
+  return Number.isFinite(time) && time > 0 ? Math.min(time, now) : now;
+}
 
 function freshPromptCount(session) {
   return Array.isArray(session?.prompts) ? session.prompts.length : 0;

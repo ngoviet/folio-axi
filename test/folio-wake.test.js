@@ -242,6 +242,31 @@ test("the prompt hook's release ends the session's wait and keeps an older one o
   });
 });
 
+test("a far-future started_at or release time cannot lock a session's wake hook out", async () => {
+  await withServer(async ({ base, pages }) => {
+    await open(base, pages.a, "sess-a");
+    const future = Date.now() + 365 * 24 * 60 * 60 * 1000;
+    const bogus = wait(base, { session_id: "sess-a", started_at: String(future), timeoutMs: "100" });
+    await bogus.done;
+    await tick(5);
+    const next = wait(base, { session_id: "sess-a", started_at: String(Date.now()) });
+    await tick();
+    assert.equal(next.settled, false, "a wait started now is let in after one from the future");
+
+    const released = await fetch(`${base}/api/agent-wait/release`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ session_id: "sess-a", before: future }),
+    }).then((res) => res.json());
+    assert.deepEqual(released, { status: "released" });
+    await next.done;
+    await tick(5);
+    const after = wait(base, { session_id: "sess-a", started_at: String(Date.now()) });
+    await tick();
+    assert.equal(after.settled, false, "a release from the future does not keep later waits out");
+  });
+});
+
 test("agent-wait ends when the agent session ends or has no open page left", async () => {
   await withServer(async ({ base, pages }) => {
     const a = await open(base, pages.a, "sess-a");
