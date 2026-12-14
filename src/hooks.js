@@ -60,6 +60,9 @@ export const HOOK_IN_FLIGHT_MS = 10_000;
 const WAKE_RECONNECT_ATTEMPTS = 10;
 // How long the wake hook waits before trying again after it could not record a wake.
 const WAKE_RECORD_RETRY_MS = 5000;
+// The pause after a wait reported feedback that the hook then did not get, doubling to the cap.
+const WAKE_EMPTY_TAKE_PAUSE_MS = 500;
+const WAKE_EMPTY_TAKE_PAUSE_MAX_MS = 8000;
 // Like a waiting poll: the first failed tries only wait for the server to come back.
 const WAKE_RECONNECT_WAIT_ONLY_ATTEMPTS = 4;
 // A page untouched for longer than this is not worth holding the agent's stop for.
@@ -413,6 +416,7 @@ export async function runWakeHook({
   const startedAt = Date.now();
   const deadline = startedAt + lifetimeMs - WAKE_DEADLINE_MARGIN_MS;
   let failures = 0;
+  let emptyTakes = 0;
   let replacedServer = false;
   const record = (/** @type {number} */ unprompted) =>
     writeWakeGuard(stateDirectory, sessionId, { unprompted, at: Date.now() }).then(
@@ -485,9 +489,12 @@ export async function runWakeHook({
       if (complete && response.delivery_id) acks.push({ key: page.key, deliveryId: response.delivery_id });
     }
     if (blocks.length === 0) {
-      // Someone else (a poll, the Stop hook, a prompt) took it first: no wake happened, so the
-      // count goes back, and the hook keeps waiting.
+      // Someone else (a poll, the Stop hook, a prompt) took it first, or every take failed: no wake
+      // happened, so the count goes back, and the hook keeps waiting. A take that keeps failing
+      // (the page's file is gone, say) would answer at once each time, so the pause grows.
       await record(guard.unprompted);
+      emptyTakes += 1;
+      await sleep(Math.min(WAKE_EMPTY_TAKE_PAUSE_MS * 2 ** (emptyTakes - 1), WAKE_EMPTY_TAKE_PAUSE_MAX_MS));
       continue;
     }
     // A failed write leaves the count one too high, which only delays an automatic wake.

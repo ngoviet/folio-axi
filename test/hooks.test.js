@@ -781,6 +781,24 @@ test("the wake hook waits again when someone else took the feedback first, with 
   });
 });
 
+test("feedback the hook keeps failing to take is retried with a growing pause, not in a tight loop", async () => {
+  await withStateDir(async (dir) => {
+    const result = await wake(dir, {
+      waits: Array.from({ length: 8 }, () => feedbackFor("a")),
+      takes: { [fileOf("a")]: Array.from({ length: 8 }, () => new Error("NOT_FOUND")) },
+    });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.calls.takes.length, 8);
+    assert.equal(result.calls.sleeps.length, 8, "a pause after every empty take");
+    for (let i = 1; i < result.calls.sleeps.length; i++) {
+      assert.ok(result.calls.sleeps[i] >= result.calls.sleeps[i - 1], `pause ${i} does not shrink`);
+    }
+    assert.ok(result.calls.sleeps[0] >= 250, `first pause ${result.calls.sleeps[0]} ms`);
+    assert.ok(Math.max(...result.calls.sleeps) <= 30_000);
+    assert.ok(result.calls.sleeps.at(-1) > result.calls.sleeps[0], "the pause grows");
+  });
+});
+
 test("a take refused by the page (another owner, a poll holding it) is skipped", async () => {
   await withStateDir(async (dir) => {
     const result = await wake(dir, {
