@@ -235,6 +235,9 @@ test("a restored batch keeps its note ids and mints none", async () => {
     );
     const again = await store.takeFeedback(key);
     assert.deepEqual(again.prompts, taken.prompts);
+    // Poll prints fields in stored order: the note id and its thread still lead after a restore.
+    assert.deepEqual(again.prompts.map(Object.keys), taken.prompts.map(Object.keys));
+    assert.deepEqual(Object.keys(again.prompts[1]).slice(0, 2), ["note", "reply_to"]);
     await store.queuePrompts(key, { prompts: [message("Next")] });
     assert.equal((await store.findByKey(key)).chat.at(-1).note_id, "n3");
   });

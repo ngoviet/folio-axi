@@ -357,7 +357,7 @@ export class SessionStore {
       }
     }
     const existingPrompts = Array.isArray(session.prompts) ? session.prompts : [];
-    const storedPrompts = restoring ? acceptedPrompts : acceptedPrompts.map(agentFacingPrompt);
+    const storedPrompts = restoring ? acceptedPrompts.map(noteFieldsFirst) : acceptedPrompts.map(agentFacingPrompt);
     session.prompts = restoring ? [...storedPrompts, ...existingPrompts] : [...existingPrompts, ...storedPrompts];
     // A sent note is no longer a draft, in any tab's stored record. Done here, under the same
     // lock as the accept, because the tab that queued it may close before it writes its emptied
@@ -1247,6 +1247,14 @@ function agentFacingPrompt(prompt) {
   if (!prompt || typeof prompt !== "object") return prompt;
   const rest = { ...prompt };
   delete rest.prompt_id;
+  return noteFieldsFirst(rest);
+}
+
+// The same order for a restored batch: its prompts come back through `normalizePrompt`, which puts
+// the note id and thread last, and poll prints fields in stored order.
+function noteFieldsFirst(prompt) {
+  if (!prompt || typeof prompt !== "object") return prompt;
+  const rest = { ...prompt };
   delete rest.note;
   delete rest.reply_to;
   return {
