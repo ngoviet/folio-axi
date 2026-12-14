@@ -12208,6 +12208,68 @@ test("sending an answer in a thread keeps the panel at that note instead of jump
   assert.equal(panelScroll.scrollTop, 1800);
 });
 
+// Words in a Reply box are the reviewer's, like text on an annotation card: Send & End warns once
+// before it ends without them, and an end over them never approves the page.
+function threadWithAnswer() {
+  return [threadRoot(), { role: "agent", text: "Done", html: "<p>Done</p>", at: THREAD_AT, reply_to: "n1" }];
+}
+
+function typeThreadReply(chrome, value, noteId = "n1") {
+  const log = chrome.element("chatLog");
+  if (!/thread-input/.test(log.children[0].innerHTML)) {
+    log.dispatch("click", { target: threadNode(["thread-reply"], noteId) });
+  }
+  log.dispatch("input", { target: threadNode(["thread-input"], noteId, { value }) });
+}
+
+test("an empty Send & End warns before it drops a reply typed in a thread, and never accepts over it", async () => {
+  const posts = [];
+  const chrome = await threadHarness(threadWithAnswer(), { fetchImpl: transcriptFetch(posts) });
+  const log = chrome.element("chatLog");
+  typeThreadReply(chrome, "Call it Audit");
+  // A box closed with Escape still holds the words.
+  log.dispatch("keydown", {
+    key: "Escape",
+    isComposing: false,
+    target: threadNode(["thread-input"], "n1"),
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  await clickSendAndEnd(chrome);
+
+  assert.deepEqual(postedSummary(posts), []);
+  assert.equal(chrome.element("chatInput").disabled, false, "the review stays open");
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /reply you typed under a note is not sent/);
+  assert.match(log.children[0].innerHTML, /data-note="n1">Call it Audit<\/textarea>/, "the box is open again");
+
+  // New words in the box ask again.
+  typeThreadReply(chrome, "Call it Audit only");
+  await clickSendAndEnd(chrome);
+  assert.deepEqual(postedSummary(posts), []);
+
+  // The second click is the reviewer's answer: end without it, and not as an approval.
+  await clickSendAndEnd(chrome);
+  assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["No further comments."] }]);
+  assert.equal(chrome.element("chatInput").disabled, true, "the review ended");
+});
+
+test("Send & End with queued notes warns before it drops a reply typed in a thread", async () => {
+  const posts = [];
+  const chrome = await threadHarness(threadWithAnswer(), { fetchImpl: transcriptFetch(posts) });
+  queueHeadingNote(chrome, "Separate note");
+  typeThreadReply(chrome, "Call it Audit");
+
+  await clickSendAndEnd(chrome);
+  assert.deepEqual(postedSummary(posts), []);
+  assert.match(chrome.element("sendHint").textContent, /reply you typed under a note is not sent/);
+
+  await clickSendAndEnd(chrome);
+  assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["Separate note"] }]);
+});
+
 // The artifact is untrusted: only the chrome's own Reply box answers inside a note's thread.
 test("a note the page queues with reply_to is an ordinary note, never an answer in a thread", async () => {
   const posted = [];

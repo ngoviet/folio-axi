@@ -1194,6 +1194,9 @@ const NO_FURTHER_COMMENTS_PROMPT = "No further comments.";
 // Shown instead of ending when an empty Send & End would approve a page still being filled in.
 const UNQUEUED_PAGE_WORK_HINT =
   "Something you entered on the page is not queued yet. Queue it there first, or press Send & End again to end without it.";
+// Shown instead of ending while a note's Reply box holds words: any Send & End would leave them unsent.
+const UNSENT_THREAD_REPLY_HINT =
+  "A reply you typed under a note is not sent yet. Send it there first, or press Send & End again to end without it.";
 // Armed by that warning, so the next click is the reviewer's answer; new page work disarms it.
 let endOverPageWorkConfirmed = false;
 
@@ -1461,6 +1464,35 @@ function canAnswerThreads() {
   return !ended && terminalSubmission === null;
 }
 
+// Words the reviewer typed in a note's Reply box and has not sent, in transcript order. Like text
+// on an annotation card they are the reviewer's: Send & End warns before it ends without them, an
+// end never approves the page over them, and a page that can no longer take them shows them for
+// Copy my answers.
+function unsentThreadReplies() {
+  const replies = [];
+  for (const [noteId, note] of noteBubbles) {
+    const text = String(threadDrafts.get(noteId) || "").trim();
+    if (text) replies.push({ noteId, note, text });
+  }
+  return replies;
+}
+
+function noteSelector(note) {
+  return String(note?.entry?.anchor?.selector || "");
+}
+
+// The Send & End warning points at words the reviewer may have closed away with Escape.
+function showUnsentThreadReplies() {
+  const replies = unsentThreadReplies();
+  if (!replies.length || !canAnswerThreads()) return;
+  for (const { noteId } of replies) {
+    if (openThreadEditors.has(noteId)) continue;
+    openThreadEditors.add(noteId);
+    renderNoteBubble(noteId);
+  }
+  scrollElementIntoView(replies[0].note.el);
+}
+
 // The reviewer's answers in this tab that have not reached the transcript yet, in queue order.
 function queuedThreadAnswers(noteId) {
   return queued.filter((prompt) => threadNoteId(prompt?.reply_to) === noteId);
@@ -1618,7 +1650,7 @@ function sendThreadReply(noteId) {
   const prompt = {
     uid: "",
     prompt: text,
-    selector: String(note.entry.anchor?.selector || ""),
+    selector: noteSelector(note),
     tag: "reply",
     text: noteQuote(note.entry),
     reply_to: noteId,
@@ -1657,9 +1689,13 @@ chatLog.addEventListener("input", (event) => {
   const noteId = threadNoteId(target.dataset?.note);
   if (!noteId || !openThreadEditors.has(noteId)) return;
   const text = String(target.value || "");
+  const held = unsentThreadReplies().length;
   if (text) threadDrafts.set(noteId, text);
   else threadDrafts.delete(noteId);
   persistThreadDrafts();
+  // New words are new work: a Send & End warning already given asks again.
+  endOverPageWorkConfirmed = false;
+  if (unsentThreadReplies().length !== held) renderAgentSession();
 });
 chatLog.addEventListener("keydown", (event) => {
   const target = /** @type {HTMLElement | null} */ (event.target);
@@ -1844,8 +1880,9 @@ function setAgentPresence(state) {
 }
 
 // Folio: what the user wrote that no agent has read - notes the server holds with no Seen stamp,
-// then notes still queued in this tab. Derived on every call, never tracked. An ending sentence
-// the chrome generated and has not delivered is not something the user wrote.
+// then notes still queued in this tab, then words left in a note's Reply box. Derived on every
+// call, never tracked. An ending sentence the chrome generated and has not delivered is not
+// something the user wrote.
 function unreadAnswers() {
   const sent = displayedChat
     .filter((entry) => entry && entry.role !== "agent" && hasReceipt(entry) && !entry.delivered_at)
@@ -1853,7 +1890,11 @@ function unreadAnswers() {
   const unsent = queued
     .filter((prompt) => !prompt[acceptancePromptField])
     .map((prompt) => ({ anchor: promptAnchor(prompt), text: String(prompt.prompt || attachmentOnlyText(prompt)) }));
-  return sent.concat(unsent);
+  const replies = unsentThreadReplies().map(({ note, text }) => ({
+    anchor: promptAnchor({ tag: "reply", text: noteQuote(note.entry), selector: noteSelector(note) }),
+    text,
+  }));
+  return sent.concat(unsent, replies);
 }
 
 // Plain text the user can paste into a new agent session. It is addressed to an agent, so it
@@ -1984,14 +2025,23 @@ function setReviewState(patch) {
 }
 
 function hasUnsentDraft() {
-  if (editingPromptId) return true;
+  if (editingPromptId || unsentThreadReplies().length > 0) return true;
   return Boolean(lastReviewState && lastReviewState.card && String(lastReviewState.card.text || "").trim());
 }
 
-// Work the page holds that no queued note carries: text or images on an open card, or an answer
-// picked inside `data-lavish-question` since the page last queued one.
+// Work on the artifact that no queued note carries: an open edit, text or images on an open card,
+// or an answer picked inside `data-lavish-question` since the page last queued one.
+function holdsArtifactWork() {
+  return (
+    Boolean(editingPromptId) ||
+    hasCardText(lastReviewState) ||
+    Boolean(lastReviewState?.held || lastReviewState?.unqueued)
+  );
+}
+
+// All the work the page holds that no queued note carries: the artifact's, and words in a Reply box.
 function holdsUnqueuedPageWork() {
-  return hasUnsentDraft() || Boolean(lastReviewState?.held || lastReviewState?.unqueued);
+  return holdsArtifactWork() || unsentThreadReplies().length > 0;
 }
 
 // The SDK looked for this draft's anchor in a loaded artifact and did not find it. Retiring a
@@ -2929,9 +2979,12 @@ function sendQueued(endAfter) {
   const acceptsEmptyReview = shouldEnd && sendFailureOwner?.kind !== "preparation";
   // An empty Send & End approves the page. Work left on it says otherwise, so warn once first.
   const approves = acceptsEmptyReview && !queued.length && preparations.length === 0;
-  if (approves && !endOverPageWorkConfirmed && holdsUnqueuedPageWork()) {
+  // Words in a Reply box are left unsent by any end, whatever else it delivers.
+  const threadWork = shouldEnd && unsentThreadReplies().length > 0;
+  if (!endOverPageWorkConfirmed && ((approves && holdsUnqueuedPageWork()) || threadWork)) {
     endOverPageWorkConfirmed = true;
-    showSendHint(UNQUEUED_PAGE_WORK_HINT, null, false);
+    showSendHint(approves && holdsArtifactWork() ? UNQUEUED_PAGE_WORK_HINT : UNSENT_THREAD_REPLY_HINT, null, false);
+    if (threadWork) showUnsentThreadReplies();
     return;
   }
   if (!queued.length && preparations.length === 0 && !acceptsEmptyReview) {
