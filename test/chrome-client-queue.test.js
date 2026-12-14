@@ -12270,6 +12270,58 @@ test("Send & End with queued notes warns before it drops a reply typed in a thre
   assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["Separate note"] }]);
 });
 
+test("a page ended elsewhere keeps the words typed in a Reply box readable and in Copy my answers", async () => {
+  const storage = new Map();
+  const chrome = await threadHarness(threadWithAnswer(), { storage });
+  typeThreadReply(chrome, "Call it <Audit> only");
+
+  chrome.eventSource().listeners.get("ended")({ data: JSON.stringify({ ended_by: "agent" }) });
+
+  const shown = (harness) => {
+    const [note] = harness.element("chatLog").children;
+    assert.doesNotMatch(note.innerHTML, /thread-input|thread-reply/, "the ended page takes no more answers");
+    assert.match(
+      note.innerHTML,
+      /class="thread-entry user queued draft"><small>Not sent<\/small>[\s\S]*Call it &lt;Audit&gt; only/,
+    );
+  };
+  shown(chrome);
+  assert.equal(chrome.element("endedCopyAnswers").hidden, false);
+  chrome.element("endedCopyAnswers").click();
+  await flushPromises();
+  assert.match(chrome.clipboardWrites.at(-1) || "", /1\. \[reply “Rename <this>”\] Call it <Audit> only/);
+
+  // A reload of the ended tab still shows them.
+  const reloaded = await threadHarness(threadWithAnswer(), {
+    storage,
+    sessionData: { initialEnded: true, initialEndedBy: "agent" },
+  });
+  shown(reloaded);
+  assert.equal(reloaded.element("endedCopyAnswers").hidden, false);
+});
+
+test("a Send & End that hands the review back also gives back the Reply box with its words", async () => {
+  const chrome = await threadHarness(threadWithAnswer(), {
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) return { ok: false, status: 503, json: async () => ({}) };
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  const log = chrome.element("chatLog");
+  typeThreadReply(chrome, "Call it Audit");
+  await clickSendAndEnd(chrome);
+  chrome.element("sendAndEnd").click();
+
+  // While Send & End holds the batch, a transcript sync redraws the note: the words stay readable.
+  chrome.eventSource().listeners.get("chat-sync")({ data: JSON.stringify({ chat: threadWithAnswer() }) });
+  assert.match(log.children[0].innerHTML, /Not sent<\/small>[\s\S]*Call it Audit/);
+
+  chrome.sendSnapshot("");
+  for (let i = 0; i < 5; i += 1) await flushPromises();
+  assert.equal(chrome.element("chatInput").disabled, false, "the end did not go through");
+  assert.match(log.children[0].innerHTML, /data-note="n1">Call it Audit<\/textarea>/, "the box is back");
+});
+
 // The artifact is untrusted: only the chrome's own Reply box answers inside a note's thread.
 test("a note the page queues with reply_to is an ordinary note, never an answer in a thread", async () => {
   const posted = [];

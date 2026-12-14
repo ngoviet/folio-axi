@@ -1493,6 +1493,14 @@ function showUnsentThreadReplies() {
   scrollElementIntoView(replies[0].note.el);
 }
 
+function unsentThreadReplyHtml(text) {
+  return (
+    '<div class="thread-entry user queued draft"><small>Not sent</small><div class="bubble-text">' +
+    escapeHtml(text) +
+    "</div></div>"
+  );
+}
+
 // The reviewer's answers in this tab that have not reached the transcript yet, in queue order.
 function queuedThreadAnswers(noteId) {
   return queued.filter((prompt) => threadNoteId(prompt?.reply_to) === noteId);
@@ -1557,7 +1565,12 @@ function renderNoteBubble(noteId, focusEditor = false) {
   const focus = threadFocusState();
   const pending = queuedThreadAnswers(noteId);
   const editing = openThreadEditors.has(noteId) && canAnswerThreads();
-  const entries = note.thread.map(threadEntryHtml).concat(pending.map(queuedThreadEntryHtml));
+  // Once the box cannot take them (the page ended, or Send & End holds the batch), the words typed
+  // in it stay readable here.
+  const unsent = canAnswerThreads() ? "" : String(threadDrafts.get(noteId) || "").trim();
+  const entries = note.thread
+    .map(threadEntryHtml)
+    .concat(pending.map(queuedThreadEntryHtml), unsent ? [unsentThreadReplyHtml(unsent)] : []);
   const offerReply = !editing && note.thread.length > 0 && canAnswerThreads();
   note.el.className = "bubble user" + (entries.length || editing ? " has-thread" : "");
   note.el.innerHTML =
@@ -3104,6 +3117,8 @@ function releaseTerminalSubmission(terminal) {
   afterQueuedPromptRemoved();
   persistTerminalReservation(false);
   render();
+  // A note redrawn while the batch was held shows its Reply words read-only; the box comes back.
+  for (const noteId of noteBubbles.keys()) renderNoteBubble(noteId);
 }
 
 function reportRejectedSend(submission, message) {
