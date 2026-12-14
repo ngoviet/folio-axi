@@ -882,6 +882,7 @@ test("each session's wake count is its own: another session's hook never erases 
         takes: { [fileOf("a")]: [batch("", failure)] },
       });
     // s2's hook starts first and answers only after s1 has woken twice without a person.
+    /** @type {(value: any) => void} */
     let answer = () => {};
     const s2Answer = new Promise((resolve) => (answer = resolve));
     const otherPage = ownedPage("b", { owner_session_id: "s2" });
