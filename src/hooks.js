@@ -373,8 +373,10 @@ function wakePages(sessions, sessionId) {
  * Folio A1: `folio-axi hook wake`, installed beside Stop with `asyncRewake`. Claude Code starts it
  * after every turn and keeps it in the background; exit 2 wakes the idle session with what the
  * hook wrote to stderr. It waits on the server (`deps.waitForFeedback`, which only reports pages)
- * and takes with `deps.takeFresh`, which never hands out a batch another taker has not acked, so
- * a poll or another hook never delivers the same batch. The caller writes `text` to stderr and
+ * and takes with `deps.take`, which never hands out a batch another taker has not acked, so a poll
+ * or another hook never delivers the same batch. The exception is a page the wait reports
+ * `stranded`: its batch was handed out and never acked, and `take(..., { stranded: true })` hands
+ * it over again (redelivered) a bounded number of times. The caller writes `text` to stderr and
  * acks `acks` only once that write succeeded; an exit 0 wakes nothing.
  * @param {{
  *   input: any,
@@ -382,7 +384,7 @@ function wakePages(sessions, sessionId) {
  *   stateDirectory: string,
  *   readSessions: () => Promise<any[]>,
  *   waitForFeedback: (sessionId: string, options: { startedAt: number, promptsOnly: boolean, timeoutMs: number }) => Promise<any>,
- *   takeFresh: (file: string, sessionId: string) => Promise<any>,
+ *   take: (file: string, sessionId: string, options?: { stranded?: boolean }) => Promise<any>,
  *   ensureServer?: () => Promise<unknown>,
  *   sleep?: (ms: number) => Promise<unknown>,
  *   lifetimeMs?: number,
@@ -396,7 +398,7 @@ export async function runWakeHook({
   stateDirectory,
   readSessions,
   waitForFeedback,
-  takeFresh,
+  take,
   ensureServer = async () => {},
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   lifetimeMs = WAKE_HOOK_TIMEOUT_SECONDS * 1000,
@@ -469,7 +471,7 @@ export async function runWakeHook({
       if (budget < 400 || typeof page?.file !== "string") break;
       let response;
       try {
-        response = await takeFresh(page.file, sessionId);
+        response = await take(page.file, sessionId, { stranded: page.stranded === true });
       } catch (error) {
         // NOT_OWNER (the page moved to another session) or LISTENER_ACTIVE (a poll has it).
         log(`take refused for ${page.file}: ${error?.message || error}`);

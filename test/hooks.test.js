@@ -653,7 +653,14 @@ async function wake(
   dir,
   { sessions = [ownedPage("a")], waits = [], takes = {}, env = {}, lifetimeMs = WAKE_DEADLINE_MARGIN_MS + 60_000 } = {},
 ) {
-  const calls = { waits: /** @type {any[]} */ ([]), takes: /** @type {string[]} */ ([]), ensured: 0, slept: 0 };
+  const calls = {
+    waits: /** @type {any[]} */ ([]),
+    takes: /** @type {string[]} */ ([]),
+    stranded: /** @type {boolean[]} */ ([]),
+    sleeps: /** @type {number[]} */ ([]),
+    ensured: 0,
+    slept: 0,
+  };
   const result = await runWakeHook({
     input: { session_id: "s1", cwd },
     env,
@@ -665,9 +672,10 @@ async function wake(
       if (next instanceof Error) throw next;
       return next;
     },
-    takeFresh: async (file, sessionId) => {
+    take: async (file, sessionId, { stranded = false } = {}) => {
       assert.equal(sessionId, "s1");
       calls.takes.push(file);
+      calls.stranded.push(stranded);
       const queue = takes[file] || [];
       const next = queue.shift() ?? { status: "waiting" };
       if (next instanceof Error) throw next;
@@ -676,8 +684,9 @@ async function wake(
     ensureServer: async () => {
       calls.ensured += 1;
     },
-    sleep: async () => {
+    sleep: async (ms) => {
       calls.slept += 1;
+      calls.sleeps.push(ms);
     },
     lifetimeMs,
   });
@@ -719,7 +728,7 @@ test("the wake hook stays out of the way when it is off, has no session, or the 
       stateDirectory: dir,
       readSessions: async () => [ownedPage("a")],
       waitForFeedback: async () => assert.fail("no session to wake"),
-      takeFresh: async () => assert.fail("no session to wake"),
+      take: async () => assert.fail("no session to wake"),
     });
     assert.equal(anonymous.exitCode, 0);
   });
@@ -741,6 +750,21 @@ test("the wake hook takes fresh feedback, hands it over with exit 2 and acks onl
     assert.deepEqual(result.acks, [{ key: "a", deliveryId: "d-make the header blue" }]);
     assert.equal(result.calls.waits[0].sessionId, "s1");
     assert.equal(result.calls.waits[0].promptsOnly, false);
+  });
+});
+
+test("a page whose batch is stranded is taken as stranded, and the wake says it is a redelivery", async () => {
+  await withStateDir(async (dir) => {
+    const result = await wake(dir, {
+      waits: [feedbackFor("a", { stranded: true })],
+      takes: { [fileOf("a")]: [batch("taken before, never acked", { redelivered: true })] },
+    });
+    assert.equal(result.exitCode, 2);
+    assert.deepEqual(result.calls.stranded, [true], "taken as stranded, not as fresh");
+    assert.match(result.text, /taken before, never acked/);
+    assert.match(result.text, /redelivered/);
+    const fresh = await wake(dir, { waits: [feedbackFor("a")], takes: { [fileOf("a")]: [batch("new")] } });
+    assert.deepEqual(fresh.calls.stranded, [false]);
   });
 });
 
@@ -852,7 +876,7 @@ test("each session's wake count is its own: another session's hook never erases 
         let calls = 0;
         return async () => (calls++ === 0 ? s2Answer : { status: "superseded" });
       })(),
-      takeFresh: async () => batch("", failure),
+      take: async () => batch("", failure),
       sleep: async () => {},
     });
     await new Promise((resolve) => setTimeout(resolve, 20));

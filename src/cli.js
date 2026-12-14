@@ -235,8 +235,9 @@ export function hookCommandPrefix(entry = fileURLToPath(new URL("../bin/folio-ax
 
 // Server calls for `folio-axi hook` (src/hook-main.js), which imports this module only once a
 // page has feedback waiting. `fresh` (the wake hook) never takes a batch another taker has not
-// acked; `inFlightMs` (the other hooks) leaves one that was handed out that recently.
-export async function hookPollOnce(file, sessionId, { fresh = false, inFlightMs = 0 } = {}) {
+// acked; `inFlightMs` (the other hooks) leaves one that was handed out that recently; `stranded`
+// (the wake hook, for a page its wait reported stranded) takes one nobody acked in time.
+export async function hookPollOnce(file, sessionId, { fresh = false, inFlightMs = 0, stranded = false } = {}) {
   const baseUrl = await ensureServer();
   const query = new URLSearchParams({
     file,
@@ -244,6 +245,7 @@ export async function hookPollOnce(file, sessionId, { fresh = false, inFlightMs 
     ack: "1",
     session_id: sessionId,
     ...(fresh ? { fresh: "1" } : {}),
+    ...(stranded ? { stranded: "1" } : {}),
     ...(inFlightMs > 0 ? { in_flight_ms: String(inFlightMs) } : {}),
   });
   return fetchJson(`${baseUrl}/api/poll?${query}`, { retries: 0 });

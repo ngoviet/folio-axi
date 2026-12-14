@@ -312,6 +312,52 @@ test("a page whose batch is unacked wakes nobody until the ack, then its fresh f
   });
 });
 
+test("a batch its taker never acked is stranded, not a reason to stop listening: it wakes at most twice", async () => {
+  await withServer(
+    async ({ base, pages }) => {
+      const a = await open(base, pages.a, "sess-a");
+      await sendPrompt(base, a.key, "taken and never acked");
+      // A poll (or a hook) takes the batch and dies before its ack.
+      const pollQuery = new URLSearchParams({ file: pages.a, timeoutMs: "0", ack: "1", session_id: "sess-a" });
+      const taken = await fetch(`${base}/api/poll?${pollQuery}`).then((res) => res.json());
+      await sendPrompt(base, a.key, "queued behind it");
+
+      const strandedTake = () =>
+        fetch(
+          `${base}/api/poll?${new URLSearchParams({ file: pages.a, timeoutMs: "0", ack: "1", session_id: "sess-a", stranded: "1" })}`,
+        ).then((res) => res.json());
+      for (const round of [1, 2]) {
+        const started = Date.now();
+        const answer = await wait(base, { session_id: "sess-a", started_at: String(started) }).done;
+        assert.equal(answer.status, "feedback", `round ${round}`);
+        assert.equal(answer.pages[0].stranded, true);
+        assert.ok(Date.now() - started >= 100, "only once the taker has had time to ack");
+        const again = await strandedTake();
+        assert.equal(again.delivery_id, taken.delivery_id);
+        assert.equal(again.redelivered, true);
+        assert.equal(again.prompts[0].prompt, "taken and never acked");
+        await tick(5);
+      }
+      // Two wakes for the same batch are the most it gets: no wake loop over a batch nobody acks.
+      const third = wait(base, { session_id: "sess-a", started_at: String(Date.now()) });
+      await tick(450);
+      assert.equal(third.settled, false, "a batch handed to the wake hook twice wakes nobody again");
+      assert.equal((await strandedTake()).status, "waiting", "and the stranded take refuses it too");
+
+      // Once it is acked, what queued behind it wakes the session as usual.
+      await fetch(`${base}/api/${a.key}/ack`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ delivery_id: taken.delivery_id }),
+      });
+      const fresh = await third.done;
+      assert.equal(fresh.status, "feedback");
+      assert.equal(fresh.pages[0].stranded, undefined);
+    },
+    { agentWaitStrandedMs: 150 },
+  );
+});
+
 test("prompts_only leaves a page with only artifact failures to the active session", async () => {
   await withServer(async ({ base, pages, stateFile }) => {
     const a = await open(base, pages.a, "sess-a");
@@ -595,7 +641,7 @@ test("a page the wake hook would not wake for is not shown as listened to", asyn
 
 const CLI = fileURLToPath(new URL("../bin/folio-axi.js", import.meta.url));
 
-async function withLiveServer(fn) {
+async function withLiveServer(fn, serverOptions = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "folio-wake-live-"));
   const stateDir = path.join(dir, "state");
   const configDir = path.join(dir, "claude");
@@ -613,6 +659,7 @@ async function withLiveServer(fn) {
     hosts: ["127.0.0.1"],
     log: () => {},
     idleTimeoutMs: null,
+    ...serverOptions,
   });
   const base = `http://127.0.0.1:${server.port}`;
   const env = (extra = {}) => ({
@@ -764,6 +811,38 @@ test("SessionEnd and a new turn's UserPromptSubmit both end a waiting wake hook"
     assert.deepEqual([(await second.exited).code, (await second.exited).stderr], [0, ""]);
   });
 });
+
+test(
+  "a batch a poll took and never acked wakes the idle session once stranded, marked redelivered",
+  { timeout: 60_000 },
+  async () => {
+    await withLiveServer(
+      async ({ page, stateFile, base, hook, waits }) => {
+        const { key } = await open(base, page, "sess-w");
+        await sendPrompt(base, key, "the poll died before its ack");
+        const query = new URLSearchParams({ file: page, timeoutMs: "0", ack: "1", session_id: "sess-w" });
+        const taken = await fetch(`${base}/api/poll?${query}`).then((res) => res.json());
+        assert.ok(taken.delivery_id);
+        const waking = hook("wake", { session_id: "sess-w" });
+        await waits(1);
+        // Bounded, so a hook that never wakes fails the test instead of holding the runner open.
+        const result = await Promise.race([
+          waking.exited,
+          tick(20_000).then(() => {
+            waking.child.kill();
+            assert.fail("the wake hook did not wake for the stranded batch");
+          }),
+        ]);
+        assert.equal(result.code, 2, result.stderr);
+        assert.match(result.stderr, /the poll died before its ack/);
+        assert.match(result.stderr, /redelivered/);
+        const session = await new SessionStore(stateFile).findByKey(key);
+        assert.equal(session.unacked_delivery, undefined, "acked by the wake hook this time");
+      },
+      { agentWaitStrandedMs: 300 },
+    );
+  },
+);
 
 test(
   "a wake hook whose Claude Code is gone leaves the batch unacked for the next taker",

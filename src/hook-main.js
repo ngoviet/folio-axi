@@ -286,7 +286,8 @@ async function runWakeCli() {
       stateDirectory: stateDir(),
       readSessions: readSessionsForWake,
       waitForFeedback: agentWait,
-      takeFresh: async (file, owner) => (await import("./cli.js")).hookPollOnce(file, owner, { fresh: true }),
+      take: async (file, owner, { stranded = false } = {}) =>
+        (await import("./cli.js")).hookPollOnce(file, owner, stranded ? { stranded: true } : { fresh: true }),
       ensureServer: async () => (await import("./cli.js")).hookEnsureServer(),
       log,
     });

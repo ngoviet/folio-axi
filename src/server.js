@@ -364,6 +364,7 @@ export async function serve({
   whiteboardAssetsDir = defaultWhiteboardAssetsDir(),
   staleOpenMs: staleOpenMsOption,
   staleSweepDelayMs = STALE_OPEN_SWEEP_DELAY_MS,
+  agentWaitStrandedMs = AGENT_WAIT_STRANDED_MS,
 } = {}) {
   // Keep the transport dependency off fast metadata paths such as `--version`.
   const { WebSocket, WebSocketServer } = await import("ws");
@@ -430,6 +431,7 @@ export async function serve({
     store,
     events,
     activePolls,
+    strandedMs: agentWaitStrandedMs,
     onConnectionsChanged: () => refreshIdleTimer(),
     onListenedChanged: (keys) => {
       for (const key of keys) events.emit("agent-presence", key, livePresence(key));
@@ -1173,10 +1175,19 @@ export async function serve({
       const ackable = req.query.ack === "1";
       // Folio: the hooks' one-shot takes. `fresh=1` (the wake hook) leaves a batch another taker has
       // not acked yet alone; `in_flight_ms` (the other hooks) leaves one handed out that recently.
+      // `stranded=1` (the wake hook, for a page its wait reported stranded) takes such a batch once
+      // its taker has had `agentWaitStrandedMs` to ack it, at most `MAX_WAKE_HANDOUTS` times.
+      const stranded = ackable && req.query.stranded === "1" && req.query.fresh !== "1";
       const takeOptions = {
         ackable,
         freshOnly: ackable && req.query.fresh === "1",
-        inFlightMs: ackable ? Math.max(0, Math.min(Number(req.query.in_flight_ms) || 0, 10 * 60 * 1000)) : 0,
+        inFlightMs: stranded
+          ? agentWaitStrandedMs
+          : ackable
+            ? Math.max(0, Math.min(Number(req.query.in_flight_ms) || 0, 10 * 60 * 1000))
+            : 0,
+        wake: ackable && (req.query.fresh === "1" || stranded),
+        maxWakeHandouts: stranded ? MAX_WAKE_HANDOUTS : 0,
       };
       const { holder, previousPresence, conflict, missing, invalidTakeover, noteMissing } =
         await pollOwnershipLock.runExclusive(async () => {
@@ -3538,6 +3549,24 @@ const AGENT_WAIT_EVENTS = ["feedback", "ended", "delivery-acked", "agent-presenc
 // nobody listening in between. Short, so a hook that died instead is not shown as a listener for long.
 export const AGENT_WAIT_HANDOFF_MS = 2000;
 
+// Folio A1: a batch handed out and not acked this long after its last hand-out is stranded: its
+// taker died or lost its ack, since every taker acks right after writing it out. The wake hook may
+// then hand it over, marked redelivered, but only MAX_WAKE_HANDOUTS times in all, so a batch that
+// is never acked cannot keep waking the session. A batch whose response was never written (`unsent`)
+// is stranded at once.
+export const AGENT_WAIT_STRANDED_MS = 30_000;
+export const MAX_WAKE_HANDOUTS = 2;
+
+/** When `session`'s unacked batch is stranded (ms since epoch); 0 for one never sent; null when never. */
+function strandedAt(session, strandedMs) {
+  const unacked = session?.unacked_delivery;
+  if (!unacked || typeof unacked !== "object") return null;
+  if (unacked.unsent === true) return 0;
+  if ((Number(unacked.wake_handouts) || 0) >= MAX_WAKE_HANDOUTS) return null;
+  const handedAt = Date.parse(unacked.handed_at || unacked.at || "");
+  return Number.isFinite(handedAt) ? handedAt + strandedMs : 0;
+}
+
 // Folio A1: a wait's start or a release time as the hook sent it, never later than now. Both set
 // the session's floor, so one value from the future would keep every later wait of it out.
 function agentWaitTime(value) {
@@ -3558,12 +3587,20 @@ function freshFailureCount(session) {
  * Folio A1: the waits of Claude Code's wake hooks (`/api/agent-wait`). Each agent session has at
  * most one; a wait started later replaces an earlier one, and `floors` keeps a replaced or
  * released wait from registering again. A wait only reports pages: an owned page with fresh
- * feedback, no poll holding it and no batch out with another taker. Taking stays with `/api/poll`.
+ * feedback, no poll holding it and no batch out with another taker, or one whose batch out is
+ * stranded (`strandedAt`), reported with `stranded: true`. Taking stays with `/api/poll`.
  * `listened` holds the pages a waiting hook would wake its session for (open, owned, no batch out),
  * which the review page shows as listening; `onListenedChanged` names the pages that changed.
- * @param {{ store: SessionStore, events: EventEmitter, activePolls: Map<string, any>, onConnectionsChanged: () => void, onListenedChanged?: (keys: string[]) => void }} options
+ * @param {{ store: SessionStore, events: EventEmitter, activePolls: Map<string, any>, strandedMs?: number, onConnectionsChanged: () => void, onListenedChanged?: (keys: string[]) => void }} options
  */
-function createAgentWaits({ store, events, activePolls, onConnectionsChanged, onListenedChanged = () => {} }) {
+function createAgentWaits({
+  store,
+  events,
+  activePolls,
+  strandedMs = AGENT_WAIT_STRANDED_MS,
+  onConnectionsChanged,
+  onListenedChanged = () => {},
+}) {
   /** @type {Map<string, { startedAt: number, finish: (body: any) => void }>} */
   const waits = new Map();
   /** @type {Map<string, number>} */
@@ -3636,8 +3673,11 @@ function createAgentWaits({ store, events, activePolls, onConnectionsChanged, on
     let again = false;
     /** @type {NodeJS.Timeout | null} */
     let timer = null;
+    /** Looks again when a batch out with another taker becomes stranded. @type {NodeJS.Timeout | null} */
+    let strandTimer = null;
     const cleanup = (handOff = false) => {
       if (timer) clearTimeout(timer);
+      if (strandTimer) clearTimeout(strandTimer);
       for (const name of AGENT_WAIT_EVENTS) events.off(name, onChange);
       res.off("close", onClose);
       if (waits.get(sessionId) === holder) {
@@ -3674,25 +3714,59 @@ function createAgentWaits({ store, events, activePolls, onConnectionsChanged, on
             );
           }
           const fresh = (session) => freshPromptCount(session) > 0 || (!promptsOnly && freshFailureCount(session) > 0);
+          // A batch out with another taker that may still go to the session: stranded, or to be.
+          const strandable = (session) => {
+            const unacked = session.unacked_delivery;
+            if (!unacked || strandedAt(session, strandedMs) === null) return false;
+            const prompts = Array.isArray(unacked.prompts) ? unacked.prompts.length : 0;
+            const failures = Array.isArray(unacked.artifact_failures) ? unacked.artifact_failures.length : 0;
+            return prompts > 0 || (!promptsOnly && failures > 0);
+          };
           // A page the user ended with feedback still waiting counts: that is Send & End's last batch.
-          if (!owned.some((session) => session.status !== "ended" || fresh(session))) {
+          if (!owned.some((session) => session.status !== "ended" || fresh(session) || strandable(session))) {
             finish({ status: "idle" });
             return;
           }
-          const pages = owned.filter(
-            (session) => fresh(session) && !activePolls.has(session.key) && !session.unacked_delivery,
-          );
-          if (pages.length > 0) {
-            finish({
-              status: "feedback",
-              pages: pages.map((session) => ({
-                key: session.key,
-                file: session.file,
-                prompts: freshPromptCount(session),
-                failures: freshFailureCount(session),
-              })),
+          const now = Date.now();
+          let nextStrand = Infinity;
+          const pages = [];
+          for (const session of owned) {
+            if (activePolls.has(session.key)) continue;
+            const unacked = session.unacked_delivery;
+            if (!unacked) {
+              if (fresh(session)) {
+                pages.push({
+                  key: session.key,
+                  file: session.file,
+                  prompts: freshPromptCount(session),
+                  failures: freshFailureCount(session),
+                });
+              }
+              continue;
+            }
+            if (!strandable(session)) continue;
+            const at = /** @type {number} */ (strandedAt(session, strandedMs));
+            if (at > now) {
+              nextStrand = Math.min(nextStrand, at);
+              continue;
+            }
+            pages.push({
+              key: session.key,
+              file: session.file,
+              prompts: Array.isArray(unacked.prompts) ? unacked.prompts.length : 0,
+              failures: Array.isArray(unacked.artifact_failures) ? unacked.artifact_failures.length : 0,
+              stranded: true,
             });
+          }
+          if (pages.length > 0) {
+            finish({ status: "feedback", pages });
             return;
+          }
+          if (strandTimer) clearTimeout(strandTimer);
+          strandTimer = null;
+          if (Number.isFinite(nextStrand)) {
+            strandTimer = setTimeout(onChange, Math.max(0, nextStrand - Date.now()) + 20);
+            strandTimer.unref?.();
           }
         } while (again && !finished);
       } catch {

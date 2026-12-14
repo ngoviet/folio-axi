@@ -692,9 +692,15 @@ export class SessionStore {
    * Folio: `freshOnly` (the wake hook) never hands out a batch another taker has not acked: it
    * waits for that ack instead. `inFlightMs` (the other hooks) skips a batch handed out less than
    * that long ago, whose taker is about to ack it, so two takers never both deliver it.
+   * `wake` (the wake hook) counts its hand-outs on the batch (`wake_handouts`); with
+   * `maxWakeHandouts`, a batch it already handed out that often, never acked, is not handed to it
+   * again, so a batch nobody acks cannot keep waking the session.
    * @returns {Promise<any>}
    */
-  async takeFeedback(key, { ackable = false, freshOnly = false, inFlightMs = 0 } = {}) {
+  async takeFeedback(
+    key,
+    { ackable = false, freshOnly = false, inFlightMs = 0, wake = false, maxWakeHandouts = 0 } = {},
+  ) {
     return this.runExclusive(async () => {
       const state = await this.readState();
       const session = state.sessions[key];
@@ -710,10 +716,15 @@ export class SessionStore {
         const handedAt = Date.parse(unacked.handed_at || unacked.at || "");
         const inFlight = !neverSent && Number.isFinite(handedAt) && Date.now() - handedAt < inFlightMs;
         if (freshOnly || inFlight) return { status: "waiting" };
+        const wakeHandouts = Number(unacked.wake_handouts) || 0;
+        if (wake && maxWakeHandouts > 0 && !neverSent && wakeHandouts >= maxWakeHandouts) {
+          return { status: "waiting" };
+        }
         retainDeliveredAttachments(session, unacked.prompts, Date.now());
         if (neverSent) {
           delete unacked.unsent;
         }
+        if (wake) unacked.wake_handouts = wakeHandouts + 1;
         // Every hand-out restarts the in-flight window, so the state is always written.
         unacked.handed_at = new Date().toISOString();
         await this.writeState(state);
@@ -767,6 +778,7 @@ export class SessionStore {
           prompts,
           artifact_failures: artifactFailures,
           dom_snapshot: domSnapshot,
+          ...(wake ? { wake_handouts: 1 } : {}),
         };
       }
       // Delivery clears pending prompts, so retain the attachment ids for a bounded
