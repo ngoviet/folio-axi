@@ -12270,6 +12270,98 @@ test("Send & End with queued notes warns before it drops a reply typed in a thre
   assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["Separate note"] }]);
 });
 
+// A visible layout-fix preparation failure is the one thing an empty Send & End must not talk over,
+// so there it ends nothing; a warning about a Reply box must not stand in for that failure.
+function failingLayoutPreparation(posts) {
+  const transcript = transcriptFetch(posts);
+  return async (url, init) =>
+    String(url).endsWith("/layout-warnings/queue") ? { ok: false, status: 500 } : transcript(url, init);
+}
+
+async function failLayoutPreparation(chrome) {
+  chrome.eventSource().listeners.get("layout-warnings")({ data: JSON.stringify({ warnings: [warningPayload()] }) });
+  const [row] = chrome.warningRows();
+  row.children[0].checked = true;
+  row.children[0].dispatch("change");
+  await chrome.element("warningsQueueButton").onclick();
+  await flushPromises();
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+}
+
+test("a Send & End that cannot end keeps a layout-fix failure showing over words in a Reply box", async () => {
+  const posts = [];
+  const chrome = await threadHarness(threadWithAnswer(), { fetchImpl: failingLayoutPreparation(posts) });
+  await failLayoutPreparation(chrome);
+  typeThreadReply(chrome, "Call it Audit");
+
+  for (const click of [1, 2, 3]) {
+    await clickSendAndEnd(chrome);
+    assert.match(
+      chrome.element("sendHint").textContent,
+      /could not prepare the selected layout fixes/i,
+      `click ${click}`,
+    );
+  }
+  assert.deepEqual(postedSummary(posts), []);
+  assert.equal(chrome.element("chatInput").disabled, false);
+});
+
+test("a Send & End that cannot end keeps a layout-fix failure showing over text on a card", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({ fetchImpl: failingLayoutPreparation(posts) });
+  await failLayoutPreparation(chrome);
+  reportPageWork(chrome, { card: { selector: "h1", text: "Fix the numbers" } });
+
+  for (const click of [1, 2, 3]) {
+    await clickSendAndEnd(chrome);
+    assert.match(
+      chrome.element("sendHint").textContent,
+      /could not prepare the selected layout fixes/i,
+      `click ${click}`,
+    );
+  }
+  assert.deepEqual(postedSummary(posts), []);
+});
+
+test("the Reply box warning gives back the layout-fix failure it covered once the end goes ahead", async () => {
+  const posts = [];
+  const chrome = await threadHarness(threadWithAnswer(), { fetchImpl: failingLayoutPreparation(posts) });
+  await failLayoutPreparation(chrome);
+  queueHeadingNote(chrome, "Separate note");
+  typeThreadReply(chrome, "Call it Audit");
+
+  await clickSendAndEnd(chrome);
+  assert.deepEqual(postedSummary(posts), []);
+  assert.match(chrome.element("sendHint").textContent, /reply you typed under a note is not sent/);
+
+  await clickSendAndEnd(chrome);
+  assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["Separate note"] }]);
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+});
+
+test("answering or emptying the Reply box takes its Send & End warning down", async () => {
+  // With a failure showing underneath, the failure comes back.
+  const posts = [];
+  const failing = await threadHarness(threadWithAnswer(), { fetchImpl: failingLayoutPreparation(posts) });
+  await failLayoutPreparation(failing);
+  queueHeadingNote(failing, "Separate note");
+  typeThreadReply(failing, "Call it Audit");
+  await clickSendAndEnd(failing);
+  assert.match(failing.element("sendHint").textContent, /reply you typed under a note is not sent/);
+  failing.element("chatLog").dispatch("click", { target: threadNode(["thread-send"], "n1") });
+  assert.equal(failing.element("sendHint").hidden, false);
+  assert.match(failing.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+
+  // Without one, the warning simply goes.
+  const chrome = await threadHarness(threadWithAnswer(), { fetchImpl: transcriptFetch([]) });
+  typeThreadReply(chrome, "Call it Audit");
+  await clickSendAndEnd(chrome);
+  assert.equal(chrome.element("sendHint").hidden, false);
+  typeThreadReply(chrome, "");
+  assert.equal(chrome.element("sendHint").hidden, true, "no reply is left unsent");
+});
+
 test("a page ended elsewhere keeps the words typed in a Reply box readable and in Copy my answers", async () => {
   const storage = new Map();
   const chrome = await threadHarness(threadWithAnswer(), { storage });

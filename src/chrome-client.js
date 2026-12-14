@@ -1199,11 +1199,22 @@ const UNSENT_THREAD_REPLY_HINT =
   "A reply you typed under a note is not sent yet. Send it there first, or press Send & End again to end without it.";
 // Armed by that warning, so the next click is the reviewer's answer; new page work disarms it.
 let endOverPageWorkConfirmed = false;
-// The hint showing is that warning: an end from anywhere makes it untrue, so the end takes it down.
-let endWarningShown = false;
+// Which of those warnings the hint shows ("page" or "thread"), if any. An end from anywhere makes
+// it untrue, and so does sending or emptying the Reply box it is about, so each takes it down.
+/** @type {"" | "page" | "thread"} */
+let endWarningShown = "";
+// The persistent failure `sendFailureOwner` owns, which a warning may cover for one click.
+let sendFailureMessage = "";
+
+// The warning goes, and a failure it covered shows again: that failure still stands.
+function retireEndWarning() {
+  if (!endWarningShown) return;
+  if (sendFailureOwner && sendFailureMessage) showSendHint(sendFailureMessage, null, false);
+  else hideSendHint(true);
+}
 
 function showSendHint(message = DEFAULT_SEND_HINT, holdMs = 2600, focusInput = true) {
-  endWarningShown = false;
+  endWarningShown = "";
   sendHint.textContent = message;
   sendHint.hidden = false;
   clearTimeout(sendHintTimer);
@@ -1225,7 +1236,7 @@ function showSendHint(message = DEFAULT_SEND_HINT, holdMs = 2600, focusInput = t
 
 function hideSendHint(force = false) {
   if (sendHintPersistent && force !== true) return;
-  endWarningShown = false;
+  endWarningShown = "";
   clearTimeout(sendHintTimer);
   sendHint.hidden = true;
   sendHint.textContent = DEFAULT_SEND_HINT;
@@ -1267,6 +1278,7 @@ function showPersistentSendFailure(message, requireQueuedFeedback = false, owner
   const nextOrder = Number(owner?.operation?.order) || 0;
   if (owner?.kind !== "preparation" && currentOrder > nextOrder) return;
   sendFailureOwner = owner;
+  sendFailureMessage = message;
   showSendHint(message, null, false);
 }
 
@@ -1664,6 +1676,7 @@ function sendThreadReply(noteId) {
   threadDrafts.delete(noteId);
   persistThreadDrafts();
   openThreadEditors.delete(noteId);
+  retireThreadWarningWhenAnswered();
   const prompt = {
     uid: "",
     prompt: text,
@@ -1712,8 +1725,14 @@ chatLog.addEventListener("input", (event) => {
   persistThreadDrafts();
   // New words are new work: a Send & End warning already given asks again.
   endOverPageWorkConfirmed = false;
+  retireThreadWarningWhenAnswered();
   if (unsentThreadReplies().length !== held) renderAgentSession();
 });
+
+// The Reply box warning is about words that are no longer there once the last box is sent or emptied.
+function retireThreadWarningWhenAnswered() {
+  if (endWarningShown === "thread" && unsentThreadReplies().length === 0) retireEndWarning();
+}
 chatLog.addEventListener("keydown", (event) => {
   const target = /** @type {HTMLElement | null} */ (event.target);
   if (!target || typeof target.closest !== "function" || !target.closest(".thread-input")) return;
@@ -2996,12 +3015,16 @@ function sendQueued(endAfter) {
   const acceptsEmptyReview = shouldEnd && sendFailureOwner?.kind !== "preparation";
   // An empty Send & End approves the page. Work left on it says otherwise, so warn once first.
   const approves = acceptsEmptyReview && !queued.length && preparations.length === 0;
-  // Words in a Reply box are left unsent by any end, whatever else it delivers.
-  const threadWork = shouldEnd && unsentThreadReplies().length > 0;
+  // Words in a Reply box are left unsent by any end, whatever else it delivers. The warning is only
+  // for a click that would end: one that ends nothing (a layout-fix failure showing, nothing queued)
+  // must not cover that failure with a promise the next click cannot keep.
+  const ends = acceptsEmptyReview || queued.length > 0 || preparations.length > 0;
+  const threadWork = shouldEnd && ends && unsentThreadReplies().length > 0;
   if (!endOverPageWorkConfirmed && ((approves && holdsUnqueuedPageWork()) || threadWork)) {
     endOverPageWorkConfirmed = true;
-    showSendHint(approves && holdsArtifactWork() ? UNQUEUED_PAGE_WORK_HINT : UNSENT_THREAD_REPLY_HINT, null, false);
-    endWarningShown = true;
+    const pageWork = approves && holdsArtifactWork();
+    showSendHint(pageWork ? UNQUEUED_PAGE_WORK_HINT : UNSENT_THREAD_REPLY_HINT, null, false);
+    endWarningShown = pageWork ? "page" : "thread";
     if (threadWork) showUnsentThreadReplies();
     return;
   }
@@ -3010,6 +3033,7 @@ function sendQueued(endAfter) {
     return;
   }
   if (!sendFailureOwner) hideSendHint(true);
+  else retireEndWarning();
   if (shouldEnd) {
     const terminal = {
       prompts: [],
@@ -4207,7 +4231,7 @@ function markSessionEnded() {
   if (presenceBanner) presenceBanner.hidden = true;
   if (handoffBanner) handoffBanner.hidden = true;
   if (outdatedBanner) outdatedBanner.hidden = true;
-  if (endWarningShown && !sendHint.hidden) hideSendHint(true);
+  if (!sendHint.hidden) retireEndWarning();
   // What this tab holds stays readable (and copyable); the ended page takes no further drafts.
   clearTimeout(draftSaveTimer);
   draftSaveTimer = undefined;
