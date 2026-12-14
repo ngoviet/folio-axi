@@ -105,6 +105,14 @@ const VI_EXACT = {
   Save: "Lưu",
   "Edit queued prompt": "Sửa ghi chú đang chờ",
   "Remove queued prompt": "Xoá ghi chú đang chờ",
+  // Note threads
+  Reply: "Trả lời",
+  "Reply to this note": "Trả lời ghi chú này",
+  "Send reply": "Gửi trả lời",
+  "Remove queued reply": "Xoá câu trả lời đang chờ",
+  "Not sent": "Chưa gửi",
+  "A reply you typed under a note is not sent yet. Send it there first, or press Send & End again to end without it.":
+    "Câu trả lời bạn gõ dưới một ghi chú chưa được gửi. Gửi nó ở đó trước, hoặc bấm Gửi và kết thúc lần nữa để kết thúc mà không gửi nó.",
   "Image expired": "Ảnh đã hết hạn",
   "Uploading…": "Đang tải lên…",
   Retry: "Thử lại",

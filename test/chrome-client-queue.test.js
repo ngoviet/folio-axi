@@ -9085,6 +9085,7 @@ test("the chrome's queued anchor agrees with the server's transcript anchor for 
       target: { type: "layout-warnings", warnings: [{ id: "a" }, { id: "b" }] },
     },
     { prompt: "note", selector: "", tag: "message", text: "Freeform message" },
+    { prompt: "Shorter", selector: "h2#phase-1", tag: "reply", text: "Rename this heading to Inventory" },
   ];
   const unescape = (value) =>
     value
@@ -11931,4 +11932,550 @@ test("a reload keeps this tab's local queue over its own older server copy", asy
     "the removal reaches the server now",
   );
   assert.equal(write.review_state, null);
+});
+
+// Note threads (docs/reference.md): an agent reply aimed at a note, and the reviewer's answers to
+// it, render inside that note's bubble; Reply opens an editor there and sends only that answer.
+
+const THREAD_AT = "2026-09-15T00:00:00.000Z";
+
+function threadRoot(extra = {}) {
+  return {
+    role: "user",
+    kind: "annotation",
+    text: "Rename <this>",
+    at: THREAD_AT,
+    note_id: "n1",
+    anchor: { kind: "element", label: "<h2>", excerpt: "Phase 1", selector: "h2#a" },
+    delivered_at: THREAD_AT,
+    delivered_seq: 1,
+    ...extra,
+  };
+}
+
+// A node inside the conversation log, as its delegated listeners see it: `closest` answers for the
+// classes of the thread part the test names, carrying that note's id.
+function threadNode(classes, note, props = {}) {
+  return {
+    ...props,
+    dataset: { note },
+    closest(selector) {
+      const wanted = String(selector).split(".").filter(Boolean);
+      return wanted.every((name) => classes.includes(name)) ? { dataset: { note } } : null;
+    },
+  };
+}
+
+function threadHarness(initialChat, extra = {}) {
+  return createChromeHarness({ ...extra, sessionData: { ...defaultSessionData, initialChat, ...extra.sessionData } });
+}
+
+test("a note's thread renders inside the note: agent replies as html, the reviewer's answers as text", async () => {
+  const chrome = await threadHarness([
+    threadRoot(),
+    {
+      role: "agent",
+      text: "Renamed **it**",
+      html: "<p>Renamed <strong>it</strong></p>",
+      at: THREAD_AT,
+      reply_to: "n1",
+    },
+    {
+      role: "user",
+      kind: "reply",
+      text: "<i>shorter</i>",
+      at: THREAD_AT,
+      note_id: "n2",
+      reply_to: "n1",
+      anchor: { kind: "reply", label: "reply", excerpt: "Rename <this>", selector: "h2#a" },
+    },
+    { role: "agent", text: "General", html: "<p>General</p>", at: THREAD_AT },
+  ]);
+
+  const bubbles = chrome.element("chatLog").children;
+  assert.equal(bubbles.length, 2, "the thread lives inside its note; only the untargeted reply stands alone");
+  const [note, general] = bubbles;
+  assert.match(note.className, /\bhas-thread\b/);
+  assert.match(note.innerHTML, /Rename &lt;this&gt;/);
+  const thread = note.innerHTML.slice(note.innerHTML.indexOf('class="thread"'));
+  assert.ok(thread.indexOf("Renamed <strong>it</strong>") < thread.indexOf("&lt;i&gt;shorter&lt;/i&gt;"), thread);
+  assert.match(thread, /<div class="chat-md"><p>Renamed <strong>it<\/strong><\/p><\/div>/);
+  assert.doesNotMatch(note.innerHTML, /<i>shorter<\/i>/, "the reviewer's own words are never markup");
+  assert.doesNotMatch(thread, /anchor-kind/, "an answer inside its thread does not repeat what it answers");
+  assert.match(note.innerHTML, /class="thread-reply"[^>]*data-note="n1"/);
+  assert.match(general.innerHTML, /<p>General<\/p>/);
+});
+
+test("a thread answer whose note left the transcript stands alone and says what it answered", async () => {
+  const chrome = await threadHarness([
+    {
+      role: "user",
+      kind: "reply",
+      text: "Shorter",
+      at: THREAD_AT,
+      note_id: "n7",
+      reply_to: "n1",
+      anchor: { kind: "reply", label: "reply", excerpt: "Rename the heading" },
+    },
+    { role: "agent", text: "Done", html: "<p>Done</p>", at: THREAD_AT, reply_to: "n1" },
+  ]);
+  const bubbles = chrome.element("chatLog").children;
+  assert.equal(bubbles.length, 2);
+  assert.match(bubbles[0].innerHTML, /<span class="anchor-kind">reply<\/span>/);
+  assert.match(bubbles[0].innerHTML, /Rename the heading/);
+  assert.match(bubbles[1].className, /\bagent\b/);
+});
+
+test("Reply opens an editor in the thread and sends only that answer, tied to its note", async () => {
+  const posted = [];
+  const chrome = await threadHarness([threadRoot()], {
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/prompts")) {
+        posted.push(JSON.parse(init.body));
+        return new Promise(() => {});
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  // A note queued from the page waits for the composer's Send, not for this answer.
+  queueHeadingNote(chrome, "Separate note");
+
+  const log = chrome.element("chatLog");
+  log.dispatch("click", { target: threadNode(["thread-reply"], "n1") });
+  const [note] = log.children;
+  assert.match(note.innerHTML, /<textarea class="thread-input" aria-label="Reply to this note" data-note="n1">/);
+  log.dispatch("input", { target: threadNode(["thread-input"], "n1", { value: "Shorter, please" }) });
+  log.dispatch("click", { target: threadNode(["thread-send"], "n1") });
+
+  // Until the transcript carries it, the answer reads Sending inside its thread, not in the queue.
+  assert.match(note.innerHTML, /class="thread-entry user queued"[\s\S]*Sending…[\s\S]*Shorter, please/);
+  assert.doesNotMatch(note.innerHTML, /thread-input/, "the editor closes once the answer is on its way");
+  assert.doesNotMatch(chrome.element("queuedLog").innerHTML, /Shorter, please/);
+
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+  assert.equal(posted.length, 1);
+  assert.deepEqual(publicPostedBody(posted[0]).prompts, [
+    { uid: "", prompt: "Shorter, please", selector: "h2#a", tag: "reply", text: "Rename <this>", reply_to: "n1" },
+  ]);
+  assert.deepEqual(
+    publicQueued(chrome).map((prompt) => prompt.prompt),
+    ["Separate note", "Shorter, please"],
+  );
+});
+
+test("the thread editor sends on Enter, keeps a new line on Shift+Enter, and Escape keeps the words", async () => {
+  const posted = [];
+  const chrome = await threadHarness([threadRoot()], {
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/prompts")) posted.push(JSON.parse(init.body));
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  const log = chrome.element("chatLog");
+  const key = (name, shiftKey = false) => {
+    const event = {
+      key: name,
+      shiftKey,
+      isComposing: false,
+      target: threadNode(["thread-input"], "n1"),
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {},
+    };
+    log.dispatch("keydown", event);
+    return event;
+  };
+  log.dispatch("click", { target: threadNode(["thread-reply"], "n1") });
+  log.dispatch("input", { target: threadNode(["thread-input"], "n1", { value: "Half a thought" }) });
+  assert.equal(key("Enter", true).defaultPrevented, false, "Shift+Enter is a new line");
+  key("Escape");
+  assert.doesNotMatch(log.children[0].innerHTML, /thread-input/);
+  log.dispatch("click", { target: threadNode(["thread-reply"], "n1") });
+  assert.match(log.children[0].innerHTML, /data-note="n1">Half a thought<\/textarea>/, "the words come back");
+  assert.equal(key("Enter").defaultPrevented, true);
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].prompts[0].prompt, "Half a thought");
+});
+
+test("a live agent reply aimed at a note joins that note's thread", async () => {
+  const chrome = await threadHarness([threadRoot()]);
+  chrome.eventSource().listeners.get("agent-reply")({
+    data: JSON.stringify({ role: "agent", text: "Renamed", html: "<p>Renamed</p>", at: THREAD_AT, reply_to: "n1" }),
+  });
+  const bubbles = chrome.element("chatLog").children;
+  assert.equal(bubbles.length, 1);
+  assert.match(bubbles[0].innerHTML, /class="thread"[\s\S]*<p>Renamed<\/p>/);
+});
+
+test("an ended page shows its threads and offers no Reply", async () => {
+  const chrome = await threadHarness(
+    [threadRoot(), { role: "agent", text: "Done", html: "<p>Done</p>", at: THREAD_AT, reply_to: "n1" }],
+    { sessionData: { initialEnded: true, initialEndedBy: "user" } },
+  );
+  const [note] = chrome.element("chatLog").children;
+  assert.match(note.innerHTML, /<p>Done<\/p>/);
+  assert.doesNotMatch(note.innerHTML, /thread-reply/);
+  chrome.element("chatLog").dispatch("click", { target: threadNode(["thread-reply"], "n1") });
+  assert.doesNotMatch(chrome.element("chatLog").children[0].innerHTML, /thread-input/);
+});
+
+test("words in a Reply box come back open after a reload of the tab, and leave once sent", async () => {
+  const storage = new Map();
+  const chat = [threadRoot(), { role: "agent", text: "Done", html: "<p>Done</p>", at: THREAD_AT, reply_to: "n1" }];
+  const first = await threadHarness(chat, { storage });
+  first.element("chatLog").dispatch("click", { target: threadNode(["thread-reply"], "n1") });
+  first.element("chatLog").dispatch("input", { target: threadNode(["thread-input"], "n1", { value: "Not yet" }) });
+
+  const reloaded = await threadHarness(chat, { storage });
+  const log = reloaded.element("chatLog");
+  assert.match(log.children[0].innerHTML, /data-note="n1">Not yet<\/textarea>/);
+  log.dispatch("click", { target: threadNode(["thread-send"], "n1") });
+  const again = await threadHarness(chat, { storage });
+  assert.doesNotMatch(again.element("chatLog").children[0].innerHTML, /thread-input/);
+});
+
+test("a transcript sync keeps each thread under its note and an answer that failed to send", async () => {
+  const chrome = await threadHarness([threadRoot()], {
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) return { ok: false, status: 503, json: async () => ({}) };
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  const log = chrome.element("chatLog");
+  const agentAnswer = { role: "agent", text: "Renamed", html: "<p>Renamed</p>", at: THREAD_AT, reply_to: "n1" };
+  chrome.eventSource().listeners.get("chat-sync")({ data: JSON.stringify({ chat: [threadRoot(), agentAnswer] }) });
+  assert.equal(log.children.length, 1);
+  assert.match(log.children[0].innerHTML, /<p>Renamed<\/p>/);
+
+  log.dispatch("click", { target: threadNode(["thread-reply"], "n1") });
+  log.dispatch("input", { target: threadNode(["thread-input"], "n1", { value: "Shorter" }) });
+  log.dispatch("click", { target: threadNode(["thread-send"], "n1") });
+  chrome.sendSnapshot("uid=1 body");
+  for (let i = 0; i < 5; i += 1) await flushPromises();
+
+  // The send failed: the answer stays in its thread, removable, and the composer's Send retries it.
+  assert.match(
+    log.children[0].innerHTML,
+    /class="thread-entry user queued"><small>Queued <button class="thread-remove"/,
+  );
+  chrome.eventSource().listeners.get("chat-sync")({ data: JSON.stringify({ chat: [threadRoot(), agentAnswer] }) });
+  assert.match(log.children[0].innerHTML, /thread-entry user queued[\s\S]*Shorter/);
+  assert.doesNotMatch(chrome.element("queuedLog").innerHTML, /Shorter/);
+
+  const identity = chrome.queued()[0].prompt_id;
+  log.dispatch("click", {
+    target: { closest: (selector) => (selector === ".thread-remove" ? { dataset: { prompt: identity } } : null) },
+    stopPropagation() {},
+  });
+  assert.equal(chrome.queued().length, 0);
+  assert.doesNotMatch(log.children[0].innerHTML, /Shorter/);
+});
+
+test("sending an answer in a thread keeps the panel at that note instead of jumping to the queue", async () => {
+  const chrome = await threadHarness(
+    [threadRoot(), { role: "agent", text: "Done", html: "<p>Done</p>", at: THREAD_AT, reply_to: "n1" }],
+    {
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/prompts")) {
+          return {
+            ok: true,
+            json: async () => ({ status: "queued", chat: [], ack_ids: [chrome.queued()[0]?.prompt_id] }),
+          };
+        }
+        return { ok: true, json: async () => ({}) };
+      },
+    },
+  );
+  const panelScroll = chrome.element("panelScroll");
+  panelScroll.scrollHeight = 1800;
+  panelScroll.scrollTop = 120;
+  const log = chrome.element("chatLog");
+  log.dispatch("click", { target: threadNode(["thread-reply"], "n1") });
+  log.dispatch("input", { target: threadNode(["thread-input"], "n1", { value: "Shorter" }) });
+  log.dispatch("click", { target: threadNode(["thread-send"], "n1") });
+  chrome.sendSnapshot("uid=1 body");
+  for (let i = 0; i < 5; i += 1) await flushPromises();
+  assert.equal(chrome.queued().length, 0, "the answer was accepted");
+  assert.equal(panelScroll.scrollTop, 120);
+
+  // A note queued from the page still brings the panel down to the queue.
+  queueHeadingNote(chrome, "Another note");
+  assert.equal(panelScroll.scrollTop, 1800);
+});
+
+// Words in a Reply box are the reviewer's, like text on an annotation card: Send & End warns once
+// before it ends without them, and an end over them never approves the page.
+function threadWithAnswer() {
+  return [threadRoot(), { role: "agent", text: "Done", html: "<p>Done</p>", at: THREAD_AT, reply_to: "n1" }];
+}
+
+function typeThreadReply(chrome, value, noteId = "n1") {
+  const log = chrome.element("chatLog");
+  if (!/thread-input/.test(log.children[0].innerHTML)) {
+    log.dispatch("click", { target: threadNode(["thread-reply"], noteId) });
+  }
+  log.dispatch("input", { target: threadNode(["thread-input"], noteId, { value }) });
+}
+
+test("an empty Send & End warns before it drops a reply typed in a thread, and never accepts over it", async () => {
+  const posts = [];
+  const chrome = await threadHarness(threadWithAnswer(), { fetchImpl: transcriptFetch(posts) });
+  const log = chrome.element("chatLog");
+  typeThreadReply(chrome, "Call it Audit");
+  // A box closed with Escape still holds the words.
+  log.dispatch("keydown", {
+    key: "Escape",
+    isComposing: false,
+    target: threadNode(["thread-input"], "n1"),
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  await clickSendAndEnd(chrome);
+
+  assert.deepEqual(postedSummary(posts), []);
+  assert.equal(chrome.element("chatInput").disabled, false, "the review stays open");
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /reply you typed under a note is not sent/);
+  assert.match(log.children[0].innerHTML, /data-note="n1">Call it Audit<\/textarea>/, "the box is open again");
+
+  // New words in the box ask again.
+  typeThreadReply(chrome, "Call it Audit only");
+  await clickSendAndEnd(chrome);
+  assert.deepEqual(postedSummary(posts), []);
+
+  // The second click is the reviewer's answer: end without it, and not as an approval.
+  await clickSendAndEnd(chrome);
+  assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["No further comments."] }]);
+  assert.equal(chrome.element("chatInput").disabled, true, "the review ended");
+});
+
+test("Send & End with queued notes warns before it drops a reply typed in a thread", async () => {
+  const posts = [];
+  const chrome = await threadHarness(threadWithAnswer(), { fetchImpl: transcriptFetch(posts) });
+  queueHeadingNote(chrome, "Separate note");
+  typeThreadReply(chrome, "Call it Audit");
+
+  await clickSendAndEnd(chrome);
+  assert.deepEqual(postedSummary(posts), []);
+  assert.match(chrome.element("sendHint").textContent, /reply you typed under a note is not sent/);
+
+  await clickSendAndEnd(chrome);
+  assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["Separate note"] }]);
+});
+
+test("a Reply box warning answered once still warns about text on a card before an empty Send & End", async () => {
+  const posts = [];
+  const chrome = await threadHarness(threadWithAnswer(), { fetchImpl: transcriptFetch(posts) });
+  reportPageWork(chrome, { card: { selector: "h1", text: "Fix the numbers" } });
+  queueHeadingNote(chrome, "Separate note");
+  typeThreadReply(chrome, "Call it Audit");
+
+  // With a note queued the click would not approve the page, so only the Reply box is named.
+  await clickSendAndEnd(chrome);
+  assert.match(chrome.element("sendHint").textContent, /reply you typed under a note is not sent/);
+
+  // Without it the next click would approve the page over the card, which no warning has named yet.
+  chrome.element("queued-remove-0").dispatch("click", { stopPropagation() {} });
+  await clickSendAndEnd(chrome);
+  assert.deepEqual(postedSummary(posts), []);
+  assert.equal(chrome.element("chatInput").disabled, false, "the review stays open");
+  assert.match(chrome.element("sendHint").textContent, /not queued yet/);
+
+  await clickSendAndEnd(chrome);
+  assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["No further comments."] }]);
+});
+
+// A visible layout-fix preparation failure is the one thing an empty Send & End must not talk over,
+// so there it ends nothing; a warning about a Reply box must not stand in for that failure.
+function failingLayoutPreparation(posts) {
+  const transcript = transcriptFetch(posts);
+  return async (url, init) =>
+    String(url).endsWith("/layout-warnings/queue") ? { ok: false, status: 500 } : transcript(url, init);
+}
+
+async function failLayoutPreparation(chrome) {
+  chrome.eventSource().listeners.get("layout-warnings")({ data: JSON.stringify({ warnings: [warningPayload()] }) });
+  const [row] = chrome.warningRows();
+  row.children[0].checked = true;
+  row.children[0].dispatch("change");
+  await chrome.element("warningsQueueButton").onclick();
+  await flushPromises();
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+}
+
+test("a Send & End that cannot end keeps a layout-fix failure showing over words in a Reply box", async () => {
+  const posts = [];
+  const chrome = await threadHarness(threadWithAnswer(), { fetchImpl: failingLayoutPreparation(posts) });
+  await failLayoutPreparation(chrome);
+  typeThreadReply(chrome, "Call it Audit");
+
+  for (const click of [1, 2, 3]) {
+    await clickSendAndEnd(chrome);
+    assert.match(
+      chrome.element("sendHint").textContent,
+      /could not prepare the selected layout fixes/i,
+      `click ${click}`,
+    );
+  }
+  assert.deepEqual(postedSummary(posts), []);
+  assert.equal(chrome.element("chatInput").disabled, false);
+});
+
+test("a Send & End that cannot end keeps a layout-fix failure showing over text on a card", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({ fetchImpl: failingLayoutPreparation(posts) });
+  await failLayoutPreparation(chrome);
+  reportPageWork(chrome, { card: { selector: "h1", text: "Fix the numbers" } });
+
+  for (const click of [1, 2, 3]) {
+    await clickSendAndEnd(chrome);
+    assert.match(
+      chrome.element("sendHint").textContent,
+      /could not prepare the selected layout fixes/i,
+      `click ${click}`,
+    );
+  }
+  assert.deepEqual(postedSummary(posts), []);
+});
+
+test("the Reply box warning gives back the layout-fix failure it covered once the end goes ahead", async () => {
+  const posts = [];
+  const chrome = await threadHarness(threadWithAnswer(), { fetchImpl: failingLayoutPreparation(posts) });
+  await failLayoutPreparation(chrome);
+  queueHeadingNote(chrome, "Separate note");
+  typeThreadReply(chrome, "Call it Audit");
+
+  await clickSendAndEnd(chrome);
+  assert.deepEqual(postedSummary(posts), []);
+  assert.match(chrome.element("sendHint").textContent, /reply you typed under a note is not sent/);
+
+  await clickSendAndEnd(chrome);
+  assert.deepEqual(postedSummary(posts), [{ end: true, prompts: ["Separate note"] }]);
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+});
+
+test("answering or emptying the Reply box takes its Send & End warning down", async () => {
+  // With a failure showing underneath, the failure comes back.
+  const posts = [];
+  const failing = await threadHarness(threadWithAnswer(), { fetchImpl: failingLayoutPreparation(posts) });
+  await failLayoutPreparation(failing);
+  queueHeadingNote(failing, "Separate note");
+  typeThreadReply(failing, "Call it Audit");
+  await clickSendAndEnd(failing);
+  assert.match(failing.element("sendHint").textContent, /reply you typed under a note is not sent/);
+  failing.element("chatLog").dispatch("click", { target: threadNode(["thread-send"], "n1") });
+  assert.equal(failing.element("sendHint").hidden, false);
+  assert.match(failing.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+
+  // Without one, the warning simply goes.
+  const chrome = await threadHarness(threadWithAnswer(), { fetchImpl: transcriptFetch([]) });
+  typeThreadReply(chrome, "Call it Audit");
+  await clickSendAndEnd(chrome);
+  assert.equal(chrome.element("sendHint").hidden, false);
+  typeThreadReply(chrome, "");
+  assert.equal(chrome.element("sendHint").hidden, true, "no reply is left unsent");
+});
+
+test("a page ended elsewhere keeps the words typed in a Reply box readable and in Copy my answers", async () => {
+  const storage = new Map();
+  const chrome = await threadHarness(threadWithAnswer(), { storage });
+  typeThreadReply(chrome, "Call it <Audit> only");
+
+  chrome.eventSource().listeners.get("ended")({ data: JSON.stringify({ ended_by: "agent" }) });
+
+  const shown = (harness) => {
+    const [note] = harness.element("chatLog").children;
+    assert.doesNotMatch(note.innerHTML, /thread-input|thread-reply/, "the ended page takes no more answers");
+    assert.match(
+      note.innerHTML,
+      /class="thread-entry user queued draft"><small>Not sent<\/small>[\s\S]*Call it &lt;Audit&gt; only/,
+    );
+  };
+  shown(chrome);
+  assert.equal(chrome.element("endedCopyAnswers").hidden, false);
+  chrome.element("endedCopyAnswers").click();
+  await flushPromises();
+  assert.match(chrome.clipboardWrites.at(-1) || "", /1\. \[reply “Rename <this>”\] Call it <Audit> only/);
+
+  // A reload of the ended tab still shows them.
+  const reloaded = await threadHarness(threadWithAnswer(), {
+    storage,
+    sessionData: { initialEnded: true, initialEndedBy: "agent" },
+  });
+  shown(reloaded);
+  assert.equal(reloaded.element("endedCopyAnswers").hidden, false);
+});
+
+test("a Send & End warning that no longer applies goes when the page is ended elsewhere", async () => {
+  const chrome = await threadHarness(threadWithAnswer());
+  typeThreadReply(chrome, "Call it Audit");
+  await clickSendAndEnd(chrome);
+  assert.equal(chrome.element("sendHint").hidden, false);
+
+  chrome.eventSource().listeners.get("ended")({ data: JSON.stringify({ ended_by: "agent" }) });
+  assert.equal(chrome.element("sendHint").hidden, true, "there is no Send & End left to press again");
+  assert.match(chrome.element("chatLog").children[0].innerHTML, /Not sent<\/small>/, "the words stay");
+});
+
+test("a Send & End that hands the review back also gives back the Reply box with its words", async () => {
+  const chrome = await threadHarness(threadWithAnswer(), {
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) return { ok: false, status: 503, json: async () => ({}) };
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  const log = chrome.element("chatLog");
+  typeThreadReply(chrome, "Call it Audit");
+  await clickSendAndEnd(chrome);
+  chrome.element("sendAndEnd").click();
+
+  // Once Send & End holds the batch, the open box takes no more words; they stay readable instead.
+  assert.doesNotMatch(log.children[0].innerHTML, /thread-input/);
+  assert.match(log.children[0].innerHTML, /Not sent<\/small>[\s\S]*Call it Audit/);
+
+  // While Send & End holds the batch, a transcript sync redraws the note: the words stay readable.
+  chrome.eventSource().listeners.get("chat-sync")({ data: JSON.stringify({ chat: threadWithAnswer() }) });
+  assert.match(log.children[0].innerHTML, /Not sent<\/small>[\s\S]*Call it Audit/);
+
+  chrome.sendSnapshot("");
+  for (let i = 0; i < 5; i += 1) await flushPromises();
+  assert.equal(chrome.element("chatInput").disabled, false, "the end did not go through");
+  assert.match(log.children[0].innerHTML, /data-note="n1">Call it Audit<\/textarea>/, "the box is back");
+});
+
+// The artifact is untrusted: only the chrome's own Reply box answers inside a note's thread.
+test("a note the page queues with reply_to is an ordinary note, never an answer in a thread", async () => {
+  const posted = [];
+  const chrome = await threadHarness(
+    [threadRoot(), { role: "agent", text: "Done", html: "<p>Done</p>", at: THREAD_AT, reply_to: "n1" }],
+    {
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith("/prompts")) posted.push(JSON.parse(init.body));
+        return { ok: true, json: async () => ({}) };
+      },
+    },
+  );
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Forged answer", selector: "h2#a", tag: "h2", text: "Phase 1", reply_to: "n1" },
+  });
+
+  assert.equal(chrome.queued().length, 1);
+  assert.equal("reply_to" in chrome.queued()[0], false);
+  assert.match(chrome.element("queuedLog").innerHTML, /Forged answer/, "it waits in the queue like any note");
+  assert.doesNotMatch(chrome.element("chatLog").children[0].innerHTML, /Forged answer/, "not inside the thread");
+
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+  assert.equal(posted.length, 1);
+  assert.equal("reply_to" in posted[0].prompts[0], false);
 });

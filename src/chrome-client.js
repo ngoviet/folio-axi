@@ -24,6 +24,9 @@ const draftTabStorageKey = "folio-axi:draft-tab:" + key;
 // come back; storage that filled up can keep the small tab id while the newest notes reached only
 // the server, and then the server copy is merged.
 const draftLocalSavedStorageKey = "folio-axi:draft-local-saved:" + key;
+// Words typed into a note thread's Reply box and not sent yet, by note id, so a reload of this
+// tab opens those boxes again with the words in them.
+const threadDraftStorageKey = "folio-axi:thread-drafts:" + key;
 const localDraftSavedAtBoot = loadJsonState(draftLocalSavedStorageKey, false) === true;
 const localDraftWriteOk = { queue: true, reviewState: true };
 // Unsent notes other tabs left on the server. Closing a tab (or an in-app browser discarding it)
@@ -318,6 +321,18 @@ let nextSendOperationOrder = 0;
 let workingBubble = null;
 let displayedChat = initialChat.slice();
 let chatRevision = initialChatRevision;
+// Note threads (docs/reference.md, Note threads): every displayed note the agent can answer by its
+// id, with the transcript entries that answer it, in order. Rebuilt whenever the log is.
+/** @type {Map<string, { el: HTMLElement, entry: any, thread: any[] }>} */
+let noteBubbles = new Map();
+// Open Reply boxes and their unsent words, by note id. A box closed with Escape keeps its words.
+const threadDrafts = loadThreadDrafts();
+const openThreadEditors = new Set(threadDrafts.keys());
+// Notes whose bubble showed a queued answer at the last render, so render() rebuilds only those.
+let threadQueuedNotes = new Set();
+// The queue markup render() last drew; null until the first render, which always scrolls.
+/** @type {string | null} */
+let renderedQueuedHtml = null;
 // Settlement is by per-submission identity, not displayed content: two tabs can queue notes
 // whose chat projection is identical (same selected text under one container, different range
 // boundaries) without settling each other, and a reload after a lost POST response still
@@ -874,6 +889,10 @@ function promptAnchor(prompt) {
   const target = prompt?.target && typeof prompt.target === "object" ? prompt.target : null;
   const selector = boundAnchorText(prompt?.selector, ANCHOR_SELECTOR_MAX);
   const withSelector = (anchor) => (selector ? { ...anchor, selector } : anchor);
+  // An answer inside a note's thread quotes that note in `text`.
+  if (tag === "reply") {
+    return withSelector({ kind: "reply", label: "reply", excerpt: boundAnchorText(prompt.text, ANCHOR_EXCERPT_MAX) });
+  }
   if (tag === "whiteboard") {
     const index = Number(target?.diagramIndex);
     const excerpt = Number.isInteger(index) && index >= 0 ? "Diagram " + (index + 1) : prompt.text;
@@ -1034,7 +1053,16 @@ function render() {
         }
       : null;
   editFocusPending = false;
-  queuedLog.innerHTML = queued.map((prompt, index) => queuedBubbleHtml(prompt, index)).join("");
+  // An answer to a note on screen waits inside that note's thread, not here.
+  const queuedHtml = queued
+    .map((prompt, index) => (isQueuedThreadAnswer(prompt) ? "" : queuedBubbleHtml(prompt, index)))
+    .join("");
+  // The queue sits at the bottom of the panel, so the panel follows it there when it changes. An
+  // answer sent inside a thread leaves the queue as it was, and the reviewer stays at that note.
+  const queueChanged = queuedHtml !== renderedQueuedHtml;
+  renderedQueuedHtml = queuedHtml;
+  queuedLog.innerHTML = queuedHtml;
+  renderQueuedThreads();
 
   for (const button of queuedLog.querySelectorAll(".queued-remove")) {
     const removeButton = /** @type {HTMLButtonElement} */ (button);
@@ -1061,7 +1089,7 @@ function render() {
   postQueuedAnchors();
   postQueuedQuestions();
   updateSendState();
-  scrollPanelToBottom();
+  if (queueChanged) scrollPanelToBottom();
   renderSheetSummary();
   renderAgentSession();
 }
@@ -1082,6 +1110,9 @@ function updateSendState() {
   chatInput.disabled = ended || terminalReserved;
   chatAttachButton.disabled = ended || terminalReserved;
   endButton.disabled = ended || terminalReserved;
+  for (const button of chatLog.querySelectorAll(".thread-reply,.thread-send")) {
+    /** @type {HTMLButtonElement} */ (button).disabled = ended || terminalReserved;
+  }
   if (warningsQueueButton) updateWarningSelectionState();
 }
 
@@ -1163,10 +1194,29 @@ const NO_FURTHER_COMMENTS_PROMPT = "No further comments.";
 // Shown instead of ending when an empty Send & End would approve a page still being filled in.
 const UNQUEUED_PAGE_WORK_HINT =
   "Something you entered on the page is not queued yet. Queue it there first, or press Send & End again to end without it.";
-// Armed by that warning, so the next click is the reviewer's answer; new page work disarms it.
-let endOverPageWorkConfirmed = false;
+// Shown instead of ending while a note's Reply box holds words: any Send & End would leave them unsent.
+const UNSENT_THREAD_REPLY_HINT =
+  "A reply you typed under a note is not sent yet. Send it there first, or press Send & End again to end without it.";
+// Armed by that warning, so the next click is the reviewer's answer; new page work disarms it. The
+// page warning answers for all the page held, the Reply box one only for the words in Reply boxes.
+/** @type {"" | "page" | "thread"} */
+let endConfirmedOver = "";
+// Which of those warnings the hint shows ("page" or "thread"), if any. An end from anywhere makes
+// it untrue, and so does sending or emptying the Reply box it is about, so each takes it down.
+/** @type {"" | "page" | "thread"} */
+let endWarningShown = "";
+// The persistent failure `sendFailureOwner` owns, which a warning may cover for one click.
+let sendFailureMessage = "";
+
+// The warning goes, and a failure it covered shows again: that failure still stands.
+function retireEndWarning() {
+  if (!endWarningShown) return;
+  if (sendFailureOwner && sendFailureMessage) showSendHint(sendFailureMessage, null, false);
+  else hideSendHint(true);
+}
 
 function showSendHint(message = DEFAULT_SEND_HINT, holdMs = 2600, focusInput = true) {
+  endWarningShown = "";
   sendHint.textContent = message;
   sendHint.hidden = false;
   clearTimeout(sendHintTimer);
@@ -1188,6 +1238,7 @@ function showSendHint(message = DEFAULT_SEND_HINT, holdMs = 2600, focusInput = t
 
 function hideSendHint(force = false) {
   if (sendHintPersistent && force !== true) return;
+  endWarningShown = "";
   clearTimeout(sendHintTimer);
   sendHint.hidden = true;
   sendHint.textContent = DEFAULT_SEND_HINT;
@@ -1229,6 +1280,7 @@ function showPersistentSendFailure(message, requireQueuedFeedback = false, owner
   const nextOrder = Number(owner?.operation?.order) || 0;
   if (owner?.kind !== "preparation" && currentOrder > nextOrder) return;
   sendFailureOwner = owner;
+  sendFailureMessage = message;
   showSendHint(message, null, false);
 }
 
@@ -1369,13 +1421,336 @@ function addChat(entry, shouldScroll = true) {
   const text = String(entry.text || "");
   if (!text && !(role === "agent" ? entry.html : attachmentCount(entry) || entry.anchor)) return;
 
+  // An answer to a note on screen joins that note's thread. One whose note has left the
+  // transcript stands alone, and a reviewer's answer then says what it answered.
+  const replyTo = threadNoteId(entry.reply_to);
+  const note = replyTo ? noteBubbles.get(replyTo) : null;
+  if (note) {
+    note.thread.push({ ...entry, role, text });
+    renderNoteBubble(replyTo);
+    if (shouldScroll) scrollElementIntoView(note.el);
+    return note.el;
+  }
+
   const el = document.createElement("div");
   el.className = "bubble " + role;
-  el.innerHTML = chatBubbleHtml({ ...entry, role, text });
+  const noteId = role === "user" && !replyTo ? threadNoteId(entry.note_id) : "";
+  if (noteId) {
+    noteBubbles.set(noteId, { el, entry: { ...entry, role, text }, thread: [] });
+    renderNoteBubble(noteId);
+  } else {
+    el.innerHTML = chatBubbleHtml({ ...entry, role, text });
+  }
   chatLog.appendChild(el);
   if (shouldScroll) scrollElementIntoView(el);
   return el;
 }
+
+// A note id as the server mints it (`n` and a sequence number, src/chat-messages.js), or "".
+function threadNoteId(value) {
+  return typeof value === "string" && /^n[1-9]\d{0,8}$/.test(value) ? value : "";
+}
+
+// What an answer in a note's thread quotes of that note: the server's `noteQuote`, which
+// replaces it on arrival with the same words.
+function noteQuote(entry) {
+  return boundAnchorText(String(entry?.text || "").trim() || entry?.anchor?.excerpt || "", 280);
+}
+
+function loadThreadDrafts() {
+  const stored = loadJsonState(threadDraftStorageKey, {});
+  const drafts = new Map();
+  if (!stored || typeof stored !== "object") return drafts;
+  for (const [noteId, text] of Object.entries(stored)) {
+    if (threadNoteId(noteId) && typeof text === "string") drafts.set(noteId, text);
+  }
+  return drafts;
+}
+
+function persistThreadDrafts() {
+  try {
+    if (threadDrafts.size)
+      sessionStorage.setItem(threadDraftStorageKey, JSON.stringify(Object.fromEntries(threadDrafts)));
+    else sessionStorage.removeItem(threadDraftStorageKey);
+  } catch {
+    // The open box still holds the words; only a reload of this tab would lose them.
+  }
+}
+
+// Replies can be written only on a live page, and not while Send & End holds the batch.
+function canAnswerThreads() {
+  return !ended && terminalSubmission === null;
+}
+
+// Words the reviewer typed in a note's Reply box and has not sent, in transcript order. Like text
+// on an annotation card they are the reviewer's: Send & End warns before it ends without them, an
+// end never approves the page over them, and a page that can no longer take them shows them for
+// Copy my answers.
+function unsentThreadReplies() {
+  const replies = [];
+  for (const [noteId, note] of noteBubbles) {
+    const text = String(threadDrafts.get(noteId) || "").trim();
+    if (text) replies.push({ noteId, note, text });
+  }
+  return replies;
+}
+
+function noteSelector(note) {
+  return String(note?.entry?.anchor?.selector || "");
+}
+
+// The Send & End warning points at words the reviewer may have closed away with Escape.
+function showUnsentThreadReplies() {
+  const replies = unsentThreadReplies();
+  if (!replies.length || !canAnswerThreads()) return;
+  for (const { noteId } of replies) {
+    if (openThreadEditors.has(noteId)) continue;
+    openThreadEditors.add(noteId);
+    renderNoteBubble(noteId);
+  }
+  scrollElementIntoView(replies[0].note.el);
+}
+
+function unsentThreadReplyHtml(text) {
+  return (
+    '<div class="thread-entry user queued draft"><small>Not sent</small><div class="bubble-text">' +
+    escapeHtml(text) +
+    "</div></div>"
+  );
+}
+
+// The reviewer's answers in this tab that have not reached the transcript yet, in queue order.
+function queuedThreadAnswers(noteId) {
+  return queued.filter((prompt) => threadNoteId(prompt?.reply_to) === noteId);
+}
+
+function isQueuedThreadAnswer(prompt) {
+  return noteBubbles.has(threadNoteId(prompt?.reply_to));
+}
+
+function threadEntryHtml(entry) {
+  if (entry.role === "agent") return '<div class="thread-entry agent">' + chatBubbleHtml(entry) + "</div>";
+  return (
+    '<div class="thread-entry user"><small>You</small>' +
+    userBubbleTextHtml(entry, entry.text) +
+    bubbleAttachmentsHtml(entry) +
+    receiptHtml(entry) +
+    "</div>"
+  );
+}
+
+// An answer on its way, labelled like a queued note. Once the send is over and it is still here
+// (the send failed), it can be removed, or sent again with the composer's Send.
+function queuedThreadEntryHtml(prompt) {
+  const sending = isPromptSending(prompt);
+  const removable = !sending && canAnswerThreads();
+  return (
+    '<div class="thread-entry user queued"><small>' +
+    (sending ? "Sending…" : "Queued") +
+    (removable
+      ? ' <button class="thread-remove" type="button" aria-label="Remove queued reply" data-prompt="' +
+        escapeHtml(promptIdentity(prompt)) +
+        '">' +
+        REMOVE_ICON_SVG +
+        "</button>"
+      : "") +
+    "</small>" +
+    userBubbleTextHtml(prompt, prompt.prompt) +
+    "</div>"
+  );
+}
+
+function threadEditorHtml(noteId) {
+  return (
+    '<div class="thread-editor"><textarea class="thread-input" aria-label="Reply to this note" data-note="' +
+    noteId +
+    '">' +
+    escapeHtml(threadDrafts.get(noteId) || "") +
+    '</textarea><div class="queued-edit-actions"><button class="queued-edit-cancel thread-cancel" type="button" data-note="' +
+    noteId +
+    '">Cancel</button><button class="queued-edit-save thread-send" type="button" data-note="' +
+    noteId +
+    '">Send reply</button></div></div>'
+  );
+}
+
+// The note, then its thread: the agent's answers (server-rendered html, as in any agent bubble)
+// and the reviewer's (always escaped), then this tab's answers on their way, then the Reply box.
+// Reply is offered once the thread has begun: it answers what the agent said about the note.
+function renderNoteBubble(noteId, focusEditor = false) {
+  const note = noteBubbles.get(noteId);
+  if (!note) return;
+  const focus = threadFocusState();
+  const pending = queuedThreadAnswers(noteId);
+  const editing = openThreadEditors.has(noteId) && canAnswerThreads();
+  // Once the box cannot take them (the page ended, or Send & End holds the batch), the words typed
+  // in it stay readable here.
+  const unsent = canAnswerThreads() ? "" : String(threadDrafts.get(noteId) || "").trim();
+  const entries = note.thread
+    .map(threadEntryHtml)
+    .concat(pending.map(queuedThreadEntryHtml), unsent ? [unsentThreadReplyHtml(unsent)] : []);
+  const offerReply = !editing && note.thread.length > 0 && canAnswerThreads();
+  note.el.className = "bubble user" + (entries.length || editing ? " has-thread" : "");
+  note.el.innerHTML =
+    chatBubbleHtml(note.entry) +
+    (entries.length || editing
+      ? '<div class="thread">' + entries.join("") + (editing ? threadEditorHtml(noteId) : "") + "</div>"
+      : "") +
+    (offerReply
+      ? '<div class="thread-actions"><button class="thread-reply" type="button" aria-label="Reply to this note" data-note="' +
+        noteId +
+        '">Reply</button></div>'
+      : "");
+  if (focus?.noteId === noteId) restoreThreadFocus(focus);
+  else if (editing && focusEditor) focusThreadEditor(noteId);
+}
+
+// Which thread control has keyboard focus (a note's Reply box, with the caret, or its Reply
+// button), so a redraw of the note or of the whole log can give it back.
+function threadFocusState() {
+  const active = /** @type {HTMLTextAreaElement | null} */ (document.activeElement);
+  const noteId = threadNoteId(active?.dataset?.note);
+  if (!active || !noteId || !active.classList) return null;
+  if (active.classList.contains("thread-reply")) return { noteId, input: false, caret: null };
+  if (!active.classList.contains("thread-input")) return null;
+  return {
+    noteId,
+    input: true,
+    caret: {
+      start: active.selectionStart,
+      end: active.selectionEnd,
+      direction: active.selectionDirection,
+      scrollTop: active.scrollTop,
+    },
+  };
+}
+
+function restoreThreadFocus(focus) {
+  const note = noteBubbles.get(focus.noteId);
+  if (!note) return;
+  if (focus.input) focusThreadEditor(focus.noteId, focus.caret);
+  else /** @type {HTMLElement | null} */ (note.el.querySelector?.(".thread-reply") || null)?.focus();
+}
+
+function focusThreadEditor(noteId, caret = null) {
+  const input = /** @type {HTMLTextAreaElement | null} */ (
+    noteBubbles.get(noteId)?.el.querySelector?.(".thread-input") || null
+  );
+  if (!input) return;
+  input.focus();
+  if (caret) {
+    input.setSelectionRange?.(caret.start, caret.end, caret.direction);
+    input.scrollTop = caret.scrollTop;
+  } else {
+    input.setSelectionRange?.(input.value.length, input.value.length);
+  }
+}
+
+function renderQueuedThreads() {
+  const notes = new Set(queued.map((prompt) => threadNoteId(prompt?.reply_to)).filter((id) => noteBubbles.has(id)));
+  for (const noteId of new Set([...notes, ...threadQueuedNotes])) renderNoteBubble(noteId);
+  threadQueuedNotes = notes;
+}
+
+function openThreadEditor(noteId) {
+  if (!noteBubbles.has(noteId) || !canAnswerThreads()) return;
+  openThreadEditors.add(noteId);
+  renderNoteBubble(noteId, true);
+}
+
+// Closing keeps the words: Reply opens the box again with them.
+function closeThreadEditor(noteId) {
+  if (!openThreadEditors.delete(noteId)) return;
+  renderNoteBubble(noteId);
+  /** @type {HTMLElement | null} */ (noteBubbles.get(noteId)?.el.querySelector?.(".thread-reply") || null)?.focus();
+}
+
+// Sends this one answer at once, tied to its note; notes waiting in the queue stay there for the
+// composer's Send. The server checks the note and quotes it for the agent.
+function sendThreadReply(noteId) {
+  const note = noteBubbles.get(noteId);
+  if (!note || !canAnswerThreads() || !openThreadEditors.has(noteId)) return;
+  const text = String(threadDrafts.get(noteId) || "").trim();
+  if (!text) {
+    focusThreadEditor(noteId);
+    return;
+  }
+  threadDrafts.delete(noteId);
+  persistThreadDrafts();
+  openThreadEditors.delete(noteId);
+  retireThreadWarningWhenAnswered();
+  const prompt = {
+    uid: "",
+    prompt: text,
+    selector: noteSelector(note),
+    tag: "reply",
+    text: noteQuote(note.entry),
+    reply_to: noteId,
+  };
+  pushQueuedPrompt(prompt);
+  requestSnapshot("submit", [prompt], false, null);
+  render();
+  // Keyboard focus stays at the note, on the control that answers it again.
+  /** @type {HTMLElement | null} */ (note.el.querySelector?.(".thread-reply") || null)?.focus();
+}
+
+function removeQueuedThreadReply(identity, event) {
+  const index = queued.findIndex((prompt) => isQueuedThreadAnswer(prompt) && promptIdentity(prompt) === identity);
+  if (index !== -1) removeQueuedPrompt(index, event);
+}
+
+chatLog.addEventListener("click", (event) => {
+  const target = /** @type {Element | null} */ (event.target);
+  if (!target || typeof target.closest !== "function") return;
+  const noteOf = (selector) => {
+    const control = /** @type {HTMLElement | null} */ (target.closest(selector));
+    return control ? String(control.dataset.note || "") : null;
+  };
+  const reply = noteOf(".thread-reply");
+  if (reply !== null) return openThreadEditor(reply);
+  const send = noteOf(".thread-send");
+  if (send !== null) return sendThreadReply(send);
+  const cancel = noteOf(".thread-cancel");
+  if (cancel !== null) return closeThreadEditor(cancel);
+  const remove = /** @type {HTMLElement | null} */ (target.closest(".thread-remove"));
+  if (remove) removeQueuedThreadReply(String(remove.dataset.prompt || ""), event);
+});
+chatLog.addEventListener("input", (event) => {
+  const target = /** @type {HTMLTextAreaElement | null} */ (event.target);
+  if (!target || typeof target.closest !== "function" || !target.closest(".thread-input")) return;
+  const noteId = threadNoteId(target.dataset?.note);
+  if (!noteId || !openThreadEditors.has(noteId)) return;
+  const text = String(target.value || "");
+  const held = unsentThreadReplies().length;
+  if (text) threadDrafts.set(noteId, text);
+  else threadDrafts.delete(noteId);
+  persistThreadDrafts();
+  // New words are new work: a Send & End warning already given asks again.
+  endConfirmedOver = "";
+  retireThreadWarningWhenAnswered();
+  if (unsentThreadReplies().length !== held) renderAgentSession();
+});
+
+// The Reply box warning is about words that are no longer there once the last box is sent or emptied.
+function retireThreadWarningWhenAnswered() {
+  if (endWarningShown === "thread" && unsentThreadReplies().length === 0) retireEndWarning();
+}
+chatLog.addEventListener("keydown", (event) => {
+  const target = /** @type {HTMLElement | null} */ (event.target);
+  if (!target || typeof target.closest !== "function" || !target.closest(".thread-input")) return;
+  const noteId = threadNoteId(target.dataset?.note);
+  if (!noteId || event.isComposing || event.keyCode === 229) return;
+  // The queued-note editor's keys: Enter sends, Shift+Enter breaks the line, Escape closes.
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    event.stopPropagation();
+    sendThreadReply(noteId);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    closeThreadEditor(noteId);
+  }
+});
 
 function chatEntryDisplayKey(entry) {
   return JSON.stringify({
@@ -1494,18 +1869,25 @@ function syncChat(chat, revision) {
   }
   if (nextRevision !== null) chatRevision = nextRevision;
   displayedChat = nextChat.slice();
+  const threadFocus = threadFocusState();
   for (const el of [...chatLog.querySelectorAll(".bubble.user,.bubble.agent:not(.agent-working)")]) {
     el.remove();
   }
+  noteBubbles = new Map();
 
   let lastChatBubble = null;
   for (const item of nextChat) lastChatBubble = addChat(item, false) || lastChatBubble;
+  // The rebuilt notes already draw this tab's answers on their way; the queue drops them too.
+  if (queued.some((prompt) => threadNoteId(prompt?.reply_to))) render();
+  if (threadFocus) restoreThreadFocus(threadFocus);
   if (workingBubble) chatLog.appendChild(workingBubble);
   // Handed-back drafts were written at the end of the conversation, and a rebuild re-appends the
   // whole transcript - so without this they end up above it, where the scroll below would leave
   // them off-screen. They are the one thing here the user cannot recover anywhere else.
   for (const note of retiredDraftNodes) chatLog.appendChild(note);
-  const anchor = retiredDraftNodes[retiredDraftNodes.length - 1] || workingBubble || lastChatBubble;
+  // Someone working in a thread stays at that note; otherwise the newest thing comes into view.
+  const focusedNote = threadFocus ? noteBubbles.get(threadFocus.noteId)?.el : null;
+  const anchor = retiredDraftNodes[retiredDraftNodes.length - 1] || focusedNote || workingBubble || lastChatBubble;
   if (anchor) scrollElementIntoView(anchor);
   renderAgentSession();
   return true;
@@ -1536,8 +1918,9 @@ function setAgentPresence(state) {
 }
 
 // Folio: what the user wrote that no agent has read - notes the server holds with no Seen stamp,
-// then notes still queued in this tab. Derived on every call, never tracked. An ending sentence
-// the chrome generated and has not delivered is not something the user wrote.
+// then notes still queued in this tab, then words left in a note's Reply box. Derived on every
+// call, never tracked. An ending sentence the chrome generated and has not delivered is not
+// something the user wrote.
 function unreadAnswers() {
   const sent = displayedChat
     .filter((entry) => entry && entry.role !== "agent" && hasReceipt(entry) && !entry.delivered_at)
@@ -1545,7 +1928,11 @@ function unreadAnswers() {
   const unsent = queued
     .filter((prompt) => !prompt[acceptancePromptField])
     .map((prompt) => ({ anchor: promptAnchor(prompt), text: String(prompt.prompt || attachmentOnlyText(prompt)) }));
-  return sent.concat(unsent);
+  const replies = unsentThreadReplies().map(({ note, text }) => ({
+    anchor: promptAnchor({ tag: "reply", text: noteQuote(note.entry), selector: noteSelector(note) }),
+    text,
+  }));
+  return sent.concat(unsent, replies);
 }
 
 // Plain text the user can paste into a new agent session. It is addressed to an agent, so it
@@ -1652,7 +2039,7 @@ function setChromeOutdated(visible, reason = chromeOutdatedReason) {
 function setReviewState(patch) {
   const state = patch ? { ...lastReviewState, ...patch } : null;
   lastReviewState = state;
-  endOverPageWorkConfirmed = false;
+  endConfirmedOver = "";
   // Card typing reaches the server after a pause, and on hide (`flushDraftsOnHide`).
   scheduleDraftSave();
   // The artifact reported a card, so its anchor exists: whatever miss was recorded is answered.
@@ -1676,14 +2063,23 @@ function setReviewState(patch) {
 }
 
 function hasUnsentDraft() {
-  if (editingPromptId) return true;
+  if (editingPromptId || unsentThreadReplies().length > 0) return true;
   return Boolean(lastReviewState && lastReviewState.card && String(lastReviewState.card.text || "").trim());
 }
 
-// Work the page holds that no queued note carries: text or images on an open card, or an answer
-// picked inside `data-lavish-question` since the page last queued one.
+// Work on the artifact that no queued note carries: an open edit, text or images on an open card,
+// or an answer picked inside `data-lavish-question` since the page last queued one.
+function holdsArtifactWork() {
+  return (
+    Boolean(editingPromptId) ||
+    hasCardText(lastReviewState) ||
+    Boolean(lastReviewState?.held || lastReviewState?.unqueued)
+  );
+}
+
+// All the work the page holds that no queued note carries: the artifact's, and words in a Reply box.
 function holdsUnqueuedPageWork() {
-  return hasUnsentDraft() || Boolean(lastReviewState?.held || lastReviewState?.unqueued);
+  return holdsArtifactWork() || unsentThreadReplies().length > 0;
 }
 
 // The SDK looked for this draft's anchor in a loaded artifact and did not find it. Retiring a
@@ -2295,6 +2691,8 @@ function enqueuePrompt(rawPrompt, /** @type {FeedbackPreparation | null} */ prep
   // The sandboxed iframe is untrusted: never accept a caller-supplied settlement identity.
   const prompt = adoptQueuedPrompt(rawPrompt, false);
   if (!prompt) return false;
+  // Only the chrome's own Reply box answers inside a note's thread.
+  delete prompt.reply_to;
 
   const queueKey = promptQueueKey(prompt);
   if (queueKey) {
@@ -2619,9 +3017,18 @@ function sendQueued(endAfter) {
   const acceptsEmptyReview = shouldEnd && sendFailureOwner?.kind !== "preparation";
   // An empty Send & End approves the page. Work left on it says otherwise, so warn once first.
   const approves = acceptsEmptyReview && !queued.length && preparations.length === 0;
-  if (approves && !endOverPageWorkConfirmed && holdsUnqueuedPageWork()) {
-    endOverPageWorkConfirmed = true;
-    showSendHint(UNQUEUED_PAGE_WORK_HINT, null, false);
+  // Words in a Reply box are left unsent by any end, whatever else it delivers. The warning is only
+  // for a click that would end: one that ends nothing (a layout-fix failure showing, nothing queued)
+  // must not cover that failure with a promise the next click cannot keep.
+  const ends = acceptsEmptyReview || queued.length > 0 || preparations.length > 0;
+  const threadWork = shouldEnd && ends && unsentThreadReplies().length > 0;
+  const pageWork = approves && holdsArtifactWork();
+  const answered = pageWork ? endConfirmedOver === "page" : endConfirmedOver !== "";
+  if (!answered && ((approves && holdsUnqueuedPageWork()) || threadWork)) {
+    endConfirmedOver = pageWork ? "page" : "thread";
+    showSendHint(pageWork ? UNQUEUED_PAGE_WORK_HINT : UNSENT_THREAD_REPLY_HINT, null, false);
+    endWarningShown = endConfirmedOver;
+    if (threadWork) showUnsentThreadReplies();
     return;
   }
   if (!queued.length && preparations.length === 0 && !acceptsEmptyReview) {
@@ -2629,6 +3036,7 @@ function sendQueued(endAfter) {
     return;
   }
   if (!sendFailureOwner) hideSendHint(true);
+  else retireEndWarning();
   if (shouldEnd) {
     const terminal = {
       prompts: [],
@@ -2637,6 +3045,7 @@ function sendQueued(endAfter) {
     };
     terminalSubmission = terminal;
     updateSendState();
+    for (const noteId of noteBubbles.keys()) renderNoteBubble(noteId);
     finishTerminalPreparation(terminal, preparations);
     return;
   }
@@ -2741,6 +3150,8 @@ function releaseTerminalSubmission(terminal) {
   afterQueuedPromptRemoved();
   persistTerminalReservation(false);
   render();
+  // A note redrawn while the batch was held shows its Reply words read-only; the box comes back.
+  for (const noteId of noteBubbles.keys()) renderNoteBubble(noteId);
 }
 
 function reportRejectedSend(submission, message) {
@@ -3824,6 +4235,7 @@ function markSessionEnded() {
   if (presenceBanner) presenceBanner.hidden = true;
   if (handoffBanner) handoffBanner.hidden = true;
   if (outdatedBanner) outdatedBanner.hidden = true;
+  if (!sendHint.hidden) retireEndWarning();
   // What this tab holds stays readable (and copyable); the ended page takes no further drafts.
   clearTimeout(draftSaveTimer);
   draftSaveTimer = undefined;
@@ -3837,6 +4249,8 @@ function markSessionEnded() {
   endedOverlay.appendChild(endedToggle);
   setEndedReading(false);
   endedOverlay.hidden = false;
+  // Threads stay readable; Reply and any open Reply box go.
+  for (const noteId of noteBubbles.keys()) renderNoteBubble(noteId);
   renderAgentSession();
 }
 
@@ -5644,6 +6058,8 @@ setChromeOutdated(false);
 setWarningsDrawerOpen(false);
 renderWarnings();
 initialChat.forEach((item) => addChat(item));
+// Answers this tab still holds for a note move from the queue into the note's thread.
+if (queued.some((prompt) => threadNoteId(prompt?.reply_to))) render();
 retiredDrafts.forEach((text) => renderRetiredDraft(text));
 setAgentPresence("waiting");
 // The session already ended before this page (re)loaded, so there is no future live `ended` event

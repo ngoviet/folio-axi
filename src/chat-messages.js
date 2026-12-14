@@ -27,6 +27,21 @@ export function normalizePromptId(value) {
   return id;
 }
 
+// Folio: a note's thread id (docs/reference.md, Note threads). The server mints `n<seq>` per page
+// when a note enters the transcript; the agent passes it back as `--to n7` (or `--to 7`). Unlike
+// `prompt_id` it is short enough to type and it reaches the agent, so it is a separate field.
+const NOTE_ID_RE = /^n?([1-9]\d{0,8})$/i;
+
+export function normalizeNoteId(value) {
+  if (typeof value !== "string") return "";
+  const match = NOTE_ID_RE.exec(value.trim());
+  return match ? "n" + match[1] : "";
+}
+
+// How a thread answer quotes the note it answers, for the agent (`text`) and the anchor line. The
+// chrome derives the same quote for a reply it has queued, so the bubble keeps it when it settles.
+export const NOTE_QUOTE_MAX = 280;
+
 const LIST_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
 const BLOCK_START = /^(?:```|~~~|#{1,6}\s|\s*(?:[-*+]|\d+[.)])\s+)/;
 const FENCE_OPEN = /^(```|~~~)/;
@@ -465,6 +480,10 @@ function promptAnchor(prompt, kind) {
   if (kind === "message") return null;
   const target = prompt.target && typeof prompt.target === "object" ? prompt.target : null;
   const selector = bound(prompt.selector, SELECTOR_MAX);
+  // Folio: a thread answer points at the note it answers, quoted, and at that note's element.
+  if (kind === "reply") {
+    return withSelector({ kind: "reply", label: "reply", excerpt: bound(prompt.text, EXCERPT_MAX) }, selector);
+  }
   if (kind === "whiteboard") {
     const index = Number(target?.diagramIndex);
     const excerpt = Number.isInteger(index) && index >= 0 ? "Diagram " + (index + 1) : prompt.text;
@@ -528,11 +547,15 @@ export function chatEntryForPrompt(prompt, at) {
         ? "whiteboard"
         : tag === "layout-warnings"
           ? "layout-warnings"
-          : "annotation";
+          : tag === "reply"
+            ? "reply"
+            : "annotation";
   const promptId = normalizePromptId(prompt.prompt_id);
   const anchor = promptAnchor(prompt, kind);
   if (!text && attachments.length === 0 && !promptId && !anchor) return null;
   const entry = { role: "user", kind, text, at: String(at || new Date().toISOString()) };
+  const replyTo = kind === "reply" ? normalizeNoteId(prompt.reply_to) : "";
+  if (replyTo) entry.reply_to = replyTo;
   if (promptId) entry.prompt_id = promptId;
   if (anchor) entry.anchor = anchor;
   if (attachments.length) entry.attachments = attachments;
@@ -716,13 +739,42 @@ export function stampWorking(chat, at, closedSeq = 0) {
 }
 
 // An agent reply answers everything the agent has seen this round. An entry that was sent but never
-// delivered is not done - the agent has not read it - and stays for the next poll.
-export function stampDone(chat, at, closedSeq = 0) {
+// delivered is not done - the agent has not read it - and stays for the next poll. Folio: a reply
+// aimed at one note (`rootNote`, from `findNoteRoot`) answers only that note's thread.
+export function stampDone(chat, at, closedSeq = 0, rootNote = "") {
   let changed = false;
   for (const entry of Array.isArray(chat) ? chat : []) {
     if (!isOpenDelivery(entry, closedSeq)) continue;
+    if (rootNote && entry.note_id !== rootNote && entry.reply_to !== rootNote) continue;
     entry.done_at = String(at);
     changed = true;
   }
   return changed;
+}
+
+// Folio: the notes of this round the agent has seen and not answered yet, by note id. A reply aimed
+// at one note leaves the page showing Working while this list is not empty.
+export function openDeliveryNotes(chat, closedSeq = 0) {
+  const notes = [];
+  for (const entry of Array.isArray(chat) ? chat : []) {
+    if (isOpenDelivery(entry, closedSeq) && normalizeNoteId(entry.note_id)) notes.push(entry.note_id);
+  }
+  return notes;
+}
+
+// Folio: the note a thread belongs to. A note id names its own thread; a thread answer's id names
+// the thread it was written in, so threads stay one level deep. "" when the note is not in the
+// transcript (never sent, or evicted by the transcript bound).
+export function findNoteRoot(chat, noteId) {
+  const id = normalizeNoteId(noteId);
+  if (!id || !Array.isArray(chat)) return "";
+  const entry = chat.find((item) => item && item.role === "user" && item.note_id === id);
+  if (!entry) return "";
+  return normalizeNoteId(entry.reply_to) || id;
+}
+
+// Folio: what a thread answer quotes of its note - the note's words, else its anchor's excerpt.
+export function noteQuote(entry) {
+  const text = String(entry?.text || "").trim() || String(entry?.anchor?.excerpt || "");
+  return bound(text, NOTE_QUOTE_MAX);
 }
