@@ -728,6 +728,37 @@ test("a wake hook taking feedback or waiting again never shows the page as unatt
   });
 });
 
+test("a page another session opens or takes over is no longer shown as listened to by the old owner's hook", async () => {
+  await withServer(async ({ base, pages }) => {
+    const a = await open(base, pages.a, "sess-a");
+    const pa = await presenceOf(base, a.key);
+    try {
+      await pa.until("waiting");
+      const first = wait(base, { session_id: "sess-a" });
+      await pa.until("listening");
+      // Another Claude Code session opens the same file: the page is that session's now.
+      await open(base, pages.a, "sess-b");
+      await pa.until("waiting");
+      assert.deepEqual((await health(base)).wake_listeners, []);
+      assert.equal((await first.done).status, "idle", "sess-a owns no page any more");
+
+      // sess-b's own hook covers it; a takeover by sess-c moves it on again.
+      const second = wait(base, { session_id: "sess-b" });
+      await pa.until("listening");
+      const takeover = await fetch(
+        `${base}/api/poll?${new URLSearchParams({ file: pages.a, session_id: "sess-c", takeover: "1", timeoutMs: "0" })}`,
+        { method: "POST" },
+      ).then((res) => res.json());
+      assert.equal(takeover.status, "waiting");
+      await pa.until("waiting");
+      assert.deepEqual((await health(base)).wake_listeners, []);
+      assert.equal((await second.done).status, "idle");
+    } finally {
+      pa.close();
+    }
+  });
+});
+
 test("a page the wake hook would not wake for is not shown as listened to", async () => {
   await withServer(async ({ base, pages }) => {
     const a = await open(base, pages.a, "sess-a");

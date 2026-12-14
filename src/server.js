@@ -1022,6 +1022,7 @@ export async function serve({
             holder.replace?.();
             releasePollListener(holder, activePolls, deliveredFeedback, events);
           }
+          events.emit("owner-changed", key, session.owner_session_id);
         }
         return { session, existing, blocked: false };
       });
@@ -1225,8 +1226,8 @@ export async function serve({
           // Folio: a reply aimed at a note that is not on the page changes nothing, not even the
           // listener or the owner, so the agent can correct the note id and run the same poll again.
           if (replyTo && ownedSession && !findNoteRoot(ownedSession.chat, replyTo)) return { noteMissing: true };
-          if (pollSessionId && ownedSession && ownerSessionId !== pollSessionId)
-            await store.setOwnerSession(key, pollSessionId);
+          const ownerMoved = Boolean(pollSessionId && ownedSession && ownerSessionId !== pollSessionId);
+          if (ownerMoved) await store.setOwnerSession(key, pollSessionId);
           // Folio: whoever owns the page now is polling it, so it is no longer a closed session's.
           if (pollSessionId && ownedSession?.owner_closed_at) {
             await store.clearOwnerClosed(key);
@@ -1253,6 +1254,8 @@ export async function serve({
           } else {
             activePolls.set(key, nextHolder);
           }
+          // Announced once the new poll holds the page, so the page shows no gap as it moves.
+          if (ownerMoved) events.emit("owner-changed", key, pollSessionId);
           // Attaching a fresh round retires the prior delivery marker; releasing a poll never does.
           deliveredFeedback.delete(key);
           if (agentReply !== null) {
@@ -3545,8 +3548,8 @@ function endNotFound() {
 
 // Folio A1: the events after which a wake hook's wait looks at its pages again: feedback queued, a
 // page ended, a batch acked (feedback queued behind it is free now), a poll started or stopped,
-// feedback handed out (the session is busy now).
-const AGENT_WAIT_EVENTS = ["feedback", "ended", "delivery-acked", "agent-presence", "handed-out"];
+// feedback handed out (the session is busy now), a page moved to another agent session.
+const AGENT_WAIT_EVENTS = ["feedback", "ended", "delivery-acked", "agent-presence", "handed-out", "owner-changed"];
 
 // Folio A1: how long a wake hook's pages stay listened to after its wait answered "feedback" or
 // "timeout": the hook takes that feedback or waits again within moments, and the page must not show
@@ -3666,6 +3669,15 @@ function createAgentWaits({
   events.on("agent-presence", (/** @type {string} */ key) => {
     const owner = listened.get(key);
     if (owner === undefined || waits.has(owner) || !activePolls.has(key)) return;
+    listened.delete(key);
+    onListenedChanged([key]);
+  });
+
+  // A page another agent session opened or took over is not the old owner's to wake for: it stops
+  // counting at once, even during a hand-off, and the waits look again (the new owner's adds it).
+  events.on("owner-changed", (/** @type {string} */ key, /** @type {string} */ owner) => {
+    const listener = listened.get(key);
+    if (listener === undefined || listener === owner) return;
     listened.delete(key);
     onListenedChanged([key]);
   });
