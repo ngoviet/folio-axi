@@ -7,17 +7,7 @@ import { appendFileSync, readFileSync, renameSync, statSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 
-import {
-  claudeSettingsFile,
-  HOOK_EVENTS,
-  HOOK_IN_FLIGHT_MS,
-  parseHookInput,
-  runHookEvent,
-  runWakeHook,
-  WAKE_HOOK,
-  wakeHookEnabled,
-  wakeHookInstalled,
-} from "./hooks.js";
+import { HOOK_EVENTS, HOOK_IN_FLIGHT_MS, parseHookInput, runHookEvent, runWakeHook, WAKE_HOOK } from "./hooks.js";
 import { defaultPort, LOOPBACK_HOST, stateDir, stateFile, stateId } from "./paths.js";
 import { SessionStore } from "./session-store.js";
 
@@ -232,17 +222,6 @@ export function releaseAgentWait(sessionId) {
   });
 }
 
-// Whether this session's idle turns are covered by the wake hook: installed in the Claude Code
-// settings `setup hooks` writes, and not switched off.
-export async function wakeHookActive(env = process.env) {
-  if (!wakeHookEnabled(env)) return false;
-  try {
-    return wakeHookInstalled(JSON.parse(readFileSync(claudeSettingsFile(env), "utf8")));
-  } catch {
-    return false;
-  }
-}
-
 // The wake hook re-reads the pages while it waits, so it never rewrites state.json: it parses it.
 // A file caught mid-replace on Windows is read again before the hook gives up.
 async function readSessionsForWake() {
@@ -344,7 +323,6 @@ export async function runHookCli(args) {
       listeningKeys,
       setAgentSession,
       releaseWait: releaseAgentWait,
-      wakeHookActive: () => wakeHookActive(process.env),
     });
     if (!output) return;
     await new Promise((resolve) => process.stdout.write(`${output}\n`, () => resolve(undefined)));

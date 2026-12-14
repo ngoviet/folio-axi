@@ -21,7 +21,6 @@ import {
   runWakeHook,
   WAKE_DEADLINE_MARGIN_MS,
   WAKE_HOOK_TIMEOUT_SECONDS,
-  wakeHookInstalled,
 } from "../src/hooks.js";
 import { NO_SYMLINKS } from "./helpers/symlinks.js";
 
@@ -620,12 +619,8 @@ test("hook setup installs the wake hook beside the Stop hook, in the background 
       { event: "Stop", name: "wake", command: `${nodeForm} hook wake`, entry: "D:/code/folio-axi/bin/folio-axi.js" },
     ],
   );
-  assert.equal(wakeHookInstalled({ hooks: { Stop: [folioHookEntries().Stop] } }), true);
-  assert.equal(
-    wakeHookInstalled({ hooks: { Stop: [{ hooks: [{ type: "command", command: "folio-axi hook stop" }] }] } }),
-    false,
-  );
-  assert.equal(wakeHookInstalled(null), false);
+  const stopOnly = installedFolioHooks({ hooks: { Stop: [{ hooks: [folioHookEntries().Stop.hooks[0]] }] } });
+  assert.equal(stopOnly.find((hook) => hook.name === "wake")?.command, "", "the Stop hook alone is not the wake hook");
 });
 
 /**
@@ -721,10 +716,10 @@ test("the wake hook takes fresh feedback, hands it over with exit 2 and acks onl
     assert.equal(result.exitCode, 2);
     assert.match(result.text, /make the header blue/);
     assert.ok(result.text.includes(fileOf("a")));
-    // The answer goes on the page with `reply`, and the next message wakes the session again.
+    // The answer goes on the page with `reply`, and the background poll is started again: the wake
+    // hook is only the safety net behind it.
     assert.match(result.text, /folio-axi reply/);
-    assert.match(result.text, /finish your turn/i);
-    assert.doesNotMatch(result.text, /run_in_background/);
+    assert.match(result.text, /keep `folio-axi poll [^`]+` running as a tracked background task/);
     assert.deepEqual(result.acks, [{ key: "a", deliveryId: "d-make the header blue" }]);
     assert.equal(result.calls.waits[0].sessionId, "s1");
     assert.equal(result.calls.waits[0].promptsOnly, false);
@@ -870,34 +865,6 @@ test("UserPromptSubmit releases the session's wake hook while the session is bus
       },
     });
     assert.deepEqual(failing, { output: "", acks: [] });
-  });
-});
-
-test("with the wake hook on, Stop asks for no poll and hook feedback says to finish the turn", async () => {
-  await withStateDir(async (dir) => {
-    const quiet = await runHookEvent("stop", {
-      input: reminderInput,
-      env: {},
-      stateDirectory: dir,
-      readSessions: async () => [ownedPage("a")],
-      pollOnce: async () => assert.fail("nothing is pending"),
-      listeningKeys: async () => new Set(),
-      wakeHookActive: async () => true,
-    });
-    assert.equal(quiet.output, "", "the wake hook covers the idle session");
-
-    const delivered = await runHookEvent("prompt-submit", {
-      input: reminderInput,
-      env: {},
-      stateDirectory: dir,
-      readSessions: async () => [ownedPage("a", { prompts: [{ prompt: "p" }] })],
-      pollOnce: async () => batch("while busy"),
-      wakeHookActive: async () => true,
-    });
-    const context = JSON.parse(delivered.output).hookSpecificOutput.additionalContext;
-    assert.match(context, /while busy/);
-    assert.match(context, /finish your turn/i);
-    assert.doesNotMatch(context, /run_in_background|tracked background task/);
   });
 });
 

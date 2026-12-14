@@ -9,15 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import WebSocket from "ws";
 
-import {
-  createHomeOutput,
-  createOpenOutput,
-  createPollOutput,
-  createReplyOutput,
-  POLL_WAKE_PATH_RULES,
-  VERSION,
-  wakeHookCovers,
-} from "../src/cli.js";
+import { VERSION } from "../src/cli.js";
 import { folioHookEntries } from "../src/hooks.js";
 import { AGENT_WAIT_HANDOFF_MS, serve } from "../src/server.js";
 import { SessionStore } from "../src/session-store.js";
@@ -574,59 +566,6 @@ test("a page the wake hook would not wake for is not shown as listened to", asyn
   });
 });
 
-// ---- what the agent is told ----
-
-test("with the wake hook, open, poll and reply tell the agent to finish its turn instead of polling", () => {
-  const file = path.join(tmpdir(), "report.html");
-  const loopback = "http://127.0.0.1:4388/session/x";
-  const opened = createOpenOutput({ file, url: loopback, status: "opened", wakeHook: true });
-  assert.ok(opened.next_step.includes(POLL_WAKE_PATH_RULES[0]), "the rule text itself");
-  assert.match(opened.next_step, /finish your turn/i);
-  assert.match(opened.next_step, /folio-axi reply/);
-  assert.doesNotMatch(opened.next_step, /Now you must run `folio-axi poll|Once the poll is running/);
-  const plain = createOpenOutput({ file, url: loopback, status: "opened" });
-  assert.match(plain.next_step, /Now you must run `folio-axi poll/);
-
-  // A link the user must be given still is, without waiting for a poll that is not coming.
-  const remote = createOpenOutput({ file, url: "http://192.168.1.5:4388/session/x", status: "opened", wakeHook: true });
-  assert.match(remote.next_step, /Include the review link http:\/\/192\.168\.1\.5:4388\/session\/x/);
-  const noBrowser = createOpenOutput({ file, url: loopback, status: "ready", wakeHook: true });
-  assert.match(noBrowser.next_step, /give the user the review link/);
-  assert.doesNotMatch(noBrowser.next_step, /once the poll is running/i);
-
-  const feedback = { status: "feedback", prompts: [{ prompt: "x", tag: "message" }], dom_snapshot: "" };
-  const polled = createPollOutput({ file, response: feedback, wakeHook: true });
-  assert.match(polled.next_step, /folio-axi reply/);
-  assert.match(polled.next_step, /finish your turn/i);
-  assert.doesNotMatch(polled.next_step, /--agent-reply "<message for the user>"` without --timeout-ms/);
-  assert.match(createPollOutput({ file, response: feedback }).next_step, /keep polling/);
-
-  assert.match(createReplyOutput(file, {}, { wakeHook: true }).next_step, /Finish your turn/);
-  assert.match(createReplyOutput(file, {}).next_step, /Run `folio-axi poll/);
-
-  const home = createHomeOutput({ bin: "folio-axi", sessions: [], compact: true, wakeHook: true });
-  const next = home.help.find((item) => item.includes("`folio-axi poll <html-file>`"));
-  assert.match(next, /^Then finish your turn/);
-  for (const rule of POLL_WAKE_PATH_RULES.slice(0, 3)) assert.ok(next.includes(rule));
-});
-
-test("wakeHookCovers needs a session id, the installed hook and the switch on", async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), "folio-wake-covers-"));
-  try {
-    const env = (extra = {}) => ({ CLAUDE_CONFIG_DIR: dir, FOLIO_SESSION_ID: "sess-a", ...extra });
-    assert.equal(wakeHookCovers(env()), false, "no settings file");
-    await writeFile(path.join(dir, "settings.json"), JSON.stringify({ hooks: { Stop: [folioHookEntries().Stop] } }));
-    assert.equal(wakeHookCovers(env()), true);
-    assert.equal(wakeHookCovers(env({ FOLIO_SESSION_ID: "" })), false, "a page opened here has no owner");
-    assert.equal(wakeHookCovers(env({ FOLIO_AXI_WAKE_HOOK: "0" })), false);
-    const stopOnly = { hooks: { Stop: [{ hooks: [folioHookEntries().Stop.hooks[0]] }] } };
-    await writeFile(path.join(dir, "settings.json"), JSON.stringify(stopOnly));
-    assert.equal(wakeHookCovers(env()), false);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
 // ---- the hook process: `folio-axi hook wake` against a real server ----
 
 const CLI = fileURLToPath(new URL("../bin/folio-axi.js", import.meta.url));
@@ -714,6 +653,9 @@ test(
       assert.equal(result.stdout, "", "the wake hook writes only to stderr");
       assert.match(result.stderr, /make the header blue/);
       assert.match(result.stderr, /folio-axi reply/);
+      // A safety net: the woken agent is told to start its background poll again.
+      assert.match(result.stderr, /keep `folio-axi poll [^`]+` running as a tracked background task/);
+      assert.doesNotMatch(result.stderr, /no poll is needed/);
       const session = await new SessionStore(stateFile).findByKey(key);
       assert.equal(session.unacked_delivery, undefined, "acked once Claude Code had it");
       assert.deepEqual(session.prompts, []);
@@ -721,6 +663,28 @@ test(
         session.chat.every((entry) => entry.role !== "user" || entry.delivered_at),
         "the note reads Seen",
       );
+    });
+  },
+);
+
+test(
+  "with the wake hook installed, Stop still asks once for a background poll on an owned page nobody polls",
+  { timeout: 60_000 },
+  async () => {
+    await withLiveServer(async ({ dir, page, base, hook }) => {
+      // Stop does not run after an interrupt or an API error, so no wake hook starts then: the
+      // background poll stays the wake path, and the reminder that asks for it stays on.
+      await writeFile(
+        path.join(dir, "claude", "settings.json"),
+        JSON.stringify({ hooks: { Stop: [folioHookEntries().Stop] } }),
+      );
+      await open(base, page, "sess-w");
+      const stop = await hook("stop", { session_id: "sess-w" }).exited;
+      assert.equal(stop.code, 0, stop.stderr);
+      const output = JSON.parse(stop.stdout);
+      assert.equal(output.decision, "block");
+      assert.match(output.reason, /folio-axi poll/);
+      assert.match(output.reason, /tracked background task/);
     });
   },
 );

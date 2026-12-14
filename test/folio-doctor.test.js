@@ -229,10 +229,9 @@ test(
       });
       const processId = (await fetch(`${base}/health`).then((response) => response.json())).process_id;
 
-      // Without the wake hook (A1), an owned page with no poll cannot reach an idle session.
       const result = await runCli(["doctor"], {
         cwd: project,
-        env: env({ FOLIO_AXI_PORT: String(server.port), FOLIO_AXI_HOST: UNBINDABLE_HOST, FOLIO_AXI_WAKE_HOOK: "0" }),
+        env: env({ FOLIO_AXI_PORT: String(server.port), FOLIO_AXI_HOST: UNBINDABLE_HOST }),
       });
       assert.equal(result.status, 1, result.stdout || result.stderr);
       assert.match(result.stdout, new RegExp(`host,fail,.*${UNBINDABLE_HOST.replaceAll(".", "\\.")}`));
@@ -252,7 +251,7 @@ test(
 );
 
 test(
-  "doctor counts the wake hook: missing fails, installed it covers this session's own pages",
+  "doctor counts the wake hook: missing fails, switched off it is not asked for, and it never stands in for a poll",
   { timeout: 60_000 },
   async () => {
     const { dir, stateDir, project, page, env, writeHooks, allHooks } = await setup();
@@ -277,10 +276,12 @@ test(
       const doctor = (extra = {}) =>
         runCli(["doctor"], { cwd: project, env: env({ FOLIO_AXI_PORT: String(server.port), ...extra }) });
 
-      const covered = await doctor();
-      assert.equal(covered.status, 0, covered.stdout || covered.stderr);
-      assert.match(covered.stdout, /hooks,ok,"?5 of 5/);
-      assert.match(covered.stdout, /polls,ok,.*wake hook/);
+      // The wake hook is a safety net: this session's own page with no poll is still flagged.
+      const installed = await doctor();
+      assert.equal(installed.status, 1, installed.stdout || installed.stderr);
+      assert.match(installed.stdout, /hooks,ok,"?5 of 5/);
+      assert.match(installed.stdout, /polls,fail,/);
+      assert.match(installed.stdout, /folio-axi poll/);
 
       const hooks = allHooks();
       hooks.Stop = [{ hooks: [{ type: "command", command: `${hookCommandPrefix()} hook stop`, timeout: 30 }] }];
@@ -295,6 +296,41 @@ test(
       const off = await doctor({ FOLIO_AXI_WAKE_HOOK: "0" });
       assert.match(off.stdout, /hooks,ok,"?4 of 4/);
       assert.match(off.stdout, /polls,fail,/);
+    } finally {
+      await server.close();
+      await rm(dir, { recursive: true, force: true, maxRetries: 10 });
+    }
+  },
+);
+
+test(
+  "the wake hook is a safety net: with it installed, open, reply and the page list still ask for a background poll",
+  { timeout: 60_000 },
+  async () => {
+    const { dir, stateDir, project, page, env, writeHooks, allHooks } = await setup();
+    const server = await serve({
+      port: 0,
+      stateFile: path.join(stateDir, "state.json"),
+      version: VERSION,
+      env: {},
+      detectTailscale: null,
+      hosts: ["127.0.0.1"],
+      log: () => {},
+      idleTimeoutMs: null,
+    });
+    try {
+      await writeHooks(allHooks());
+      const cli = (args) => runCli(args, { cwd: project, env: env({ FOLIO_AXI_PORT: String(server.port) }) });
+      const opened = await cli([page, "--no-open"]);
+      assert.equal(opened.status, 0, opened.stdout || opened.stderr);
+      assert.match(opened.stdout, /Now you must run `folio-axi poll/);
+      assert.doesNotMatch(opened.stdout, /needs no poll|no poll is needed/);
+      const replied = await cli(["reply", page, "--agent-reply", "done"]);
+      assert.equal(replied.status, 0, replied.stdout || replied.stderr);
+      assert.match(replied.stdout, /Run `folio-axi poll/);
+      const home = await cli([]);
+      assert.match(home.stdout, /Then run `folio-axi poll <html-file>` and leave it running/);
+      assert.doesNotMatch(home.stdout, /needs no poll|is optional/);
     } finally {
       await server.close();
       await rm(dir, { recursive: true, force: true, maxRetries: 10 });

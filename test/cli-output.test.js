@@ -101,9 +101,9 @@ function setupHooksEnv(homeDir, stateDir) {
 }
 
 function assertObservablePollWakePath(text) {
-  // Folio A1: the wake hook comes first; without it the background poll is still the wake path.
-  assert.match(text, /In Claude Code with Folio's wake hook installed .*needs no poll/i);
-  assert.match(text, /Without the wake hook, in Claude Code run the poll as a tracked background task/i);
+  // Folio A1: the wake hook is only a safety net, so the background poll stays the wake path.
+  assert.match(text, /In Claude Code, run the poll as a tracked background task/i);
+  assert.doesNotMatch(text, /needs no poll|no poll is needed/i);
   assert.match(text, /A poll ends at every delivery/i);
   assert.match(text, /return the feedback directly to the agent/i);
   assert.match(text, /harness-native tracked background-job facility/i);

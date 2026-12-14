@@ -1,13 +1,15 @@
 // Folio: Claude Code hooks. They tie each review page to the agent session that opened it and
 // make sure feedback the user sent from the page reaches that session. The synchronous hooks only
-// run while the session is active; the wake hook is what reaches it once it is idle:
+// run while the session is active. A background `folio-axi poll` is what reaches an idle session;
+// the wake hook is the safety net for a poll that died or was never started:
 //
 //   SessionStart      exports FOLIO_SESSION_ID through CLAUDE_ENV_FILE and lists this
 //                     directory's open pages in under HOOK_CONTEXT_LIMIT characters.
-//   Stop              blocks the stop and hands over feedback that is still waiting, or, without
-//                     the wake hook, asks once for a background poll on an owned page nobody polls.
+//   Stop              blocks the stop and hands over feedback that is still waiting, or asks once
+//                     for a background poll on an owned page nobody polls.
 //   Stop (wake)       `asyncRewake`: runs in the background after each turn, waits on the server
 //                     while the session is idle, and exits 2 with fresh feedback, which wakes it.
+//                     It leaves a page a poll listens on to that poll.
 //   UserPromptSubmit  adds waiting feedback to the user's next chat turn, and releases the wake
 //                     hook while the session is busy (Stop hands over what arrives meanwhile).
 //   SessionEnd        tells the server this session is gone, so its pages say that nobody is
@@ -154,26 +156,22 @@ const SNAPSHOT_TRIMMED = "[snapshot trimmed]";
  * The DOM snapshot is optional context with no size cap of its own (the server drops it too when a
  * send is too large), so it is trimmed to the room left instead of cutting the batch: counting it
  * whole left a big page's batch unacked and handed over again on every Stop and prompt.
- * With the wake hook on, the next message wakes the session by itself, so no poll is asked for.
+ * The wake hook uses the same footer: it is only a safety net, so the agent still starts its poll.
  * @param {string} file
  * @param {any} response
  * @param {number} budget
- * @param {{ wakeHook?: boolean }} [options]
  */
-export function formatHookFeedback(file, response, budget = HOOK_FEEDBACK_LIMIT, { wakeHook = false } = {}) {
+export function formatHookFeedback(file, response, budget = HOOK_FEEDBACK_LIMIT) {
   const quotedFile = `"${file.replace(/[\\"$`]/g, "\\$&")}"`;
   const prompts = Array.isArray(response?.prompts) ? response.prompts : [];
   const failures = Array.isArray(response?.artifact_failures) ? response.artifact_failures : [];
   const snapshot = typeof response?.dom_snapshot === "string" ? response.dom_snapshot : "";
   const header = `Feedback from the folio-axi review page ${file}:`;
-  const answer = `Apply it to ${file}, then answer on the page with \`folio-axi reply ${quotedFile} --agent-reply "<message>"\` (add \`--to <note>\` to answer one note in its thread)`;
   const footer = response?.session_ended
     ? response.ended_by === "user"
       ? "The user ended this page with this feedback. Answer in the chat; do not reopen the page uninvited."
       : "The page has ended."
-    : wakeHook
-      ? `${answer} and finish your turn: Folio's wake hook wakes this session when the next message arrives, so no poll is needed.`
-      : `${answer} and keep \`folio-axi poll ${quotedFile}\` running as a tracked background task so the next message wakes this session.`;
+    : `Apply it to ${file}, then answer on the page with \`folio-axi reply ${quotedFile} --agent-reply "<message>"\` (add \`--to <note>\` to answer one note in its thread) and keep \`folio-axi poll ${quotedFile}\` running as a tracked background task so the next message wakes this session.`;
   const render = (/** @type {string} */ domSnapshot) =>
     [header, JSON.stringify({ prompts, artifact_failures: failures, dom_snapshot: domSnapshot }), footer].join("\n");
   let text = render(snapshot);
@@ -409,7 +407,7 @@ export async function runWakeHook({
         continue;
       }
       if (response?.status !== "feedback") continue;
-      const { text, complete } = formatHookFeedback(page.file, response, budget, { wakeHook: true });
+      const { text, complete } = formatHookFeedback(page.file, response, budget);
       blocks.push(text);
       budget -= text.length;
       if (Array.isArray(response.prompts) && response.prompts.length > 0) prompted = true;
@@ -446,8 +444,9 @@ async function reportAgentSession(setAgentSession, sessionId, state) {
 /**
  * Runs one hook event. `deps.pollOnce(file, sessionId)` takes feedback through the server with
  * ack mode; the caller acks the returned `acks` after it wrote the output. `releaseWait` ends the
- * session's wake hook while a turn runs, and `wakeHookActive` says whether that hook is installed
- * and on, which makes a background poll unnecessary.
+ * session's wake hook while a turn runs. The Stop hook asks for a background poll whether or not
+ * the wake hook is installed: Stop does not run after an interrupt or an API error, so no wake hook
+ * starts then, and the poll stays the wake path.
  * @param {string} event
  * @param {{
  *   input: any,
@@ -458,23 +457,12 @@ async function reportAgentSession(setAgentSession, sessionId, state) {
  *   listeningKeys?: () => Promise<Set<string>>,
  *   setAgentSession?: (sessionId: string, state: "closed" | "active") => Promise<unknown>,
  *   releaseWait?: (sessionId: string) => Promise<unknown>,
- *   wakeHookActive?: () => Promise<boolean>,
  * }} options
  * @returns {Promise<{ output: string, acks: { key: string, deliveryId: string }[] }>}
  */
 export async function runHookEvent(
   event,
-  {
-    input,
-    env = process.env,
-    stateDirectory,
-    readSessions,
-    pollOnce,
-    listeningKeys,
-    setAgentSession,
-    releaseWait,
-    wakeHookActive,
-  },
+  { input, env = process.env, stateDirectory, readSessions, pollOnce, listeningKeys, setAgentSession, releaseWait },
 ) {
   const none = { output: "", acks: [] };
   const hookEventName = HOOK_EVENTS[event];
@@ -546,11 +534,6 @@ export async function runHookEvent(
       // A wake hook left waiting only delivers sooner; the next Stop replaces it.
     }
   }
-  let wakeOn;
-  const wakeHook = async () => {
-    if (wakeOn === undefined) wakeOn = wakeHookActive ? await wakeHookActive().catch(() => false) : false;
-    return wakeOn;
-  };
   const owned = sessions.filter((session) => session?.owner_session_id === sessionId && hasPending(session));
   const counters = hookEventName === "Stop" ? await readStopCounters(stateDirectory) : {};
   if (owned.length === 0) {
@@ -559,8 +542,6 @@ export async function runHookEvent(
       await writeStopCounters(stateDirectory, counters).catch(() => {});
     }
     if (hookEventName !== "Stop") return none;
-    // With the wake hook on, an idle session is reached without a poll.
-    if (await wakeHook()) return none;
     return { output: await pollReminder({ sessions, sessionId, stateDirectory, listeningKeys }), acks: [] };
   }
   if (hookEventName === "Stop" && Number(counters[sessionId]?.count || 0) >= MAX_CONSECUTIVE_STOP_BLOCKS) {
@@ -583,7 +564,7 @@ export async function runHookEvent(
       continue;
     }
     if (response?.status !== "feedback") continue;
-    const { text, complete } = formatHookFeedback(session.file, response, budget, { wakeHook: await wakeHook() });
+    const { text, complete } = formatHookFeedback(session.file, response, budget);
     blocks.push(text);
     budget -= text.length;
     if (complete && response.delivery_id) acks.push({ key: session.key, deliveryId: response.delivery_id });
@@ -692,11 +673,6 @@ export function installedFolioHooks(settings) {
       .find((candidate) => isFolioHook(candidate) && candidate.command.trim().toLowerCase().endsWith(` ${name}`));
     return { event, name, command: hook?.command ?? "", entry: hook ? hookEntryPath(hook.command) : "" };
   });
-}
-
-/** Folio A1: whether these Claude Code settings run the wake hook. */
-export function wakeHookInstalled(settings) {
-  return installedFolioHooks(settings).some((hook) => hook.name === WAKE_HOOK && hook.command);
 }
 
 /**
