@@ -51,7 +51,7 @@ Kế hoạch đầy đủ có sơ đồ: [ke-hoach.html](ke-hoach.html) (bản t
 - Bài học về Lavish trên PC1: `D:\code\claude_optimize\docs\lessons-learned.md`, các mục vòng 90, 92, 93, 95, 97.
 - Đo token mỗi tác vụ theo `~/.claude/CLAUDE.md` (cc-usage + `token_usd.py`).
 
-## Trạng thái (bản 0.3.5, 22/11/2026; 0.3.0–0.3.4 ngày 20/11, 0.2.0 ngày 04/11)
+## Trạng thái (bản 0.4.0, 14/12/2026; 0.3.5 ngày 22/11, 0.3.0–0.3.4 ngày 20/11, 0.2.0 ngày 04/11)
 
 - [x] Chép mã về `D:\code\folio-axi`, giữ lịch sử, remote `upstream`.
 - [x] Khảo sát kiến trúc, lập kế hoạch.
