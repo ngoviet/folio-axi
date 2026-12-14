@@ -100,7 +100,7 @@ export const POLL_WAKE_PATH_RULES = Object.freeze([
   "A closed or hidden review window does not end the poll. If FOLIO_AXI_DISCONNECT_GRACE_MS is set and it returns browser_disconnected, the session remains resumable; ask the user whether to reopen or end it, and do neither uninvited.",
 ]);
 export const POLL_SEND_AND_END_RULE =
-  '`Send & End` ends the session. Its final feedback is still delivered once. With no comment, it delivers one of two sentences. "Review accepted. No comments." means the user accepts the review as-is. "No further comments." means only that the user has nothing to add: it comes when feedback the user sent earlier had not reached an agent yet, approves nothing, and that feedback still stands. After that response, polling stops, and the agent must not reopen the session uninvited.';
+  '`Send & End` ends the session. Its final feedback is still delivered once. With no comment, it delivers one of two sentences. "Review accepted. No comments." means the user accepts the review as-is. "No further comments." means only that the user has nothing to add: it comes when feedback the user sent earlier had not reached an agent yet (that feedback still stands), or when the user ended with words typed under a note left unsent, and it approves nothing. After that response, polling stops, and the agent must not reopen the session uninvited.';
 export const POLL_AGENT_REPLY_RULE =
   "Keep the reply concise. Only when a longer reply is genuinely necessary, use Markdown structure - blank-line paragraphs, `- ` / `1. ` lists, `## ` headings - so it renders scannably instead of a wall of text, and pass that body with `--agent-reply-file <path>` (`-` reads stdin) so newlines survive quoting.";
 const POLL_AGENT_REPLY_HELP_POINTER =

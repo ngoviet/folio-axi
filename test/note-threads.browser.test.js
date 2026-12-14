@@ -78,67 +78,80 @@ const AFTER_SEND = `() => {
   });
 }`;
 
+// One throwaway Folio server and Chrome session per test, with the three notes delivered and the
+// agent's answer under n1 (and under n2 unless `answerSecond` is false).
+async function withReview(fn, { answerSecond = true } = {}) {
+  const temp = await mkdtemp(path.join(tmpdir(), "folio-threads-"));
+  const port = await freePort();
+  const folioEnv = {
+    FOLIO_AXI_PORT: String(port),
+    FOLIO_AXI_STATE_DIR: path.join(temp, "state"),
+    FOLIO_AXI_NO_OPEN: "1",
+    FOLIO_AXI_HOST: "127.0.0.1",
+    FOLIO_AXI_LINK_HOST: "127.0.0.1",
+    FOLIO_SESSION_ID: "",
+  };
+  const chromeEnv = {
+    CHROME_DEVTOOLS_AXI_SESSION: `folio-threads-${process.pid}`,
+    CHROME_DEVTOOLS_AXI_USER_DATA_DIR: path.join(temp, "chrome"),
+  };
+  const folio = (...args) => run(process.execPath, ["bin/folio-axi.js", ...args], folioEnv, 30_000);
+  const chrome = (...args) => run("chrome-devtools-axi", args, chromeEnv);
+
+  function evaluate(expression) {
+    const output = chrome("eval", expression);
+    const raw = output.match(/result:\s*("(?:[^"\\]|\\.)*")/s)?.[1];
+    assert.ok(raw, output);
+    let value = JSON.parse(raw);
+    while (typeof value === "string") {
+      try {
+        value = JSON.parse(value);
+      } catch {
+        break;
+      }
+    }
+    return value;
+  }
+
+  function wait(ms) {
+    run("chrome-devtools-axi", ["wait", String(ms)], chromeEnv, ms + 45_000);
+  }
+
+  try {
+    const artifact = path.join(temp, "review.html");
+    await writeFile(artifact, ARTIFACT);
+    const url = folio(artifact, "--no-open").match(/url:\s*"([^"]+)"/)?.[1];
+    assert.ok(url);
+    const base = new URL(url).origin;
+    const key = new URL(url).pathname.split("/").pop();
+    const queued = await fetch(`${base}/api/${key}/prompts`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: base },
+      body: JSON.stringify({ prompts: NOTES }),
+    });
+    assert.equal(queued.status, 200);
+    assert.match(folio("poll", artifact, "--timeout-ms", "2000"), /prompts\[3\]\{note,/);
+    folio("reply", artifact, "--agent-reply", "Renamed it to **Inventory**.", "--to", "n1");
+    if (answerSecond)
+      folio("reply", artifact, "--agent-reply", "Kept the link: the wiki is still current.", "--to", "n2");
+
+    // Open the page before emulating: on Windows the driver has no page to resize until then.
+    chrome("open", url);
+    chrome("emulate", "--viewport", "1440x900x1");
+    wait(3000);
+    await fn({ folio, chrome, evaluate, wait, url, artifact });
+  } finally {
+    run(process.execPath, ["bin/folio-axi.js", "stop", "--port", String(port)], folioEnv, 15_000);
+    run("chrome-devtools-axi", ["stop"], chromeEnv);
+    await rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+  }
+}
+
 test(
   "a note's thread shows the agent's answer, takes the reviewer's answer by keyboard, and keeps them at the note",
   { skip: !runBrowserE2e, timeout: 300_000 },
-  async () => {
-    const temp = await mkdtemp(path.join(tmpdir(), "folio-threads-"));
-    const port = await freePort();
-    const folioEnv = {
-      FOLIO_AXI_PORT: String(port),
-      FOLIO_AXI_STATE_DIR: path.join(temp, "state"),
-      FOLIO_AXI_NO_OPEN: "1",
-      FOLIO_AXI_HOST: "127.0.0.1",
-      FOLIO_AXI_LINK_HOST: "127.0.0.1",
-      FOLIO_SESSION_ID: "",
-    };
-    const chromeEnv = {
-      CHROME_DEVTOOLS_AXI_SESSION: `folio-threads-${process.pid}`,
-      CHROME_DEVTOOLS_AXI_USER_DATA_DIR: path.join(temp, "chrome"),
-    };
-    const folio = (...args) => run(process.execPath, ["bin/folio-axi.js", ...args], folioEnv, 30_000);
-
-    function evaluate(expression) {
-      const output = run("chrome-devtools-axi", ["eval", expression], chromeEnv);
-      const raw = output.match(/result:\s*("(?:[^"\\]|\\.)*")/s)?.[1];
-      assert.ok(raw, output);
-      let value = JSON.parse(raw);
-      while (typeof value === "string") {
-        try {
-          value = JSON.parse(value);
-        } catch {
-          break;
-        }
-      }
-      return value;
-    }
-
-    function wait(ms) {
-      run("chrome-devtools-axi", ["wait", String(ms)], chromeEnv, ms + 45_000);
-    }
-
-    try {
-      const artifact = path.join(temp, "review.html");
-      await writeFile(artifact, ARTIFACT);
-      const url = folio(artifact, "--no-open").match(/url:\s*"([^"]+)"/)?.[1];
-      assert.ok(url);
-      const base = new URL(url).origin;
-      const key = new URL(url).pathname.split("/").pop();
-      const queued = await fetch(`${base}/api/${key}/prompts`, {
-        method: "POST",
-        headers: { "content-type": "application/json", origin: base },
-        body: JSON.stringify({ prompts: NOTES }),
-      });
-      assert.equal(queued.status, 200);
-      assert.match(folio("poll", artifact, "--timeout-ms", "2000"), /prompts\[3\]\{note,/);
-      folio("reply", artifact, "--agent-reply", "Renamed it to **Inventory**.", "--to", "n1");
-      folio("reply", artifact, "--agent-reply", "Kept the link: the wiki is still current.", "--to", "n2");
-
-      // Open the page before emulating: on Windows the driver has no page to resize until then.
-      run("chrome-devtools-axi", ["open", url], chromeEnv);
-      run("chrome-devtools-axi", ["emulate", "--viewport", "1440x900x1"], chromeEnv);
-      wait(3000);
-
+  () =>
+    withReview(async ({ folio, chrome, evaluate, wait, url, artifact }) => {
       const shown = evaluate(MEASURE);
       assert.equal(shown.agentHtml, "<p>Renamed it to <strong>Inventory</strong>.</p>");
       assert.equal(shown.bubbles, 3, `the answers sit inside their notes: ${JSON.stringify(shown)}`);
@@ -151,8 +164,8 @@ test(
 
       const editor = evaluate(OPEN_REPLY);
       assert.equal(editor.focused, "thread-input:n1", "Reply puts the caret in the thread's box");
-      run("chrome-devtools-axi", ["type", "Call it <Audit> only"], chromeEnv);
-      run("chrome-devtools-axi", ["press", "Enter"], chromeEnv);
+      chrome("type", "Call it <Audit> only");
+      chrome("press", "Enter");
       wait(2000);
 
       const sent = evaluate(AFTER_SEND);
@@ -171,18 +184,69 @@ test(
       assert.match(delivered, /\n {2}n4,n1,"",Call it <Audit> only,h2#phase-1,reply,Rename this phase\n/);
 
       // Phone width: the box takes 16px text (no iOS zoom) and stays inside the screen.
-      run("chrome-devtools-axi", ["emulate", "--viewport", "390x844x3,mobile,touch"], chromeEnv);
-      run("chrome-devtools-axi", ["open", url], chromeEnv);
+      chrome("emulate", "--viewport", "390x844x3,mobile,touch");
+      chrome("open", url);
       wait(3000);
       evaluate(`() => { document.getElementById("panelHead").click(); return "ok"; }`);
       wait(800);
       const phone = evaluate(OPEN_REPLY);
       assert.equal(phone.fontSize, "16px");
       assert.ok(phone.right <= phone.viewport, `the box fits the phone: ${JSON.stringify(phone)}`);
-    } finally {
-      run(process.execPath, ["bin/folio-axi.js", "stop", "--port", String(port)], folioEnv, 15_000);
-      run("chrome-devtools-axi", ["stop"], chromeEnv);
-      await rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
-    }
-  },
+    }),
+);
+
+const REPLY_STATE = `() => {
+  const note = document.querySelector('#chatLog .bubble.user.has-thread');
+  const input = note.querySelector(".thread-input");
+  const unsent = note.querySelector(".thread-entry.draft");
+  return JSON.stringify({
+    input: input ? input.value : null,
+    unsent: unsent ? unsent.textContent : null,
+    hint: document.getElementById("sendHint").hidden ? "" : document.getElementById("sendHint").textContent,
+    ended: !document.getElementById("endedOverlay").hidden,
+    copyShown: !document.getElementById("endedCopyAnswers").hidden,
+  });
+}`;
+
+const COPY_ANSWERS = `async () => {
+  const copied = [];
+  navigator.clipboard.writeText = async (text) => { copied.push(text); };
+  document.getElementById("endedCopyAnswers").click();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  return JSON.stringify(copied);
+}`;
+
+// The review that failed E2 at first: one click on an empty Send & End ended the page over words in
+// a Reply box, told the agent "Review accepted. No comments.", and the words were gone from the page.
+test(
+  "words in a Reply box hold back Send & End once, and stay readable and copyable when the page ends elsewhere",
+  { skip: !runBrowserE2e, timeout: 300_000 },
+  () =>
+    withReview(
+      async ({ folio, chrome, evaluate, wait, artifact }) => {
+        evaluate(OPEN_REPLY);
+        chrome("type", "Keep <Audit> short");
+        chrome("press", "Escape");
+        evaluate(`() => { document.getElementById("sendAndEnd").click(); return "ok"; }`);
+        wait(1500);
+
+        const warned = evaluate(REPLY_STATE);
+        assert.equal(warned.ended, false, `the review stays open: ${JSON.stringify(warned)}`);
+        assert.match(warned.hint, /(not sent yet|chưa được gửi)/, JSON.stringify(warned));
+        assert.equal(warned.input, "Keep <Audit> short", "the box closed with Escape is open again");
+        assert.doesNotMatch(folio("poll", artifact, "--timeout-ms", "1500"), /prompts\[|Review accepted/);
+
+        // Someone else ends the page while the words are still in the box.
+        folio("end", artifact);
+        wait(2000);
+        const after = evaluate(REPLY_STATE);
+        assert.equal(after.ended, true, JSON.stringify(after));
+        assert.equal(after.input, null, "the ended page takes no more answers");
+        assert.match(String(after.unsent), /Keep <Audit> short$/, JSON.stringify(after));
+        assert.equal(after.copyShown, true);
+        const copied = evaluate(COPY_ANSWERS);
+        assert.match(copied[0], /1\. \[reply “Rename this phase”\] Keep <Audit> short/);
+      },
+      { answerSecond: false },
+    ),
 );
