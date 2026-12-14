@@ -166,14 +166,28 @@ export function formatHookFeedback(file, response, budget = HOOK_FEEDBACK_LIMIT)
   const prompts = Array.isArray(response?.prompts) ? response.prompts : [];
   const failures = Array.isArray(response?.artifact_failures) ? response.artifact_failures : [];
   const snapshot = typeof response?.dom_snapshot === "string" ? response.dom_snapshot : "";
-  const header = `Feedback from the folio-axi review page ${file}:`;
+  // A batch handed out before and never acked (its taker died, or its ack was lost): marked as a
+  // poll marks it, because the agent may already have it.
+  const redelivered = response?.redelivered === true;
+  const header = redelivered
+    ? `Feedback from the folio-axi review page ${file}, delivered before without an ack (redelivered): you may have handled it already.`
+    : `Feedback from the folio-axi review page ${file}:`;
   const footer = response?.session_ended
     ? response.ended_by === "user"
       ? "The user ended this page with this feedback. Answer in the chat; do not reopen the page uninvited."
       : "The page has ended."
     : `Apply it to ${file}, then answer on the page with \`folio-axi reply ${quotedFile} --agent-reply "<message>"\` (add \`--to <note>\` to answer one note in its thread) and keep \`folio-axi poll ${quotedFile}\` running as a tracked background task so the next message wakes this session.`;
   const render = (/** @type {string} */ domSnapshot) =>
-    [header, JSON.stringify({ prompts, artifact_failures: failures, dom_snapshot: domSnapshot }), footer].join("\n");
+    [
+      header,
+      JSON.stringify({
+        ...(redelivered ? { redelivered: true } : {}),
+        prompts,
+        artifact_failures: failures,
+        dom_snapshot: domSnapshot,
+      }),
+      footer,
+    ].join("\n");
   let text = render(snapshot);
   if (text.length > budget && snapshot && render("").length + SNAPSHOT_TRIMMED.length + 2 <= budget) {
     // JSON escaping makes the encoded snapshot longer than its characters, so shrink until it fits.

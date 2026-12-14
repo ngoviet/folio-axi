@@ -296,7 +296,7 @@ async function runWakeCli() {
         (await writeAll(process.stderr, `${result.text}\n`));
       if (written) {
         // Claude Code has the text now, so the session wakes even when the ack fails; the batch then
-        // stays unacked and the next poll hands it over again, marked `redelivered`.
+        // stays unacked and the next poll or hook hands it over again, marked `redelivered`.
         exitCode = 2;
         try {
           if (result.acks.length > 0) await (await import("./cli.js")).hookAck(result.acks);

@@ -84,6 +84,22 @@ test("SessionStart context lists this directory's pages within the size cap", ()
   assert.doesNotMatch(context, /ended\.html/);
 });
 
+test("formatHookFeedback marks a batch handed out before and never acked as redelivered, like a poll does", () => {
+  const response = {
+    status: "feedback",
+    delivery_id: "d1",
+    prompts: [{ prompt: "make it blue", tag: "message" }],
+    dom_snapshot: "",
+    redelivered: true,
+  };
+  const again = formatHookFeedback("/p/a.html", response);
+  assert.equal(again.complete, true);
+  assert.equal(JSON.parse(again.text.split("\n")[1]).redelivered, true);
+  assert.match(again.text, /delivered before/i);
+  const first = formatHookFeedback("/p/a.html", { ...response, redelivered: undefined });
+  assert.doesNotMatch(first.text, /redelivered|delivered before/i);
+});
+
 test("formatHookFeedback marks a batch that does not fit as incomplete", () => {
   const response = { status: "feedback", prompts: [{ prompt: "y".repeat(1500), tag: "message" }] };
   const whole = formatHookFeedback("/a.html", response, 5000);
