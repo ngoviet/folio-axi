@@ -984,6 +984,23 @@ test(
   },
 );
 
+// On Windows, `process.exit` while a `fetch` handle from the take or the ack is still closing can
+// abort Node (libuv assertion, exit 3221226505 instead of 2): the session is not woken and the
+// batch is already acked.
+test("a wake ends by itself instead of cutting the event loop with process.exit", { timeout: 60_000 }, async () => {
+  await withLiveServer(async ({ page, base, hook, waits }) => {
+    const { key } = await open(base, page, "sess-w");
+    const preload = new URL("./helpers/report-process-exit.js", import.meta.url).href;
+    const waking = hook("wake", { session_id: "sess-w" }, { extraEnv: { NODE_OPTIONS: `--import ${preload}` } });
+    await waits(1);
+    await sendPrompt(base, key, "make the header blue");
+    const result = await waking.exited;
+    assert.equal(result.code, 2, result.stderr);
+    assert.match(result.stderr, /make the header blue/);
+    assert.doesNotMatch(result.stderr, /\[explicit process\.exit\]/);
+  });
+});
+
 test(
   "a wake never leaves stdout blank, so feedback naming a missing file is not taken for a missing script",
   { timeout: 60_000 },
