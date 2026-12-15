@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -15,7 +15,8 @@ import { serve } from "../src/server.js";
 // main repository. A page outside any project (a scratchpad) takes the agent session's project.
 
 async function tempTree() {
-  return mkdtemp(path.join(tmpdir(), "folio-project-"));
+  // Canonical like the server's paths: on Windows `TEMP` can be an 8.3 short path.
+  return realpath(await mkdtemp(path.join(tmpdir(), "folio-project-")));
 }
 
 async function page(file) {

@@ -123,6 +123,8 @@ const RELEASE_TIMEOUT_MS = 1000;
 // How long past the server's own wait timeout an answer may take before the hook gives up on it.
 const AGENT_WAIT_GRACE_MS = 30_000;
 const WAKE_LOG_LIMIT_BYTES = 256 * 1024;
+// How long a finished wake hook may take to end by itself before it is cut off.
+const WAKE_EXIT_FALLBACK_MS = 2000;
 
 /**
  * One wait on `/api/agent-wait`. Resolves with the server's answer; "unsupported" for a server
@@ -318,7 +320,10 @@ async function runWakeCli() {
   } catch (error) {
     log(`failed: ${error?.message || error}`);
   }
-  process.exit(exitCode);
+  // Not `process.exit(exitCode)`: on Windows it can abort Node while a `fetch` handle of the take
+  // or the ack is still closing, and the batch is then acked without the exit 2 that wakes.
+  process.exitCode = exitCode;
+  setTimeout(() => process.exit(), WAKE_EXIT_FALLBACK_MS).unref();
 }
 
 // Hooks print raw JSON for the harness, not AXI output, and must never fail it.

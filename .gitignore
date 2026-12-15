@@ -17,3 +17,6 @@ package-lock.json
 
 # design-kit screenshots and cache (local UI checks)
 .design-kit/
+
+# Playwright MCP page snapshots
+.playwright-mcp/
