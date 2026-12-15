@@ -1855,12 +1855,28 @@ function isTextUrlDelimiter(char) {
 function scrubFileUrlsInTextToken(token, ctx) {
   for (let index = 0; index < token.length; index += 1) {
     if (index > 0 && /[a-z0-9+.-]/i.test(token[index - 1])) continue;
-    const ref = token.slice(index);
-    if (!isFileSchemeRef(ref, { cssSyntax: true, decodeHtmlEntities: true })) continue;
-    ctx.warnings.push({ kind: "file-url-redacted", ref });
+    if (!startsTextFileUrl(token, index)) continue;
+    ctx.warnings.push({ kind: "file-url-redacted", ref: token.slice(index) });
     return `${token.slice(0, index)}${REDACTED_FILE_REF}`;
   }
   return token;
+}
+
+// The same answer as `isFileSchemeRef(token.slice(start), ...)`, read from a window that doubles
+// until it settles. Decoding the whole rest of the token at every start is quadratic, and a long
+// base64 block then stalls Export and Publish.
+function startsTextFileUrl(token, start) {
+  for (let size = 32; start + size < token.length; size *= 2) {
+    // Leave out a character reference or a CSS escape that the end of the window may have split.
+    // Neither has a bounded source length, so a window can settle nothing and grow again.
+    const head = decodeHtmlCharacterReferences(token.slice(start, start + size).replace(/&#?[a-z0-9]*$/i, ""));
+    const escape = head.lastIndexOf("\\");
+    // The longest CSS escape is a backslash, six hex digits and a CRLF.
+    const whole = escape !== -1 && head.length - escape <= 9 ? head.slice(0, escape) : head;
+    const scheme = normalizeCssRefForScheme(whole);
+    if (scheme.length >= "file:".length) return /^file:/i.test(scheme);
+  }
+  return isFileSchemeRef(token.slice(start), { cssSyntax: true, decodeHtmlEntities: true });
 }
 
 function scrubRawTextFileUrls(text, ctx) {

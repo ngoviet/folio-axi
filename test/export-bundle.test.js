@@ -556,6 +556,36 @@ test("warns when classic scripts reference local dynamic imports", async () => {
   );
 });
 
+// Each possible start of a text token used to decode the whole rest of it, so a long base64 block
+// held the server at full CPU for seconds to hours. The time budget is far above the linear cost.
+test("redacts file URLs next to a long data block without stalling", { timeout: 120_000 }, async () => {
+  const blob = "abcdefghij0123456789KLMNOPQRSTUVWXYZ+abcdefghijklmnopqrstuvwx/".repeat(6600);
+  const secrets = [
+    "file:///Users/kun/plain.png",
+    "&#102;ile:///Users/kun/entity.png",
+    "f\\69le:///Users/kun/css-escape.png",
+    `&#${"0".repeat(200)}102;ile:///Users/kun/padded.png`,
+    `${"&Tab;".repeat(40)}file&colon;///Users/kun/tabs.png`,
+    `\\${"0".repeat(4)}66ile:///Users/kun/long-escape.png`,
+  ];
+  const html = `<!doctype html><html><head></head><body>${secrets
+    .map((secret) => `<script type="text/plain">${blob}/${secret}</script>`)
+    .slice(0, 1)
+    .join("")}${secrets
+    .slice(1)
+    .map((secret) => `<script type="text/plain">QUJD/${secret}</script>`)
+    .join("")}</body></html>`;
+
+  const started = performance.now();
+  const { html: out, warnings } = await buildSelfContainedHtml(html, { baseDir: "/art" });
+  const elapsed = performance.now() - started;
+
+  assert.equal(warnings.filter((warning) => warning.kind === "file-url-redacted").length, secrets.length);
+  assert.doesNotMatch(out, /Users\/kun/);
+  assert.ok(out.includes(blob), "the data block itself is left as it was");
+  assert.ok(elapsed < 4000, `export took ${Math.round(elapsed)} ms`);
+});
+
 test("redacts file URLs from inline module and import-map specifiers", async () => {
   const html =
     '<!doctype html><html><head><script type="module">' +
