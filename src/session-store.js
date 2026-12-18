@@ -1109,7 +1109,7 @@ export class SessionStore {
   // leaves a truncated file. Windows can refuse the rename for a moment while another process
   // (an antivirus scan, a reader) holds the target open.
   async writeState(state) {
-    const body = `${JSON.stringify(state, null, 2)}\n`;
+    const body = `${serializeState(state)}\n`;
     const temp = `${this.file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     await writeFile(temp, body, { mode: 0o600 });
     for (let attempt = 0; ; attempt++) {
@@ -1127,6 +1127,24 @@ export class SessionStore {
       }
     }
   }
+}
+
+// Browser text can arrive with a lone UTF-16 surrogate (half an emoji). JSON.stringify writes it as
+// an unpaired escape that Node accepts but strict JSON readers of state.json reject. Object keys
+// (e.g. an annotation target) can carry one too.
+function wellFormedStrings(_key, value) {
+  if (typeof value === "string") return value.toWellFormed();
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k.toWellFormed(), v]));
+  }
+  return value;
+}
+
+// Folio: JSON.stringify writes a lone surrogate, and nothing else, as a \ud8xx to \udfxx escape, so
+// almost every write is done after one pass; the replacer walks the state only when one is there.
+function serializeState(state) {
+  const body = JSON.stringify(state, null, 2);
+  return /\\ud[89a-f]/.test(body) ? JSON.stringify(state, wellFormedStrings, 2) : body;
 }
 
 export async function canonicalFile(file) {

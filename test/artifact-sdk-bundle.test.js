@@ -2270,3 +2270,19 @@ test("closing a card releases the observer that kept it inside the viewport", ()
   sdk.card().querySelector(".lavish-cancel").onclick();
   assert.ok(cardObservers.at(-1).disconnected);
 });
+
+// Element text is cut to a fixed length for the snapshot. Cutting by UTF-16 code units can split an
+// emoji, leaving a lone surrogate that strict JSON readers of state.json reject.
+test("snapshot truncation never splits a surrogate pair", () => {
+  const sdk = bootSdk();
+  const heading = appendTo(sdk.body, createElement("h1"));
+  heading.textContent = `${"x".repeat(79)}\u{1F327}\uFE0F rain`;
+  Object.defineProperty(sdk.Element, Symbol.hasInstance, { value: (value) => Boolean(value?.tagName) });
+
+  sdk.sendChromeMessage({ type: "lavish:requestSnapshot", snapshot_request_id: "s-1" });
+
+  const response = sdk.posted.at(-1);
+  assert.equal(response.type, "lavish:snapshot");
+  assert.equal(response.snapshot.isWellFormed(), true);
+  assert.match(response.snapshot, /"x{79}"/);
+});
