@@ -199,7 +199,8 @@ export function formatHookFeedback(file, response, budget = HOOK_FEEDBACK_LIMIT)
     // JSON escaping makes the encoded snapshot longer than its characters, so shrink until it fits.
     let keep = budget - render("").length - SNAPSHOT_TRIMMED.length;
     do {
-      text = render(`${snapshot.slice(0, Math.max(0, keep))}${SNAPSHOT_TRIMMED}`);
+      const kept = snapshot.slice(0, Math.max(0, keep)).replace(/[\ud800-\udbff]$/, "");
+      text = render(`${kept}${SNAPSHOT_TRIMMED}`);
       keep -= text.length - budget + 16;
     } while (text.length > budget && keep > 0);
     if (text.length > budget) text = render(SNAPSHOT_TRIMMED);

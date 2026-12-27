@@ -2318,7 +2318,7 @@ export function createArtifactSdk(
         index: entry.index,
         question: entry.question,
         type: entry.type,
-        value: String(entry.el.value === undefined || entry.el.value === null ? "" : entry.el.value).slice(0, 2000),
+        value: clipText(String(entry.el.value === undefined || entry.el.value === null ? "" : entry.el.value), 2000),
         checked: entry.type === "checkbox" || entry.type === "radio" ? Boolean(entry.el.checked) : null,
       })),
       ...(detailsReported ? { details: collectDetailsState() } : {}),

@@ -2010,6 +2010,17 @@ test("an answer picked in a question is reported as unqueued until the page queu
   assert.equal(lastState(sdk).unqueued, false);
 });
 
+test("a long answer saved for a reload never ends in half an emoji", () => {
+  const { sdk, form } = bootQuestion();
+  const answer = sdk.asElement(appendTo(form, createElement("textarea")));
+  form.querySelectorAll = () => [answer];
+  answer.value = `${"x".repeat(1999)}\u{1F327} rain`;
+
+  sdk.edit("input", answer);
+
+  assert.equal(lastState(sdk).fields[0].value, "x".repeat(1999));
+});
+
 test("a page that queues from its own change handler leaves nothing unqueued", () => {
   const { sdk, form } = bootQuestion();
   const radio = sdk.asElement(appendTo(form, createElement("input")));

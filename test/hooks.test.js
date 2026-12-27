@@ -149,6 +149,24 @@ test("a cut batch never ends in half an emoji", () => {
   }
 });
 
+test("a trimmed DOM snapshot never ends in half an emoji", () => {
+  for (const pad of ["", "y"]) {
+    const response = {
+      status: "feedback",
+      prompts: [{ prompt: "make the header sticky" }],
+      // The escaped quote changes how far the trim backs off; without it the retry always lands between pairs.
+      dom_snapshot: `${pad}"${"\u{1F327}".repeat(1000)}`,
+    };
+    const result = formatHookFeedback("/a.html", response, 1200);
+    assert.equal(result.complete, true);
+    assert.ok(result.text.length <= 1200);
+    const payload = JSON.parse(result.text.split("\n")[1]);
+    assert.deepEqual(payload.prompts, response.prompts);
+    assert.match(payload.dom_snapshot, /\u{1F327}\[snapshot trimmed\]$/u);
+    assert.equal(payload.dom_snapshot.isWellFormed(), true, `pad ${pad.length}`);
+  }
+});
+
 test("hook commands quote paths and retain the complete recovery line", () => {
   const file = `C:\\work\\${"long directory ".repeat(20)}my page.html`;
   const quoted = `"${file.replaceAll("\\", "\\\\")}"`;
