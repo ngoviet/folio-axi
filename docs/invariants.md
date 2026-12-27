@@ -172,6 +172,9 @@ Folio sends two `Content-Security-Policy` headers, and neither restricts which a
 ### Hosted sharing (ht-ml.app)
 
 `src/html-app.js` (`publishToHtmlApp`) publishes the local-inlined HTML to the share backend `FOLIO_AXI_HTML_APP_API_URL` names, defaulting to ht-ml.app.
+`withConfiguredShareBackend` (`src/paths.js`) fills that address and its token from `config.json` for the CLI and, per request, for the server. The file's token travels only with the file's address: it is never added to a backend named in the environment, and a token without an address is ignored, because either would hand the owner's secret to another host. An unusable address is sent through and refused by `requestHtmlApp` before any request, as a rejection; falling back to ht-ml.app would publish to a third party what the owner meant to keep.
+The token never reaches CLI output, the browser, `server.log` or `state.json`. `fetch` quotes a header value or a URL login it refuses in its own error, so `requestHtmlApp` refuses both first with a message that shows neither, and `describeError` hides the bearer in a backend's error, since a proxy may repeat the request's headers there.
+Copy that names the host asks `shareBackend`: on the owner's server, "third-party" and ht-ml.app's observed limits (no delete, CDN lag) are not claims Folio can make, while the generic cache caveat on a newly gated page stays.
 The wire contract - endpoint, request body, required response fields, and the optional bearer token - is owned by [docs/self-hosting-share.md](self-hosting-share.md); do not restate it here.
 What matters architecturally is that creating a site needs no account or API key, so the response's secret `update_key` is the only credential the user ever gets and it is returned once.
 The user-facing contract - third-party disclosure, public by default, private with a password - lives in README's Export and sharing bullet and the runtime share output.

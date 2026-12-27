@@ -1,10 +1,31 @@
 # Self-hosting the share backend
 
-`folio-axi share` publishes to [ht-ml.app](https://ht-ml.app) by default. Set
-`FOLIO_AXI_HTML_APP_API_URL` to point `share` at a backend you control instead.
-This page documents the contract that backend must implement.
+`folio-axi share` and the browser's Publish dialog send pages to
+[ht-ml.app](https://ht-ml.app) by default. You can send them to a backend you control
+instead. Folio does not include one: this page says how to point Folio at yours, and documents
+the contract that backend must implement.
 
 ## Configuration
+
+Add the address of your backend, and its token if it has one, to `config.json` in the state
+directory (`~/.folio-axi/config.json`) on each machine that runs Folio:
+
+```json
+{ "shareApiUrl": "https://share-api.example.com", "shareToken": "<your backend's token>" }
+```
+
+The file is read on every publish, so nothing needs a restart. The Publish dialog, the errors and the
+CLI output then name your share server instead of ht-ml.app.
+
+- `shareToken` is sent only to `shareApiUrl`, only when a page is created. Folio does not print it,
+  log it, or store it anywhere else. A token without an address is ignored.
+- An address Folio cannot use fails the publish, and so does one with a user name or password in it.
+  Folio never falls back to ht-ml.app.
+- `config.json` holds the token in plain text, so keep the file readable only by you.
+
+These environment variables do the same for one shell. The file is the setting that lasts: the Folio
+server publishes for the browser, and another session may restart it without your variables. When
+`FOLIO_AXI_HTML_APP_API_URL` is set, it wins and both keys in the file are ignored.
 
 | Env var                      | Purpose                                                                                                                                                                                                                      |
 | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -75,7 +75,7 @@ ht-ml.app has no delete endpoint, so `--unpublish --site <site_id> --update-key 
 Bundling never fetches remote URLs, Folio itself does not set a CSP, local reads stay confined and size-capped, and absolute `file://` paths outside safe inlined asset references are redacted before output.
 Per-asset and per-bundle inline caps default to 10 MB and 25 MB, overridable with `FOLIO_AXI_EXPORT_MAX_ASSET_BYTES` and `FOLIO_AXI_EXPORT_MAX_BUNDLE_BYTES`.
 Unresolved local assets or export notices such as author-set CSP meta tags and redacted file URLs are surfaced in command or browser output.
-Use `--token` or `FOLIO_AXI_HTML_APP_TOKEN` for an optional bearer token when publishing a new page (a republish or `--unpublish` authorizes with the `update_key` instead and rejects `--token`); set `FOLIO_AXI_HTML_APP_API_URL` to override the ht-ml.app API base and point `share` at a backend you control (see [Self-hosting the share backend](docs/self-hosting-share.md) for the contract it must implement).
+Use `--token` or `FOLIO_AXI_HTML_APP_TOKEN` for an optional bearer token when publishing a new page (a republish or `--unpublish` authorizes with the `update_key` instead and rejects `--token`); set `shareApiUrl` and `shareToken` in `config.json`, or `FOLIO_AXI_HTML_APP_API_URL`, to publish to a server you control instead of ht-ml.app (see [Self-hosting the share backend](docs/self-hosting-share.md) for the setup and for the contract it must implement).
 
 ## Live reload
 

@@ -56,7 +56,7 @@ agent đọc phản hồi   ◀── folio-axi poll page.html ◀────�
 - **Kiểm bố cục** - Trang hiện ra sau một lượt kiểm bố cục nhanh trong trình duyệt. Lỗi được chứng minh vào hộp **Layout issues** thụ động, chỉ tới agent khi bạn xếp chúng đi.
 - **Tải lại trực tiếp** - Folio theo dõi tệp và tải lại trang khi agent lưu, giữ vị trí cuộn, trạng thái mở/đóng của các mục `<details>` có id, bản nháp đang mở và câu trả lời.
 - **Server** - Một server nền ở cổng `4388` phục vụ mọi phiên và tự tắt khi rảnh. Poll đang chờ sống sót qua các lần nó khởi động lại.
-- **Xuất và chia sẻ** - `folio-axi export` ghi một tệp HTML tự chứa. `folio-axi share` đăng lên dịch vụ bên thứ ba [ht-ml.app](https://ht-ml.app), công khai mặc định hoặc có mật khẩu.
+- **Xuất và chia sẻ** - `folio-axi export` ghi một tệp HTML tự chứa. `folio-axi share` đăng lên dịch vụ bên thứ ba [ht-ml.app](https://ht-ml.app), công khai mặc định hoặc có mật khẩu, hoặc lên [server chia sẻ bạn tự chạy](docs/self-hosting-share.md).
 
 ### Máy chủ được phép
 
@@ -80,7 +80,7 @@ agent đọc phản hồi   ◀── folio-axi poll page.html ◀────�
 | `FOLIO_AXI_STALE_OPEN_DAYS`              | 14                      | Kết thúc trang đang mở không ai đụng tới lâu như vậy, không còn gì chờ và không ai đang xem; `0`/`off` để tắt.                |
 | `FOLIO_AXI_DIAGNOSTIC_VIEWPORTS`         | tất cả                  | Các cỡ màn hình hộp lỗi bố cục theo dõi.                                                                                      |
 
-`config.json` trong thư mục trạng thái có thể giữ năm biến trên dưới tên `host`, `linkHost`, `allowedHosts`, `index` và `staleOpenDays` (`FOLIO_AXI_HOST`, `FOLIO_AXI_LINK_HOST`, `FOLIO_AXI_ALLOWED_HOSTS`, `FOLIO_AXI_INDEX`, `FOLIO_AXI_STALE_OPEN_DAYS`), để server do phiên khác khởi động lại vẫn giữ đúng cấu hình. Khi có cả hai thì biến môi trường thắng.
+`config.json` trong thư mục trạng thái có thể giữ năm biến trên dưới tên `host`, `linkHost`, `allowedHosts`, `index` và `staleOpenDays` (`FOLIO_AXI_HOST`, `FOLIO_AXI_LINK_HOST`, `FOLIO_AXI_ALLOWED_HOSTS`, `FOLIO_AXI_INDEX`, `FOLIO_AXI_STALE_OPEN_DAYS`), để server do phiên khác khởi động lại vẫn giữ đúng cấu hình. Khi có cả hai thì biến môi trường thắng. `shareApiUrl` và `shareToken` trong tệp này chuyển việc xuất bản sang [server chia sẻ của bạn](docs/self-hosting-share.md).
 
 Giới hạn ảnh đính kèm, xuất và chia sẻ, cùng mọi chi tiết khác của trang review và server, có trong [tài liệu tham chiếu](docs/reference.md) (tiếng Anh).
 

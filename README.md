@@ -56,7 +56,7 @@ agent reads feedback   ◀── folio-axi poll page.html ◀───┘ Send t
 - **Layout checks** - The page is revealed after a quick in-browser layout audit. Problems it proves go to a passive **Layout issues** inbox and reach the agent only when you queue them.
 - **Live reload** - Folio watches the file and reloads the page when the agent saves it, keeping scroll position, open and closed `<details>` sections that have an id, open drafts and answers.
 - **Server** - One background server on port `4388` serves every session and stops itself when idle. Waiting polls survive its restarts.
-- **Export and sharing** - `folio-axi export` writes one self-contained HTML file. `folio-axi share` publishes to the third-party host [ht-ml.app](https://ht-ml.app), public by default or behind a password.
+- **Export and sharing** - `folio-axi export` writes one self-contained HTML file. `folio-axi share` publishes to the third-party host [ht-ml.app](https://ht-ml.app), public by default or behind a password, or to [a share server you run yourself](docs/self-hosting-share.md).
 
 ### Allowed hosts
 
@@ -80,7 +80,7 @@ To defend against DNS rebinding, the server answers only `Host` headers it knows
 | `FOLIO_AXI_STALE_OPEN_DAYS`              | 14                    | End an open page untouched this long, with nothing waiting and nobody on it; `0`/`off` disables.                   |
 | `FOLIO_AXI_DIAGNOSTIC_VIEWPORTS`         | all                   | Viewport classes the layout inbox tracks.                                                                          |
 
-`config.json` in the state directory can hold five of these as `host`, `linkHost`, `allowedHosts`, `index` and `staleOpenDays` (`FOLIO_AXI_HOST`, `FOLIO_AXI_LINK_HOST`, `FOLIO_AXI_ALLOWED_HOSTS`, `FOLIO_AXI_INDEX`, `FOLIO_AXI_STALE_OPEN_DAYS`), so a server that another session restarts keeps them. The variable wins when both are set.
+`config.json` in the state directory can hold five of these as `host`, `linkHost`, `allowedHosts`, `index` and `staleOpenDays` (`FOLIO_AXI_HOST`, `FOLIO_AXI_LINK_HOST`, `FOLIO_AXI_ALLOWED_HOSTS`, `FOLIO_AXI_INDEX`, `FOLIO_AXI_STALE_OPEN_DAYS`), so a server that another session restarts keeps them. The variable wins when both are set. `shareApiUrl` and `shareToken` there publish to [your own share server](docs/self-hosting-share.md).
 
 Attachment, export and share limits, and every other detail of the review page and server, are in the [reference](docs/reference.md).
 
