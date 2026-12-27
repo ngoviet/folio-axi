@@ -1164,7 +1164,7 @@ test("share dispatches create, republish, and unpublish to the right host reques
     await shareCommand([artifact]);
     await shareCommand([artifact, "--site", "abc123", "--update-key", "uk_secret"]);
     await shareCommand([artifact, "--site", "abc123", "--update-key", "uk_secret", "--private"]);
-    await shareCommand(["--unpublish", "--site", "abc123", "--update-key", "uk_secret"]);
+    const unpublished = await shareCommand(["--unpublish", "--site", "abc123", "--update-key", "uk_secret"]);
 
     const [create, republish, locked, unpublish] = requests;
 
@@ -1191,6 +1191,7 @@ test("share dispatches create, republish, and unpublish to the right host reques
     assert.match(unpublish.body.html_content, /has been unpublished/);
     // Nobody is given this password, so it is not one of the short ones people type.
     assert.match(String(unpublish.body.password), /^[A-Za-z0-9_-]{43}$/, "the placeholder must stay locked");
+    assertLockPasswordHidden(unpublish, JSON.stringify(unpublished));
   } finally {
     await htmlApp.close();
     if (previousApiUrl === undefined) delete process.env.FOLIO_AXI_HTML_APP_API_URL;
@@ -1199,10 +1200,21 @@ test("share dispatches create, republish, and unpublish to the right host reques
   }
 });
 
-async function startFailingHtmlApp(status, detail) {
+function assertLockPasswordHidden(request, reported) {
+  const password = request.body.password;
+  assert.ok(password, "the host must have been sent a lock password");
+  assert.equal(reported.includes(password), false, "the discarded lock password must not be reported");
+}
+
+async function startFailingHtmlApp(status, detail, requests = []) {
   const server = createServer((req, res) => {
-    req.resume();
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
     req.on("end", () => {
+      requests.push({ body: JSON.parse(raw) });
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify({ detail }));
     });
@@ -1348,7 +1360,8 @@ test("a republish the host rejected never offers the generated password as if it
 test("an indeterminate --unpublish failure says the takedown may already have landed", async () => {
   // Same window as a republish: a 5xx can follow a PUT the origin already committed, so reporting
   // a flat failure tells the user the old content is still readable when it may already be gone.
-  const failing = await startFailingHtmlApp(503, "upstream exploded");
+  const requests = [];
+  const failing = await startFailingHtmlApp(503, "upstream exploded", requests);
   const previousApiUrl = process.env.FOLIO_AXI_HTML_APP_API_URL;
   process.env.FOLIO_AXI_HTML_APP_API_URL = `http://127.0.0.1:${failing.port}`;
   try {
@@ -1362,7 +1375,7 @@ test("an indeterminate --unpublish failure says the takedown may already have la
         assert.match(hints, /safe and converges/i, "re-running must be described as safe");
         // The lock password is discarded by design, so there is nothing to hand back and echoing
         // one would suggest the user could still open the page.
-        assert.doesNotMatch(hints, PASSWORD_SHAPE);
+        assertLockPasswordHidden(requests[0], `${error.message} ${hints}`);
         assert.equal(parseSuggestedShareCommand(hints).mode, "unpublish");
         return true;
       },
@@ -1375,7 +1388,8 @@ test("an indeterminate --unpublish failure says the takedown may already have la
 });
 
 test("an --unpublish the host rejected reports a plain failure, not an unknown outcome", async () => {
-  const rejecting = await startFailingHtmlApp(401, "");
+  const requests = [];
+  const rejecting = await startFailingHtmlApp(401, "", requests);
   const previousApiUrl = process.env.FOLIO_AXI_HTML_APP_API_URL;
   process.env.FOLIO_AXI_HTML_APP_API_URL = `http://127.0.0.1:${rejecting.port}`;
   try {
@@ -1385,7 +1399,9 @@ test("an --unpublish the host rejected reports a plain failure, not an unknown o
         assert.ok(error instanceof Error);
         assert.match(error.message, /unauthorized/i, "the host's reason must survive");
         const suggestions = error instanceof AxiError ? error.suggestions || [] : [];
-        assert.doesNotMatch(`${error.message} ${suggestions.join(" ")}`, /may or may not have applied/i);
+        const reported = `${error.message} ${suggestions.join(" ")}`;
+        assert.doesNotMatch(reported, /may or may not have applied/i);
+        assertLockPasswordHidden(requests[0], reported);
         return true;
       },
     );
@@ -3161,7 +3177,6 @@ test("createShareUnpublishOutput says the page still exists and how to bring it 
   assert.doesNotMatch(output.next_step, /--clear-password/);
   assert.match(output.next_step, /--private/);
   assert.equal(parseSuggestedShareCommand(output.next_step).mode, "update");
-  assert.doesNotMatch(JSON.stringify(output), PASSWORD_SHAPE);
 });
 
 test("createShareUnpublishOutput separates the immediate content swap from the lagging lock", () => {
