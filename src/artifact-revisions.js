@@ -77,7 +77,8 @@ export function truncateRevisionText(value, max) {
   const text = String(value).trim();
   const limit = Number.isInteger(max) && max > 0 ? max : 0;
   if (!limit || text.length <= limit) return text;
-  return text.slice(0, limit);
+  // Never keep half of an emoji the cut fell inside.
+  return text.slice(0, limit).replace(/[\ud800-\udbff]$/, "");
 }
 
 // An id has to survive being written into a `data-lavish-revision` attribute and

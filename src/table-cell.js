@@ -13,7 +13,8 @@ export function tableText(element) {
   return String(element?.innerText || element?.textContent || "")
     .trim()
     .replace(/\s+/g, " ")
-    .slice(0, 240);
+    .slice(0, 240)
+    .replace(/[\ud800-\udbff]$/, ""); // never keep half of an emoji the cut fell inside
 }
 
 // Rows of one table only. Descending into a cell would both walk the whole document subtree and

@@ -329,3 +329,25 @@ test("tableCellTarget ignores elements outside a table", () => {
 
   assert.equal(tableCellTarget(target), null);
 });
+
+test("long cell and heading text is never cut inside an emoji", () => {
+  const long = (letter) => `${letter.repeat(239)}\u{1F327} rain`;
+  const target = node("td", { textContent: long("x") });
+  node("table", {}, [
+    node("thead", {}, [row(["Item", long("c")], "th")]),
+    node("tbody", {}, [row([node("th", { scope: "row", textContent: long("r") }), target])]),
+  ]);
+
+  const result = tableCellTarget(target);
+
+  assert.equal(result.text, "x".repeat(239));
+  assert.equal(result.columnLabel, "c".repeat(239));
+  assert.equal(result.rowLabel, "r".repeat(239));
+});
+
+test("an emoji that fits whole at the end of the cell text limit is kept", () => {
+  const target = node("td", { textContent: `${"x".repeat(238)}\u{1F327} rain` });
+  node("table", {}, [node("tbody", {}, [row(["Roof", target])])]);
+
+  assert.equal(tableCellTarget(target).text, `${"x".repeat(238)}\u{1F327}`);
+});

@@ -446,3 +446,21 @@ test("a block marked for a revision named __proto__ is still attributed to it", 
   );
   assert.equal(revisions[0].mark_count, 1);
 });
+
+test("long revision text is never cut inside an emoji", () => {
+  const limits = revisionLimits();
+  const long = (max) => `${"x".repeat(max - 1)}\u{1F327} rain`;
+  const { revisions, marks } = readArtifactRevisions(
+    doc({
+      registry: registryJson([
+        { id: "r1", label: long(limits.label), summary: long(limits.summary), timestamp: long(limits.timestamp) },
+      ]),
+      marked: [marked("r1", { text: long(limits.excerpt) })],
+    }),
+  );
+
+  assert.equal(revisions[0].label, "x".repeat(limits.label - 1));
+  assert.equal(revisions[0].summary, "x".repeat(limits.summary - 1));
+  assert.equal(revisions[0].timestamp, "x".repeat(limits.timestamp - 1));
+  assert.equal(marks[0].excerpt, "x".repeat(limits.excerpt - 1));
+});
