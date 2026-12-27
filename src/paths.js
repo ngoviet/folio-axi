@@ -57,13 +57,17 @@ function configFileHost(dir) {
 
 function readConfigFile(dir) {
   try {
-    // A file saved by a Windows editor may start with a byte-order mark.
-    const raw = readFileSync(path.join(dir, "config.json"), "utf8");
-    return JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
+    return parseConfigFile(dir);
   } catch {
     // No file, or one that is not JSON: nothing is configured.
     return null;
   }
+}
+
+function parseConfigFile(dir) {
+  // A file saved by a Windows editor may start with a byte-order mark.
+  const raw = readFileSync(path.join(dir, "config.json"), "utf8");
+  return JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
 }
 
 // Folio: the settings only the server reads have the weakness `withConfiguredHost` fixes for the
@@ -100,6 +104,9 @@ export function withConfiguredServerSettings(env, dir) {
   return filled;
 }
 
+export const SHARE_CONFIG_REFUSAL =
+  "Folio refuses to publish and sent nothing: config.json in its state directory cannot be read, is not a JSON object, or has a shareApiUrl that is not an address. Fix the file, or remove its shareApiUrl key to use ht-ml.app.";
+
 // Folio: the owner's own share server, for `share` and the Publish dialog, under the same file for
 // the same reason. The file's token belongs to the file's address: it is never added to a backend
 // the environment names, and a token with no address is ignored, because it would go to ht-ml.app.
@@ -110,9 +117,18 @@ export function withConfiguredServerSettings(env, dir) {
  */
 export function withConfiguredShareBackend(env, dir) {
   if (env.FOLIO_AXI_HTML_APP_API_URL?.trim() || !dir) return env;
-  const config = readConfigFile(dir);
-  const apiUrl = typeof config?.shareApiUrl === "string" ? config.shareApiUrl.trim() : "";
-  if (!apiUrl) return env;
+  const refusal = () => Object.assign(new Error(SHARE_CONFIG_REFUSAL), { status: 400 });
+  let config;
+  try {
+    config = parseConfigFile(dir);
+  } catch (error) {
+    if (error?.code === "ENOENT") return env;
+    throw refusal();
+  }
+  if (!config || typeof config !== "object" || Array.isArray(config)) throw refusal();
+  if (!Object.hasOwn(config, "shareApiUrl")) return env;
+  const apiUrl = typeof config.shareApiUrl === "string" ? config.shareApiUrl.trim() : "";
+  if (!apiUrl) throw refusal();
   const token = typeof config.shareToken === "string" ? config.shareToken.trim() : "";
   /** @type {NodeJS.ProcessEnv} */
   const filled = { ...env, FOLIO_AXI_HTML_APP_API_URL: apiUrl };

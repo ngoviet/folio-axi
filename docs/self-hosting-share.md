@@ -20,7 +20,11 @@ CLI output then name your share server instead of ht-ml.app.
 - `shareToken` is sent only to `shareApiUrl`, only when a page is created. Folio does not print it,
   log it, or store it anywhere else. A token without an address is ignored.
 - An address Folio cannot use fails the publish, and so does one with a user name or password in it.
-  Folio never falls back to ht-ml.app.
+  Folio never falls back to ht-ml.app: it publishes there only when `config.json` does not exist, or is
+  a JSON object with no `shareApiUrl` key. A file that cannot be read or is not valid JSON, and an empty
+  `shareApiUrl`, refuse every publish until you fix them, even if you only use ht-ml.app.
+- A review page that was already open when the address changed refuses to publish until you reload it,
+  because its Publish dialog still names the old server.
 - `config.json` holds the token in plain text, so keep the file readable only by you.
 
 These environment variables do the same for one shell. The file is the setting that lasts: the Folio

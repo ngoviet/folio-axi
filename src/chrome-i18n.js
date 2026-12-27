@@ -258,6 +258,15 @@ const VI_EXACT = {
   "Keep the update key private. Your share server returns it once and it is the only way to update this page later. Republish this page's HTML with":
     "Hãy giữ kín khoá cập nhật. Server chia sẻ của bạn chỉ trả khoá một lần và đó là cách duy nhất để cập nhật trang này sau đó. Xuất bản lại HTML của trang bằng",
   "Publishing to your share server...": "Đang xuất bản lên server chia sẻ của bạn...",
+  "Publishing is blocked": "Đang chặn xuất bản",
+  "Folio cannot use the share settings in config.json in its state directory, so it refuses to publish and sends nothing.":
+    "Folio không dùng được cấu hình chia sẻ trong config.json ở thư mục trạng thái, nên từ chối xuất bản và không gửi gì đi.",
+  "Fix that file, or remove its shareApiUrl key to use ht-ml.app, then reload this page.":
+    "Hãy sửa tệp đó, hoặc xoá khoá shareApiUrl để dùng ht-ml.app, rồi tải lại trang này.",
+  "Folio refuses to publish and sent nothing: config.json in its state directory cannot be read, is not a JSON object, or has a shareApiUrl that is not an address. Fix the file, or remove its shareApiUrl key to use ht-ml.app.":
+    "Folio từ chối xuất bản và chưa gửi gì đi: config.json ở thư mục trạng thái không đọc được, không phải một object JSON, hoặc có shareApiUrl không phải địa chỉ. Hãy sửa tệp, hoặc xoá khoá shareApiUrl để dùng ht-ml.app.",
+  "Nothing was published: the share server Folio publishes to is not the one this page shows. Reload this page to see where it would go, then publish again.":
+    "Chưa xuất bản gì: server chia sẻ Folio đang dùng không phải nơi trang này đang hiện. Hãy tải lại trang để xem trang sẽ được gửi tới đâu, rồi xuất bản lại.",
 
   // Whiteboard
   "Close whiteboard": "Đóng bảng trắng",

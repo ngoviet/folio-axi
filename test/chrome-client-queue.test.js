@@ -19,7 +19,7 @@ const servedChromeIds = new Set(
 
 const SERVED_TAB_ICON = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>";
 
-/** @typedef {{ key: string, file: string, layoutGateEnabled?: boolean, layoutGateMaxHoldMs?: number, modeToggleHotkeyKey?: string, initialChat?: any[], initialChatAckIds?: string[], initialChatRevision?: number, initialLayoutWarnings?: any[], chromeLoadToken?: string, initialArtifactRevision?: number, initialArtifactLoadToken?: string, initialArtifactLoadSequence?: number, attachmentMaxBytes?: number, attachmentMaxCount?: number, attachmentAcceptedMime?: string[], initialEnded?: boolean, initialEndedBy?: string | null, initialOwnerClosed?: boolean, initialDrafts?: any[], draftMaxPrompts?: number, shareSelfHosted?: boolean, revisionPalette?: { hex: string, borderStyle: string, pattern: string }[] }} HarnessSessionData */
+/** @typedef {{ key: string, file: string, layoutGateEnabled?: boolean, layoutGateMaxHoldMs?: number, modeToggleHotkeyKey?: string, initialChat?: any[], initialChatAckIds?: string[], initialChatRevision?: number, initialLayoutWarnings?: any[], chromeLoadToken?: string, initialArtifactRevision?: number, initialArtifactLoadToken?: string, initialArtifactLoadSequence?: number, attachmentMaxBytes?: number, attachmentMaxCount?: number, attachmentAcceptedMime?: string[], initialEnded?: boolean, initialEndedBy?: string | null, initialOwnerClosed?: boolean, initialDrafts?: any[], draftMaxPrompts?: number, shareSelfHosted?: boolean, shareDestination?: string, revisionPalette?: { hex: string, borderStyle: string, pattern: string }[] }} HarnessSessionData */
 /** @type {HarnessSessionData} */
 const defaultSessionData = {
   key: "abc",
@@ -3818,10 +3818,14 @@ test("publish results name the owner's share server, never ht-ml.app, when one i
   ];
   for (const reply of replies) {
     let statusWhilePublishing = "";
+    let sent = {};
     const chrome = await createChromeHarness({
-      sessionData: { ...defaultSessionData, shareSelfHosted: true },
-      fetchImpl: async (url) => {
-        if (String(url).endsWith("/share")) statusWhilePublishing = chrome.element("shareStatus").textContent;
+      sessionData: { ...defaultSessionData, shareSelfHosted: true, shareDestination: "https://share.example.com/api" },
+      fetchImpl: async (url, options) => {
+        if (String(url).endsWith("/share")) {
+          statusWhilePublishing = chrome.element("shareStatus").textContent;
+          sent = JSON.parse(options.body);
+        }
         return { ok: false, json: async () => reply };
       },
     });
@@ -3829,6 +3833,7 @@ test("publish results name the owner's share server, never ht-ml.app, when one i
     await flushPromises();
 
     assert.equal(statusWhilePublishing, "Publishing to your share server...");
+    assert.deepEqual(sent, { destination: "https://share.example.com/api" });
     const status = chrome.element("shareStatus").textContent;
     assert.match(status, /Your share server (may or may not have published|accepted)/);
     assert.doesNotMatch(status, /ht-ml\.app/);

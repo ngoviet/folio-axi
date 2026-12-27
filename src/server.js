@@ -54,7 +54,14 @@ import {
   exportWarningSummaries,
   splitExportWarnings,
 } from "./export-bundle.js";
-import { hostRejectedShareWrite, publishedDespiteError, publishToHtmlApp, shareBackend } from "./html-app.js";
+import {
+  assertShownDestination,
+  BLOCKED_SHARE_BACKEND,
+  hostRejectedShareWrite,
+  publishedDespiteError,
+  publishToHtmlApp,
+  shareBackend,
+} from "./html-app.js";
 import {
   findNoteRoot,
   normalizeNoteId,
@@ -378,6 +385,13 @@ export async function serve({
   const settingsEnv = withConfiguredServerSettings(env, stateFile ? path.dirname(stateFile) : "");
   // Read per use, so setting up a share server needs no restart.
   const shareEnv = () => withConfiguredShareBackend(env, stateFile ? path.dirname(stateFile) : "");
+  const shownShareBackend = () => {
+    try {
+      return shareBackend(shareEnv());
+    } catch {
+      return BLOCKED_SHARE_BACKEND;
+    }
+  };
   const extraHosts = allowedHosts ?? extraAllowedHosts(settingsEnv);
   const staleOpenMs = staleOpenMsOption === undefined ? resolveStaleOpenMs(settingsEnv) : staleOpenMsOption;
   const host = hostOption ?? bindHost(hostEnv);
@@ -1908,7 +1922,9 @@ export async function serve({
       });
       let site;
       try {
-        site = await publishToHtmlApp(html, { password, env: shareEnv() });
+        const publishEnv = shareEnv();
+        assertShownDestination(body.destination, publishEnv);
+        site = await publishToHtmlApp(html, { password, env: publishEnv });
       } catch (error) {
         // Same three-way split the CLI makes, from the same shared classifiers, and the stakes
         // here are higher: the password was minted in this request, so a failure that discards it
@@ -2023,7 +2039,7 @@ export async function serve({
           chromeLoadToken: chromeLoad.chrome_load_token,
           attachmentMaxBytes: attachmentConfig.maxBytes,
           attachmentMaxCount: attachmentConfig.maxPerPrompt,
-          shareBackend: shareBackend(shareEnv()),
+          shareBackend: shownShareBackend(),
         }),
       );
     } catch (error) {
@@ -4173,7 +4189,7 @@ function formatSavedAt(iso) {
 
 // Folio: the Publish dialog's statements about who receives the page, for ht-ml.app and for a share
 // server the owner configured. Vietnamese for both is in src/chrome-i18n.js.
-function shareDialogCopy({ selfHosted, address }) {
+function shareDialogCopy({ selfHosted, address, blocked = false }) {
   if (!selfHosted) {
     return {
       kicker:
@@ -4185,13 +4201,22 @@ function shareDialogCopy({ selfHosted, address }) {
         "Keep the update key private. ht-ml.app returns it once and it is the only way to update this page later; the service has no delete. Republish this page&#39;s HTML with",
     };
   }
+  const updateKey =
+    "Keep the update key private. Your share server returns it once and it is the only way to update this page later. Republish this page&#39;s HTML with";
+  if (blocked) {
+    return {
+      kicker: "Publishing is blocked",
+      host: "Folio cannot use the share settings in config.json in its state directory, so it refuses to publish and sends nothing.",
+      upload: "Fix that file, or remove its shareApiUrl key to use ht-ml.app, then reload this page.",
+      updateKey,
+    };
+  }
   return {
     kicker: `Publish to your share server <span class="share-address">${escapeHtml(address)}</span>`,
     host: "Publishing sends this artifact to your own share server. Nothing is sent to ht-ml.app.",
     upload:
       "This uploads this artifact to your share server with local assets inlined. Without a password, the page is PUBLIC and anyone with the link can open it. With a password, the page is PRIVATE and viewers must supply the password to view.",
-    updateKey:
-      "Keep the update key private. Your share server returns it once and it is the only way to update this page later. Republish this page&#39;s HTML with",
+    updateKey,
   };
 }
 
@@ -4209,7 +4234,7 @@ export function createChromeHtml(
     attachmentMaxCount = 0,
     attachmentAcceptedMime = ACCEPTED_IMAGE_MIME,
     project = projectForFile(session.file, { agentCwd: session.agent_cwd }),
-    shareBackend: backend = { selfHosted: false, address: "ht-ml.app" },
+    shareBackend: backend = shareBackend({}),
   } = {},
 ) {
   const shareCopy = shareDialogCopy(backend);
@@ -4246,6 +4271,7 @@ export function createChromeHtml(
     attachmentMaxCount,
     attachmentAcceptedMime: acceptedMime,
     shareSelfHosted: backend.selfHosted,
+    shareDestination: backend.destination,
     // The legend's swatches are server-owned, not artifact-owned. The chrome
     // derives every swatch from this palette by registry position, so an
     // artifact cannot hand all its revisions the same colour and pattern and

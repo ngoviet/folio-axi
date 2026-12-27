@@ -9,6 +9,8 @@ import {
   createChromeLocalizerJs,
   localizeChromeText,
 } from "../src/chrome-i18n.js";
+import { BLOCKED_SHARE_BACKEND, shareBackend, STALE_SHARE_DESTINATION } from "../src/html-app.js";
+import { SHARE_CONFIG_REFUSAL } from "../src/paths.js";
 import { createChromeHtml } from "../src/server.js";
 
 const table = compileChromeTable(chromeViTable());
@@ -40,12 +42,20 @@ test("every static chrome string has a Vietnamese translation", () => {
   assert.deepEqual(missing, []);
   const ownServer = createChromeHtml(
     { key: "k", file: "/tmp/review.html", status: "active" },
-    { shareBackend: { selfHosted: true, address: "nas.example.com:9443" } },
+    { shareBackend: shareBackend({ FOLIO_AXI_HTML_APP_API_URL: "https://nas.example.com:9443" }) },
   );
   const missingForOwnServer = staticTextOf(ownServer).filter(
     (text) => !STATIC_TEXT_KEPT.has(text) && text !== "nas.example.com:9443" && vi(text) === text,
   );
   assert.deepEqual(missingForOwnServer, []);
+  const blocked = createChromeHtml(
+    { key: "k", file: "/tmp/review.html", status: "active" },
+    { shareBackend: BLOCKED_SHARE_BACKEND },
+  );
+  assert.deepEqual(
+    staticTextOf(blocked).filter((text) => !STATIC_TEXT_KEPT.has(text) && vi(text) === text),
+    [],
+  );
   // The project label's tooltip is the project path, a value declared in FOREIGN_ATTRIBUTES_SELECTOR.
   const chromeAttributes = html
     .replace(/<button class="project-label" id="projectLabel"[^>]*>/g, "")
@@ -60,6 +70,8 @@ test("every static chrome string has a Vietnamese translation", () => {
 // after the initial page markup.
 test("runtime chrome messages have their expected Vietnamese translations", () => {
   for (const english of [
+    SHARE_CONFIG_REFUSAL,
+    STALE_SHARE_DESTINATION,
     "Could not end the review. Nothing was sent. Click Send & End to try again.",
     "Read the page",
     "Session ended · Show details",

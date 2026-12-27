@@ -23,14 +23,32 @@ export function htmlAppApiUrl(env = process.env) {
 /**
  * Folio: who a publish goes to. Copy calls ht-ml.app a third party; that is false of a backend the
  * owner configured, so every surface asks here. An unusable address is still the owner's choice.
+ * `address` is what the dialog shows; `destination` is the whole address, for telling two apart.
  * @param {NodeJS.ProcessEnv} [env]
- * @returns {{ selfHosted: boolean, address: string }}
+ * @returns {{ selfHosted: boolean, address: string, destination: string }}
  */
 export function shareBackend(env = process.env) {
   const apiUrl = htmlAppApiUrl(env);
-  if (apiUrl === DEFAULT_API_URL) return { selfHosted: false, address: "ht-ml.app" };
-  // The dialog shows this, so a login typed into an unusable address is cut off.
-  return { selfHosted: true, address: httpUrl(apiUrl)?.host || apiUrl.replace(/^.*@/s, "") };
+  if (apiUrl === DEFAULT_API_URL) return { selfHosted: false, address: "ht-ml.app", destination: apiUrl };
+  // The page carries both, so a login typed into an unusable address is cut off.
+  const url = httpUrl(apiUrl);
+  const address = url?.host || apiUrl.replace(/^.*@/s, "");
+  const destination = url ? `${url.origin}${url.pathname}`.replace(/\/+$/, "") : address;
+  return { selfHosted: true, address, destination };
+}
+
+export const BLOCKED_SHARE_BACKEND = { selfHosted: true, address: "", destination: "none", blocked: true };
+
+export const STALE_SHARE_DESTINATION =
+  "Nothing was published: the share server Folio publishes to is not the one this page shows. Reload this page to see where it would go, then publish again.";
+
+/**
+ * @param {unknown} shown The destination the page was loaded with.
+ * @param {NodeJS.ProcessEnv} env
+ */
+export function assertShownDestination(shown, env) {
+  if ((shown ?? DEFAULT_API_URL) === shareBackend(env).destination) return;
+  throw htmlAppRequestError(STALE_SHARE_DESTINATION, { status: 409 });
 }
 
 function httpUrl(value) {

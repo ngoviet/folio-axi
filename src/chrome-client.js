@@ -4508,7 +4508,10 @@ async function publishShare(event) {
     const response = await fetch("/api/" + key + "/share", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(generating ? { generate_password: true } : password ? { password } : {}),
+      body: JSON.stringify({
+        ...(generating ? { generate_password: true } : password ? { password } : {}),
+        destination: sessionData.shareDestination,
+      }),
     });
     const data = await response.json();
     if (!response.ok) {

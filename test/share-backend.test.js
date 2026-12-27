@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -122,21 +122,88 @@ test("config.json names the share server for every process, and its token only g
     // A token with no address would go to ht-ml.app.
     await writeConfig({ shareToken: TOKEN });
     assert.equal(withConfiguredShareBackend(bare, dir), bare);
-    for (const shareApiUrl of ["", "  ", 5, null, ["https://x.example"]]) {
-      await writeConfig({ shareApiUrl, shareToken: TOKEN });
-      assert.equal(withConfiguredShareBackend(bare, dir), bare, JSON.stringify(shareApiUrl));
+  });
+});
+
+const UNUSABLE_CONFIGS = [
+  ...["", "  ", 5, null, ["https://x.example"]].map((shareApiUrl) =>
+    JSON.stringify({ shareApiUrl, shareToken: TOKEN }),
+  ),
+  `{"shareApiUrl":"https://nas.example.com","shareToken":"${TOKEN}",}`,
+  `{"shareApiUrl":"https://nas.example.com","shareTo`,
+  "",
+  "null",
+  `["${TOKEN}"]`,
+  `"${TOKEN}"`,
+];
+
+function assertRefusedConfig(error) {
+  assert.match(errorText(error), /config\.json/);
+  assert.match(errorText(error), /shareApiUrl/);
+  assert.equal(errorText(error).includes(TOKEN), false);
+  assert.doesNotMatch(errorText(error), /nas\.example\.com/);
+  assert.ok(hostRejectedShareWrite(error), "nothing was sent, so nothing may be live");
+  return true;
+}
+
+test("a config.json that cannot name a share server refuses instead of choosing ht-ml.app", async () => {
+  await withStateDir(async (dir) => {
+    const file = path.join(dir, "config.json");
+    for (const text of UNUSABLE_CONFIGS) {
+      await writeFile(file, text);
+      assert.throws(() => withConfiguredShareBackend({}, dir), assertRefusedConfig, text);
+      const named = { [URL_VAR]: "https://elsewhere.example" };
+      assert.equal(withConfiguredShareBackend(named, dir), named, "the variable wins and the file is not read");
     }
+    await rm(file);
+    await mkdir(file);
+    assert.throws(() => withConfiguredShareBackend({}, dir), assertRefusedConfig, "a file that cannot be read");
+  });
+});
+
+test("`folio-axi share` sends nothing while config.json is unusable", async () => {
+  await withStateDir(async (dir) => {
+    const artifact = path.join(dir, "report.html");
+    await writeFile(artifact, "<!doctype html><h1>x</h1>");
+    await writeFile(path.join(dir, "config.json"), UNUSABLE_CONFIGS[5]);
+    const realFetch = globalThis.fetch;
+    const requested = [];
+    globalThis.fetch = /** @type {any} */ (
+      async (url) => {
+        requested.push(String(url));
+        throw new Error("no request may be made");
+      }
+    );
+    try {
+      const credentials = ["--site", "page1", "--update-key", "uk-page1"];
+      for (const args of [[artifact], [artifact, ...credentials], ["--unpublish", ...credentials]]) {
+        await assert.rejects(shareCommand(args), assertRefusedConfig);
+      }
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    assert.deepEqual(requested, []);
   });
 });
 
 test("shareBackend tells the owner's server from ht-ml.app", () => {
-  assert.deepEqual(shareBackend({}), { selfHosted: false, address: "ht-ml.app" });
-  assert.deepEqual(shareBackend({ [URL_VAR]: "https://api.ht-ml.app/" }), { selfHosted: false, address: "ht-ml.app" });
+  const htmlApp = { selfHosted: false, address: "ht-ml.app", destination: "https://api.ht-ml.app" };
+  assert.deepEqual(shareBackend({}), htmlApp);
+  assert.deepEqual(shareBackend({ [URL_VAR]: "https://api.ht-ml.app/" }), htmlApp);
   assert.deepEqual(shareBackend({ [URL_VAR]: "https://nas.example.com:9443/" }), {
     selfHosted: true,
     address: "nas.example.com:9443",
+    destination: "https://nas.example.com:9443",
   });
-  assert.deepEqual(shareBackend({ [URL_VAR]: "nas.example.com" }), { selfHosted: true, address: "nas.example.com" });
+  assert.deepEqual(shareBackend({ [URL_VAR]: "nas.example.com" }), {
+    selfHosted: true,
+    address: "nas.example.com",
+    destination: "nas.example.com",
+  });
+  const destinations = ["https://nas/a", "https://nas/b", "http://nas/a", "https://nas:9443/a"].map(
+    (url) => shareBackend({ [URL_VAR]: url }).destination,
+  );
+  assert.equal(new Set(destinations).size, 4, "the whole address counts, not only the host");
 });
 
 test("a mistyped share address fails closed instead of falling back to ht-ml.app", async () => {
@@ -250,7 +317,10 @@ test("the Publish dialog sends the page to the owner's server and says so", asyn
         assert.doesNotMatch(own.replace("Nothing is sent to ht-ml.app.", ""), THIRD_PARTY);
         assert.equal(own.includes(TOKEN), false);
 
-        const shared = await post(`/api/${session.key}/share`, { generate_password: true });
+        const shared = await post(`/api/${session.key}/share`, {
+          generate_password: true,
+          destination: apiUrl,
+        });
         const body = await shared.json();
         assert.equal(shared.status, 200, JSON.stringify(body));
         assert.equal(JSON.stringify(body).includes(TOKEN), false);
@@ -264,10 +334,104 @@ test("the Publish dialog sends the page to the owner's server and says so", asyn
   });
 });
 
+// Opens review pages on a real server and publishes the way the loaded page does.
+async function withReviewServer(dir, run) {
+  const artifact = path.join(dir, "report.html");
+  await writeFile(artifact, "<!doctype html><h1>x</h1>");
+  const folio = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${folio.port}`;
+    const post = (route, body) =>
+      fetch(`${base}${route}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: base },
+        body: JSON.stringify(body),
+      });
+    const { key } = await (await post("/api/sessions", { file: artifact })).json();
+    const loadPage = async () => {
+      const response = await fetch(`${base}/session/${key}`);
+      assert.equal(response.status, 200);
+      const html = await response.text();
+      const data = JSON.parse(/<script[^>]*id="lavish-session"[^>]*>([\s\S]*?)<\/script>/.exec(html)?.[1] || "{}");
+      return {
+        dialog: html.slice(html.indexOf('id="shareDialog"'), html.indexOf('id="layoutGateOverlay"')),
+        shareSelfHosted: data.shareSelfHosted,
+        destination: data.shareDestination,
+      };
+    };
+    const publish = async (body) => {
+      const response = await post(`/api/${key}/share`, body);
+      return { status: response.status, body: await response.json() };
+    };
+    await run({ loadPage, publish });
+  } finally {
+    await folio.close();
+  }
+}
+
+test("a page whose dialog names another destination is refused before anything is sent", async () => {
+  await withStateDir(async (dir, writeConfig) => {
+    await withOwnShareServer(async (first) => {
+      await withOwnShareServer(async (second) => {
+        await withReviewServer(dir, async ({ loadPage, publish }) => {
+          const assertStale = ({ status, body }) => {
+            assert.equal(status, 502);
+            assert.equal(body.outcome, "rejected");
+            assert.match(body.error, /Reload this page/);
+            assert.equal("password" in body, false);
+          };
+          const onHtmlApp = await loadPage();
+          await writeConfig({ shareApiUrl: first.apiUrl, shareToken: TOKEN });
+          const onFirst = await loadPage();
+          assertStale(await publish({ destination: onHtmlApp.destination, generate_password: true }));
+          assertStale(await publish({}));
+
+          await writeConfig({ shareApiUrl: second.apiUrl, shareToken: TOKEN });
+          assertStale(await publish({ destination: onFirst.destination }));
+          await writeConfig({ shareApiUrl: `${first.apiUrl}/other`, shareToken: TOKEN });
+          assertStale(await publish({ destination: onFirst.destination }));
+          await writeConfig({});
+          assertStale(await publish({ destination: onFirst.destination }));
+          assert.deepEqual([first.authorizations, second.authorizations], [[], []]);
+
+          await writeConfig({ shareApiUrl: first.apiUrl, shareToken: TOKEN });
+          assert.equal((await publish({ destination: onFirst.destination })).status, 200);
+          assert.equal(first.sites.size, 1);
+        });
+      });
+    });
+  });
+});
+
+test("a review page opens while config.json is unusable, and its dialog promises no destination", async () => {
+  await withStateDir(async (dir, writeConfig) => {
+    await writeFile(path.join(dir, "config.json"), UNUSABLE_CONFIGS[5]);
+    await withReviewServer(dir, async ({ loadPage, publish }) => {
+      const page = await loadPage();
+      assert.match(page.dialog, /refuses to publish/);
+      assert.doesNotMatch(page.dialog, /third-party|to ht-ml\.app with|sends this artifact|uploads this artifact/);
+      assert.equal(page.shareSelfHosted, true, "runtime messages must not name ht-ml.app");
+      for (const body of [{ destination: page.destination, generate_password: true }, {}]) {
+        const refused = await publish(body);
+        assert.equal(refused.status, 502);
+        assert.equal(refused.body.outcome, "rejected");
+        assert.match(refused.body.error, /config\.json/);
+        assert.equal(JSON.stringify(refused.body).includes(TOKEN), false);
+        assert.equal("password" in refused.body, false);
+      }
+      // Fixing the file must not send a page whose dialog said nothing would be sent.
+      await writeConfig({});
+      const stale = await publish({ destination: page.destination });
+      assert.equal(stale.body.outcome, "rejected");
+      assert.match(stale.body.error, /Reload this page/);
+    });
+  });
+});
+
 test("an address from config.json cannot inject markup into the dialog", () => {
   const html = createChromeHtml(
     { key: "k", file: "/tmp/review.html", status: "active" },
-    { shareBackend: { selfHosted: true, address: "<img src=x onerror=alert(1)>" } },
+    { shareBackend: { selfHosted: true, address: "<img src=x onerror=alert(1)>", destination: "" } },
   );
   assert.doesNotMatch(html, /<img src=x/);
 });
@@ -313,14 +477,16 @@ test("the share token stays out of CLI output, the server's output and state.jso
           return { status: response.status, text: await response.text() };
         };
         const { key } = JSON.parse((await post("/api/sessions", { file: artifact })).text);
+        let destination = "";
         const publishBothWays = async (expectedStatus) => {
-          const fromBrowser = await post(`/api/${key}/share`, {});
+          const fromBrowser = await post(`/api/${key}/share`, { destination });
           assert.equal(fromBrowser.status, expectedStatus, fromBrowser.text);
           seen.push(fromBrowser.text);
           seen.push(await shareCommand([artifact]).then(JSON.stringify, errorText));
         };
 
         await withOwnShareServer(async ({ apiUrl }) => {
+          destination = apiUrl;
           await writeConfig({ shareApiUrl: apiUrl, shareToken: TOKEN });
           await publishBothWays(200);
         });
@@ -330,6 +496,7 @@ test("the share token stays out of CLI output, the server's output and state.jso
         for (const status of [401, 500]) {
           await withOwnShareServer(
             async ({ apiUrl }) => {
+              destination = apiUrl;
               await writeConfig({ shareApiUrl: apiUrl, shareToken: TOKEN });
               await publishBothWays(502);
             },
@@ -367,7 +534,9 @@ test("a token no header can carry is refused without being shown", async () => {
 test("a login written into the share address is refused and never shown", async () => {
   for (const address of ["https://owner:hunter2@nas.example.com", "owner:hunter2@nas.example.com"]) {
     const env = { [URL_VAR]: address };
-    assert.deepEqual(shareBackend(env), { selfHosted: true, address: "nas.example.com" });
+    const backend = shareBackend(env);
+    assert.equal(backend.address, "nas.example.com");
+    assert.doesNotMatch(JSON.stringify(backend), /hunter2/);
     await assert.rejects(publishToHtmlApp("<h1>x</h1>", { env }), (error) => {
       assert.doesNotMatch(errorText(error), /hunter2/);
       assert.ok(hostRejectedShareWrite(error), "nothing was sent, so nothing may be live");
