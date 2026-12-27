@@ -38,6 +38,14 @@ test("every static chrome string has a Vietnamese translation", () => {
   const html = createChromeHtml({ key: "k", file: "/tmp/review.html", status: "active" });
   const missing = staticTextOf(html).filter((text) => !STATIC_TEXT_KEPT.has(text) && vi(text) === text);
   assert.deepEqual(missing, []);
+  const ownServer = createChromeHtml(
+    { key: "k", file: "/tmp/review.html", status: "active" },
+    { shareBackend: { selfHosted: true, address: "nas.example.com:9443" } },
+  );
+  const missingForOwnServer = staticTextOf(ownServer).filter(
+    (text) => !STATIC_TEXT_KEPT.has(text) && text !== "nas.example.com:9443" && vi(text) === text,
+  );
+  assert.deepEqual(missingForOwnServer, []);
   // The project label's tooltip is the project path, a value declared in FOREIGN_ATTRIBUTES_SELECTOR.
   const chromeAttributes = html
     .replace(/<button class="project-label" id="projectLabel"[^>]*>/g, "")
@@ -131,6 +139,26 @@ test("composed strings translate with their values kept", () => {
     ],
   ];
   for (const [english, vietnamese] of cases) assert.equal(vi(english), vietnamese);
+});
+
+test("publish results from the owner's share server read in Vietnamese", () => {
+  for (const [english, vietnamese] of [
+    ["Publishing to your share server...", "Đang xuất bản lên server chia sẻ của bạn..."],
+    [
+      "Your share server may or may not have published this page, so treat the outcome as unknown. If it did publish, the page is live PUBLIC - anyone with the link could read it, and its URL and update key were lost with the failed response, so it can never be republished or unpublished.",
+      "Chưa rõ server chia sẻ của bạn đã xuất bản trang này hay chưa, hãy coi kết quả là chưa biết. Nếu đã xuất bản thì trang đang hoạt động CÔNG KHAI, ai có link cũng đọc được, còn URL và khoá cập nhật đã mất theo phản hồi lỗi, nên trang không bao giờ xuất bản lại hay gỡ được.",
+    ],
+    [
+      "Your share server accepted this publish, so the page IS live and behind the password below",
+      "Server chia sẻ của bạn đã nhận lượt xuất bản, nên trang ĐANG hoạt động và sau mật khẩu bên dưới",
+    ],
+    [
+      "No update key came back, and your share server issues one only once, so this page can never be republished or unpublished.",
+      "Không nhận được khoá cập nhật, mà server chia sẻ của bạn chỉ cấp một lần, nên trang này không bao giờ xuất bản lại hay gỡ được.",
+    ],
+  ]) {
+    assert.equal(vi(english), vietnamese);
+  }
 });
 
 test("a publish notice that joins its two pieces without a space still reads in Vietnamese", () => {

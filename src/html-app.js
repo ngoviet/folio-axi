@@ -20,6 +20,32 @@ export function htmlAppApiUrl(env = process.env) {
   return String(env.FOLIO_AXI_HTML_APP_API_URL || DEFAULT_API_URL).replace(/\/+$/, "");
 }
 
+/**
+ * Folio: who a publish goes to. Copy calls ht-ml.app a third party; that is false of a backend the
+ * owner configured, so every surface asks here. An unusable address is still the owner's choice.
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {{ selfHosted: boolean, address: string }}
+ */
+export function shareBackend(env = process.env) {
+  const apiUrl = htmlAppApiUrl(env);
+  if (apiUrl === DEFAULT_API_URL) return { selfHosted: false, address: "ht-ml.app" };
+  // The dialog shows this, so a login typed into an unusable address is cut off.
+  return { selfHosted: true, address: httpUrl(apiUrl)?.host || apiUrl.replace(/^.*@/s, "") };
+}
+
+function httpUrl(value) {
+  try {
+    const url = new URL(value);
+    return /^https?:$/.test(url.protocol) ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+function backendLabel(apiUrl) {
+  return apiUrl === DEFAULT_API_URL ? "ht-ml.app" : "share server";
+}
+
 export function createHtmlAppPayload(html, options = {}) {
   const body = { html_content: String(html ?? "") };
   const password = optionalString(options.password);
@@ -136,7 +162,8 @@ export async function publishToHtmlApp(html, options = {}) {
   const siteId = echoedSiteId(data.site_id, "");
   if (!url || !updateKey) {
     const missing = [!url && "a url", !updateKey && "an update_key"].filter(Boolean).join(" or ");
-    throw htmlAppIncompleteResponseError(`ht-ml.app published the page but its response did not include ${missing}`, {
+    const label = backendLabel(requestApiUrl(options, env));
+    throw htmlAppIncompleteResponseError(`${label} published the page but its response did not include ${missing}`, {
       url,
       siteId,
       updateKey,
@@ -192,7 +219,9 @@ export async function updateHtmlApp(siteId, html, options = {}) {
   const site = normalizeSiteId(siteId);
   const updateKey = optionalString(options.updateKey);
   if (!updateKey) {
-    throw new Error("ht-ml.app update failed: an update_key is required to change a published page");
+    throw new Error(
+      `${backendLabel(requestApiUrl(options, env))} update failed: an update_key is required to change a published page`,
+    );
   }
   const data = await requestHtmlApp({
     method: "PUT",
@@ -259,8 +288,25 @@ function htmlAppRequestError(message, details = {}) {
   return error;
 }
 
+function requestApiUrl(options, env) {
+  return (options.apiUrl ? String(options.apiUrl).replace(/\/+$/, "") : "") || htmlAppApiUrl(env);
+}
+
 async function requestHtmlApp({ method, path, body, bearer, options, env, action = "publish" }) {
-  const apiUrl = (options.apiUrl ? String(options.apiUrl).replace(/\/+$/, "") : "") || htmlAppApiUrl(env);
+  const apiUrl = requestApiUrl(options, env);
+  const label = backendLabel(apiUrl);
+  // fetch() quotes a header or a login it refuses, so the owner's secret would reach the terminal and
+  // the browser. Refuse those here. Nothing was sent, so this carries a rejection's status instead of
+  // reading as a lost response.
+  const url = httpUrl(apiUrl);
+  const problem = !url
+    ? "its address must start with http:// or https://"
+    : url.username || url.password
+      ? "its address must not contain a user name or password"
+      : bearer && !/^[\x20-\x7e]+$/.test(bearer)
+        ? `the ${action === "publish" ? "token" : "update_key"} has characters an HTTP header cannot carry`
+        : "";
+  if (problem) throw htmlAppRequestError(`${label} ${action} failed: ${problem}`, { status: 400 });
   const fetchImpl = options.fetch || fetch;
 
   const headers = { "content-type": "application/json", "user-agent": "folio-axi" };
@@ -280,9 +326,9 @@ async function requestHtmlApp({ method, path, body, bearer, options, env, action
     text = await response.text();
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {
-      throw htmlAppRequestError(`ht-ml.app ${action} timed out`, { cause: error });
+      throw htmlAppRequestError(`${label} ${action} timed out`, { cause: error });
     }
-    throw htmlAppRequestError(`ht-ml.app ${action} failed: ${error instanceof Error ? error.message : String(error)}`, {
+    throw htmlAppRequestError(`${label} ${action} failed: ${error instanceof Error ? error.message : String(error)}`, {
       cause: error,
     });
   } finally {
@@ -291,20 +337,21 @@ async function requestHtmlApp({ method, path, body, bearer, options, env, action
 
   const data = text ? parseJson(text) : {};
   if (!response.ok) {
-    throw htmlAppRequestError(`ht-ml.app ${action} failed: ${describeError(response.status, data, text)}`, {
-      status: response.status,
-    });
+    // Some backends and proxies repeat the request's headers in their error.
+    const detail = describeError(response.status, data, text, bearer);
+    throw htmlAppRequestError(`${label} ${action} failed: ${detail}`, { status: response.status });
   }
   return data;
 }
 
-function describeError(status, data, text) {
-  const detail = optionalString(data.detail || data.error || data.message);
+function describeError(status, data, text, secret = "") {
+  const hideSecret = (value) => (secret ? value.replaceAll(secret, "[hidden]") : value);
+  const detail = hideSecret(optionalString(data.detail || data.error || data.message));
   if (detail) return detail;
-  if (status === 422) return "the HTML failed ht-ml.app's content safety scan";
+  if (status === 422) return "the HTML failed the host's content safety scan";
   if (status === 401) return "unauthorized (invalid update_key, or the site is password protected)";
   if (status === 403) return "forbidden";
-  return text ? text.slice(0, 200) : `HTTP ${status}`;
+  return text ? hideSecret(text).slice(0, 200) : `HTTP ${status}`;
 }
 
 function optionalString(value) {

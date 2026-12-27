@@ -33,6 +33,7 @@ import {
   normalizeSiteId,
   publishedDespiteError,
   publishToHtmlApp,
+  shareBackend,
   updateHtmlApp,
 } from "./html-app.js";
 import {
@@ -60,6 +61,7 @@ import {
   stateFile,
   stateIds,
   withConfiguredHost,
+  withConfiguredShareBackend,
 } from "./paths.js";
 import { findPlaybook, listPlaybooks, playbookIds, PLAYBOOK_ROUTER_HELP } from "./playbooks.js";
 import { analyzeSelfPaint, SELF_PAINT_WARNING } from "./self-paint.js";
@@ -392,7 +394,7 @@ export function createHomeOutput({
       'Mermaid is the whiteboard opt-in, not the diagram default: only when the user asks for an editable whiteboard, author that diagram as Mermaid in a `.mermaid` container. Rendered Mermaid diagrams there become embedded, editable Excalidraw whiteboards in the browser (click a diagram to unlock editing; a Fullscreen action opens it over the whole viewport) - flowchart, sequence, class, ER, and state diagrams convert to editable shapes; other types embed as an image to draw on. Scenes autosave locally; an unmodified autosave silently re-converts when a reload changes the Mermaid source. If the reviewer edited the scene, they choose to re-convert and discard saved edits or keep editing the saved scene. Standalone and exported copies still render plain Mermaid. Queue feedback adds a prompt to the Conversation panel; when the user sends it, poll returns a tag "whiteboard" prompt carrying a bounded edit summary plus local scenePath (.excalidraw JSON) and previewPath (PNG) files - read the summary first, open the files only when needed, then apply the edits by updating the Mermaid source in the artifact (never try to write the scene back)',
       "Run `folio-axi end <html-file>` to end a session as the agent - ending it this way still allows a plain reopen later. When the user ends it from the browser instead, a later `folio-axi <html-file>` refuses to reopen it without `--reopen`",
       "Run `folio-axi export <html-file> [--out <path>]` to write a portable copy of the artifact - one HTML file with its LOCAL assets inlined - so it opens with no Folio server and no sibling files. Remote CDN/font references are left as links, so it needs network to render those. Users can also export from the browser chrome's overflow menu",
-      "Run `folio-axi share <html-file> [--private | --password <pw>]` to publish the artifact on ht-ml.app (https://ht-ml.app), a third-party hosting service not part of Folio, and get back a visitable URL. Shares are PUBLIC by default, so anyone with the link can open them. Pass --private to publish a PRIVATE page behind a password Folio generates and returns - hand the user that password with the URL and say it is a shared secret anyone they give it to can use; --password <pw> uses one you were already given instead. Local assets are inlined; remote refs load over the network. It also returns a secret update_key that can republish or lock the same URL later - run `folio-axi share --help` before using it. Users can also publish from the browser chrome's overflow menu",
+      "Run `folio-axi share <html-file> [--private | --password <pw>]` to publish the artifact on ht-ml.app (https://ht-ml.app), a third-party hosting service not part of Folio, and get back a visitable URL. When the owner configured their own share server it goes there instead, and the output says so. Shares are PUBLIC by default, so anyone with the link can open them. Pass --private to publish a PRIVATE page behind a password Folio generates and returns - hand the user that password with the URL and say it is a shared secret anyone they give it to can use; --password <pw> uses one you were already given instead. Local assets are inlined; remote refs load over the network. It also returns a secret update_key that can republish or lock the same URL later - run `folio-axi share --help` before using it. Users can also publish from the browser chrome's overflow menu",
       "A request under a hostname Folio does not answer to (a reverse-proxy name, a LAN IP) gets 403 `forbidden host`. Set `FOLIO_AXI_ALLOWED_HOSTS` in the environment that starts the server, running `folio-axi stop` first if one is already up. See README's Allowed hosts section for the rules",
       "Run `folio-axi stop` to shut down the background server (it also self-stops when idle or after the last session ends with nothing connected)",
       `Run \`folio-axi playbook <playbook_id>\` for focused artifact guidance. ${PLAYBOOK_ROUTER_HELP}`,
@@ -1037,10 +1039,12 @@ function assetWarningSummaries(warnings) {
 // `/v1/sites/{site_id}` authorized by that update_key and mint no new one; unpublish reads no file
 // at all and sends a placeholder page. Server-independent.
 export async function shareCommand(args) {
-  const request = resolveShareRequest(args);
+  const env = withConfiguredShareBackend(process.env, stateDir());
+  const { selfHosted } = shareBackend(env);
+  const request = { ...resolveShareRequest(args), env, selfHosted };
   if (request.mode === "unpublish") {
     const site = await unpublishShareSite(request);
-    return createShareUnpublishOutput({ site, siteId: request.siteId });
+    return createShareUnpublishOutput({ site, siteId: request.siteId, selfHosted });
   }
 
   await assertHtmlFile(request.file);
@@ -1063,6 +1067,7 @@ export async function shareCommand(args) {
       password: request.generatedPassword ? request.password : undefined,
       passwordProtected: Boolean(request.password),
       selfPaintWarning,
+      selfHosted,
     });
   }
 
@@ -1074,7 +1079,16 @@ export async function shareCommand(args) {
     passwordProtected: Boolean(request.password),
     password: request.generatedPassword ? request.password : undefined,
     selfPaintWarning,
+    selfHosted,
   });
+}
+
+// Folio: how share output names the host. `noDelete` is ht-ml.app's own limitation, left out for a
+// server whose owner can delete the page's files.
+function shareHostNames(selfHosted) {
+  return selfHosted
+    ? { host: "your share server", Host: "Your share server", noDelete: "" }
+    : { host: "ht-ml.app", Host: "ht-ml.app", noDelete: " and has no delete endpoint" };
 }
 
 // Every surface that tells the user how to republish prints this one command, because a hint the
@@ -1109,19 +1123,20 @@ function incompletePublishError(request, message, received) {
   const visibility = request.password
     ? `behind the password this run sent`
     : `PUBLICLY, readable by anyone who has the link`;
+  const { host, Host, noDelete } = shareHostNames(request.selfHosted);
   const suggestions = [
-    `ht-ml.app accepted this publish - the page IS live, hosted ${visibility} - but its response was malformed, so Folio could not read the whole result back. Do not report this as a failed publish.`,
+    `${Host} accepted this publish - the page IS live, hosted ${visibility} - but its response was malformed, so Folio could not read the whole result back. Do not report this as a failed publish.`,
     url
       ? `Its address is ${url} - give the user that URL.`
       : `The response carried no url, so Folio cannot name the page's address.`,
   ];
   if (updateKey) {
     suggestions.push(
-      `Its update_key is ${updateKey}${siteId ? ` and its site_id is ${siteId}` : ""} - keep it, because ht-ml.app issues one only once and it is the only credential for changing or unpublishing the page.`,
+      `Its update_key is ${updateKey}${siteId ? ` and its site_id is ${siteId}` : ""} - keep it, because ${host} issues one only once and it is the only credential for changing or unpublishing the page.`,
     );
   } else {
     suggestions.push(
-      `No update_key reached Folio, and ht-ml.app issues one only once and has no delete endpoint, so this page can never be republished or unpublished. There is no recovery for it.`,
+      `No update_key reached Folio, and ${host} issues one only once${noDelete}, so this page can never be republished or unpublished. There is no recovery for it.`,
     );
   }
   suggestions.push(`Re-running this command publishes a SECOND page at a new URL; it does not replace the first.`);
@@ -1139,19 +1154,20 @@ function incompletePublishError(request, message, received) {
 // there is none: re-running mints a second page rather than replacing the first.
 async function createShareSite(request, html) {
   try {
-    return await publishToHtmlApp(html, { password: request.password, token: request.token });
+    return await publishToHtmlApp(html, { password: request.password, token: request.token, env: request.env });
   } catch (error) {
     if (hostRejectedShareWrite(error)) throw error;
     const message = error instanceof Error ? error.message : String(error);
     const landed = publishedDespiteError(error);
     if (landed) throw incompletePublishError(request, message, landed);
+    const { host, Host, noDelete } = shareHostNames(request.selfHosted);
     const hosting = request.password
-      ? `the artifact is now hosted on ht-ml.app behind the password this run sent`
-      : `the artifact is now hosted PUBLICLY on ht-ml.app, readable by anyone who has the link`;
+      ? `the artifact is now hosted on ${host} behind the password this run sent`
+      : `the artifact is now hosted PUBLICLY on ${host}, readable by anyone who has the link`;
     const suggestions = [
-      `ht-ml.app may or may not have published this page, so treat the outcome as unknown.`,
+      `${Host} may or may not have published this page, so treat the outcome as unknown.`,
       `If it landed, ${hosting}, and the response carrying its url, site_id, and update_key was lost.`,
-      `An update_key is issued once and ht-ml.app has no delete endpoint, so such a page can never be republished or unpublished - there is no recovery for it. Tell the user rather than implying the publish simply failed.`,
+      `An update_key is issued once${noDelete ? ` and ${host} has no delete endpoint` : ""}, so such a page can never be republished or unpublished - there is no recovery for it. Tell the user rather than implying the publish simply failed.`,
       `Re-running this command publishes a SECOND page at a new URL; it does not replace or reclaim the first.`,
     ];
     if (request.generatedPassword && request.password) {
@@ -1173,6 +1189,7 @@ async function updateShareSite(request, html) {
     return await updateHtmlApp(request.siteId, html, {
       updateKey: request.updateKey,
       password: request.password,
+      env: request.env,
     });
   } catch (error) {
     if (hostRejectedShareWrite(error)) throw error;
@@ -1181,7 +1198,7 @@ async function updateShareSite(request, html) {
     const retry = generated ? republishPrivateCommand(request.siteId) : republishCommand(request.siteId);
     const samePassword = !generated && request.password ? `, passing the same --password value you supplied` : "";
     const suggestions = [
-      `ht-ml.app may or may not have applied this republish, so treat the outcome as unknown: the hosted page may already show the new content.`,
+      `${shareHostNames(request.selfHosted).Host} may or may not have applied this republish, so treat the outcome as unknown: the hosted page may already show the new content.`,
       `Re-running \`${retry}\`${samePassword} is safe and converges on the same result either way.`,
     ];
     if (generated) {
@@ -1204,12 +1221,13 @@ async function unpublishShareSite(request) {
     return await updateHtmlApp(request.siteId, createUnpublishedPageHtml(), {
       updateKey: request.updateKey,
       password: generateSharePassword(),
+      env: request.env,
     });
   } catch (error) {
     if (hostRejectedShareWrite(error)) throw error;
     const message = error instanceof Error ? error.message : String(error);
     throw new AxiError(message, "UNKNOWN", [
-      `ht-ml.app may or may not have applied this unpublish, so treat the outcome as unknown: the page may already be the locked placeholder.`,
+      `${shareHostNames(request.selfHosted).Host} may or may not have applied this unpublish, so treat the outcome as unknown: the page may already be the locked placeholder.`,
       `Re-running \`${unpublishCommand(request.siteId)}\` is safe and converges on the same result either way.`,
       `The update_key still works, so \`${republishPrivateCommand(request.siteId)}\` brings the page back behind a password you can see.`,
     ]);
@@ -1383,7 +1401,9 @@ export function createShareOutput({
   passwordProtected = false,
   password = undefined,
   selfPaintWarning = undefined,
+  selfHosted = false,
 }) {
+  const { host } = shareHostNames(selfHosted);
   const allWarnings = Array.isArray(warnings) ? warnings : [];
   const { unresolved, notices } = splitExportWarnings(allWarnings);
   const isPasswordProtected = Boolean(passwordProtected);
@@ -1412,10 +1432,11 @@ export function createShareOutput({
   if (unresolved.length) result.unresolved_local_assets = assetWarningSummaries(unresolved);
   if (notices.length) result.notices = assetWarningSummaries(notices);
   const noticeNote = notices.length ? " Export notices are available in notices." : "";
-  const hostNote =
-    "ht-ml.app (https://ht-ml.app), a third-party host not part of Folio, hosts the page, so it needs no Folio server.";
+  const hostNote = selfHosted
+    ? "The page is hosted on your share server, so it needs no Folio server, but the link works only while that server is up and reachable."
+    : "ht-ml.app (https://ht-ml.app), a third-party host not part of Folio, hosts the page, so it needs no Folio server.";
   const updateKeyNote = republishableSiteId
-    ? "The update_key is a secret shown only once; keep it to republish the page later with --site and --update-key (there is no recovery, and ht-ml.app has no delete). "
+    ? `The update_key is a secret shown only once; keep it to republish the page later with --site and --update-key (there is no recovery${selfHosted ? "" : ", and ht-ml.app has no delete"}). `
     : "The host did not return a site_id Folio can use, and --site is half the republish credential, so this page can NEVER be republished or unpublished even though its update_key is in hand. Tell the user that now rather than letting them discover it later. ";
   if (unresolved.length) {
     result.next_step =
@@ -1439,7 +1460,7 @@ export function createShareOutput({
   if (password) result.next_step = `${generatedPasswordNote(password)} ${result.next_step}`;
   if (selfPaintWarning) {
     result.self_paint_warning = selfPaintWarning;
-    result.next_step = `Fix the unpainted page surface flagged in self_paint_warning, then re-run the share command and share only its replacement URL - the hosted page renders over ht-ml.app's own surface. ${result.next_step}`;
+    result.next_step = `Fix the unpainted page surface flagged in self_paint_warning, then re-run the share command and share only its replacement URL - the hosted page renders over ${host}'s own surface. ${result.next_step}`;
   }
   return result;
 }
@@ -1455,7 +1476,9 @@ export function createShareUpdateOutput({
   password = undefined,
   passwordProtected = false,
   selfPaintWarning = undefined,
+  selfHosted = false,
 }) {
+  const { host } = shareHostNames(selfHosted);
   const allWarnings = Array.isArray(warnings) ? warnings : [];
   const { unresolved, notices } = splitExportWarnings(allWarnings);
   const visibility = passwordProtected ? "private" : "unchanged";
@@ -1480,9 +1503,12 @@ export function createShareUpdateOutput({
   const unresolvedNote = unresolved.length
     ? " Some LOCAL assets could not be inlined and were left as references (see unresolved_local_assets); inspect the hosted page."
     : "";
+  const gateNote = selfHosted
+    ? " If a cache or CDN sits in front of your share server and the page had been public, a copy may stay readable there until it expires."
+    : " That gate is NOT instant: if the page had been public, it was observed still answering uncredentialed requests from ht-ml.app's CDN cache for minutes afterwards, so do not tell the user it is gated right away; a page that was already private has no such cached copy and leaks nothing.";
   const visibilityNote =
     visibility === "private"
-      ? " It is PASSWORD-PROTECTED; viewers also need the password. That gate is NOT instant: if the page had been public, it was observed still answering uncredentialed requests from ht-ml.app's CDN cache for minutes afterwards, so do not tell the user it is gated right away; a page that was already private has no such cached copy and leaks nothing."
+      ? ` It is PASSWORD-PROTECTED; viewers also need the password.${gateNote}`
       : " This republish did not touch the page's password, so whatever it had when it was last published still applies. Folio stores nothing about a published page, so this output cannot tell you whether that is a password or none - and a page published without one stays readable by anyone who has the link.";
   result.next_step = url
     ? `Republished ${source} to the same URL: ${url} - viewers see the new version immediately and no new link is needed.${visibilityNote}${unresolvedNote}${noticeNote} ` +
@@ -1492,7 +1518,7 @@ export function createShareUpdateOutput({
   if (password) result.next_step = `${generatedPasswordNote(password)} ${result.next_step}`;
   if (selfPaintWarning) {
     result.self_paint_warning = selfPaintWarning;
-    result.next_step = `Fix the unpainted page surface flagged in self_paint_warning, then republish - the hosted page renders over ht-ml.app's own surface. ${result.next_step}`;
+    result.next_step = `Fix the unpainted page surface flagged in self_paint_warning, then republish - the hosted page renders over ${host}'s own surface. ${result.next_step}`;
   }
   return result;
 }
@@ -1502,12 +1528,17 @@ export function createShareUpdateOutput({
 // `siteId` is the locally validated id the request was addressed to, and it - never the host's
 // echo - is what the suggested republish command interpolates: that string is text an agent may
 // run, so a host answering with `abc123 --password evil` must not be able to append flags to it.
-export function createShareUnpublishOutput({ site, siteId = undefined }) {
+export function createShareUnpublishOutput({ site, siteId = undefined, selfHosted = false }) {
   const url = String(site.url ?? "").trim();
   const commandSiteId = siteId || site.site_id;
   const target = url
     ? `Replaced the page at ${url} with an "unpublished" placeholder`
     : `Replaced the page published as site_id ${site.site_id} with an "unpublished" placeholder (the host did not report a URL for it, so use the one from when it was published rather than guessing)`;
+  const lockNote = selfHosted
+    ? `If a cache or CDN sits in front of your share server, a copy of a page that was public may stay readable there until it expires. ` +
+      `The page is not deleted: the URL still resolves, to a password prompt. Tell the user that rather than saying it was deleted. `
+    : `The LOCK is what is not instant for a page that was public - its CDN copy was observed serving the new placeholder to uncredentialed requests for minutes afterwards - so the placeholder may be readable without the password until the edge cache turns over. Do not tell the user the URL is unreachable right away. ` +
+      `ht-ml.app has NO delete endpoint: the page is not deleted, the URL still resolves, and the host still holds whatever was published. Tell the user that rather than saying it was deleted. `;
   return {
     share: {
       url,
@@ -1518,10 +1549,9 @@ export function createShareUnpublishOutput({ site, siteId = undefined }) {
     },
     next_step:
       `${target} and locked it behind a fresh random password that was discarded. The replacement itself is immediate: the previous content is gone from that URL, not merely hidden. ` +
-      `The LOCK is what is not instant for a page that was public - its CDN copy was observed serving the new placeholder to uncredentialed requests for minutes afterwards - so the placeholder may be readable without the password until the edge cache turns over. Do not tell the user the URL is unreachable right away. ` +
-      `ht-ml.app has NO delete endpoint: the page is not deleted, the URL still resolves, and the host still holds whatever was published. Tell the user that rather than saying it was deleted. ` +
+      lockNote +
       `The update_key is still the only credential for this page - republish with \`${republishPrivateCommand(commandSiteId)}\` to bring it back, then give the user the new password it returns. ` +
-      `ht-ml.app cannot remove a page's password once it has one, so a republished page stays private.`,
+      `${selfHosted ? "Folio" : "ht-ml.app"} cannot remove a page's password once it has one, so a republished page stays private.`,
   };
 }
 
@@ -3070,7 +3100,7 @@ function createCommandHelp({ agent = "generic" } = {}) {
     update: `Usage: folio-axi update\n\nFolio is not published to npm, so it does not update itself. This prints the checkout to update: run \`git pull\` and then \`pnpm run build\` there, and \`folio-axi stop\` so the next open starts the new server. It never contacts the npm registry.\n`,
     end: `Usage: folio-axi end <html-file>\n\nEnd a Folio session as the agent. A session ended this way still reopens normally on the next \`folio-axi <html-file>\`, unlike a user ending it from the browser, which requires --reopen while the ended record exists. Eligible records are pruned at startup after FOLIO_AXI_ENDED_RETENTION_DAYS (default 7 days), after which a plain open starts a fresh session.\n`,
     export: `Usage: folio-axi export <html-file> [--out <path>]\n\nWrite a portable copy of an artifact: one HTML file with its LOCAL assets inlined (relative-path stylesheets, scripts, images, and fonts become inline <style>/<script> blocks and data URIs). Remote CDN/font references (https URLs) are left as links for the browser to load, so the file needs network to render those. Folio makes no outbound requests - it only reads local files, confined to the artifact's directory. Defaults to writing <name>.export.html next to the source; pass --out to choose a path. The Folio annotation SDK is never included in an export.\n`,
-    share: `Usage:\n  folio-axi share <html-file> [--private | --password <pw>] [--token <t>]\n  folio-axi share <html-file> --site <site_id> --update-key <key> [--private | --password <pw>]\n  folio-axi share --unpublish --site <site_id> --update-key <key>\n\nPublish the artifact on ht-ml.app (https://ht-ml.app), a third-party hosting service not part of Folio, and print a visitable URL. Shares are PUBLIC by default: anyone with the link can open the page, and it may be indexed or scraped. Pass --private to publish a PRIVATE page behind a generated password, returned once in the output - give it to the user with the URL and tell them it is a shared secret. Pass --password <pw> instead when the user chose the password; it is never echoed back. Builds the same local-inlined HTML as 'export' (local assets inlined; remote CDN/font URLs left as links and are not blocked by CSP on ht-ml.app, but still load over the viewer's network), then POSTs it to ht-ml.app's /v1 API. Creating a site needs no account or API key. The response includes the url plus a secret update_key (shown once) for changing the page later.\n\n--site <site_id> with --update-key <key> republishes an existing page in place: same URL, new HTML. On a republish the password is left alone unless you pass --private (rotate to a new generated one) or --password <pw> (set one). There is no way to make a private page public again: ht-ml.app accepts a request to clear a password and silently ignores it, so Folio does not offer one rather than reporting a page as public while it is still gated. Locking a page that was PUBLIC is also not instant at ht-ml.app's CDN: it was observed still answering uncredentialed requests for minutes after the password was set, so do not tell the user a newly gated page is unreachable right away (a page that was already private has no such cached copy).\n\n--unpublish takes the same credentials and no file. ht-ml.app has NO delete endpoint, so this replaces the page with a short placeholder and locks it behind a random password that is immediately discarded; the URL still resolves and the host still holds what was published. Say that to the user rather than calling it deleted. The update_key still works, so republishing with --private brings the page back behind a new password.\n\nA value flag given an empty or whitespace-only value is REFUSED rather than acted on: an unquoted shell variable that is unset makes \`--password $PW\` an empty password, which the host treats as none and would publish a PUBLIC page while you believed it was gated. Quote the value, or pass --private to have Folio generate one.\n\nSet FOLIO_AXI_HTML_APP_TOKEN (or pass --token) to attach an optional bearer token when CREATING a page; it is never required. A republish (--site/--update-key) or --unpublish rejects --token, because the update_key is what the Authorization header carries there. The annotation SDK is never included.\n`,
+    share: `Usage:\n  folio-axi share <html-file> [--private | --password <pw>] [--token <t>]\n  folio-axi share <html-file> --site <site_id> --update-key <key> [--private | --password <pw>]\n  folio-axi share --unpublish --site <site_id> --update-key <key>\n\nPublish the artifact on ht-ml.app (https://ht-ml.app), a third-party hosting service not part of Folio, and print a visitable URL. Shares are PUBLIC by default: anyone with the link can open the page, and it may be indexed or scraped. Pass --private to publish a PRIVATE page behind a generated password, returned once in the output - give it to the user with the URL and tell them it is a shared secret. Pass --password <pw> instead when the user chose the password; it is never echoed back. Builds the same local-inlined HTML as 'export' (local assets inlined; remote CDN/font URLs left as links and are not blocked by CSP on ht-ml.app, but still load over the viewer's network), then POSTs it to ht-ml.app's /v1 API. Creating a site needs no account or API key. The response includes the url plus a secret update_key (shown once) for changing the page later.\n\n--site <site_id> with --update-key <key> republishes an existing page in place: same URL, new HTML. On a republish the password is left alone unless you pass --private (rotate to a new generated one) or --password <pw> (set one). There is no way to make a private page public again: ht-ml.app accepts a request to clear a password and silently ignores it, so Folio does not offer one rather than reporting a page as public while it is still gated. Locking a page that was PUBLIC is also not instant at ht-ml.app's CDN: it was observed still answering uncredentialed requests for minutes after the password was set, so do not tell the user a newly gated page is unreachable right away (a page that was already private has no such cached copy).\n\n--unpublish takes the same credentials and no file. ht-ml.app has NO delete endpoint, so this replaces the page with a short placeholder and locks it behind a random password that is immediately discarded; the URL still resolves and the host still holds what was published. Say that to the user rather than calling it deleted. The update_key still works, so republishing with --private brings the page back behind a new password.\n\nA value flag given an empty or whitespace-only value is REFUSED rather than acted on: an unquoted shell variable that is unset makes \`--password $PW\` an empty password, which the host treats as none and would publish a PUBLIC page while you believed it was gated. Quote the value, or pass --private to have Folio generate one.\n\nSet FOLIO_AXI_HTML_APP_TOKEN (or pass --token) to attach an optional bearer token when CREATING a page; it is never required. A republish (--site/--update-key) or --unpublish rejects --token, because the update_key is what the Authorization header carries there. The annotation SDK is never included.\n\nTo publish to a share server you run yourself instead of ht-ml.app, put its address and token in config.json in the state directory as shareApiUrl and shareToken, or set FOLIO_AXI_HTML_APP_API_URL. Then nothing is sent to ht-ml.app and its limits above do not apply; the output names your share server. Setup: docs/self-hosting-share.md.\n`,
     stop: `Usage: folio-axi stop [--port <port>]\n\nShut down the background Folio server. Polls still waiting reconnect, and start it again after about 8 seconds if nothing else has. The server also stops itself when no browser or poll has been connected for a while (FOLIO_AXI_IDLE_TIMEOUT_MS, default 30m) and immediately when the last session ends with nothing connected.\n`,
     playbook: `Usage: folio-axi playbook [playbook_id]\n\nList focused artifact guidance playbooks, or show one playbook by ID. Known IDs: diagram, table, comparison, plan, code, input, explanation, slides.\n\n${PLAYBOOK_ROUTER_HELP}\n\nExamples:\n  folio-axi playbook\n  folio-axi playbook diagram\n  folio-axi playbook input\n`,
     libraries: `Usage: folio-axi libraries [--search <text>] [--library <id>]\n\nList the Excalidraw libraries (.excalidrawlib files) the user copied into ~/.folio-axi/excalidraw-libraries, or FOLIO_AXI_STATE_DIR/excalidraw-libraries when set. Their items appear in every whiteboard's library panel. --search lists item refs whose ref contains every search word; --library lists one library's item refs. Folio only reads this directory and never downloads libraries.\n\nExamples:\n  folio-axi libraries\n  folio-axi libraries --search lambda\n  folio-axi libraries --library aws-architecture-icons\n`,

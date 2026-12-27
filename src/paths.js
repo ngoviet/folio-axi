@@ -100,6 +100,26 @@ export function withConfiguredServerSettings(env, dir) {
   return filled;
 }
 
+// Folio: the owner's own share server, for `share` and the Publish dialog, under the same file for
+// the same reason. The file's token belongs to the file's address: it is never added to a backend
+// the environment names, and a token with no address is ignored, because it would go to ht-ml.app.
+/**
+ * @param {NodeJS.ProcessEnv} env
+ * @param {string} dir
+ * @returns {NodeJS.ProcessEnv}
+ */
+export function withConfiguredShareBackend(env, dir) {
+  if (env.FOLIO_AXI_HTML_APP_API_URL?.trim() || !dir) return env;
+  const config = readConfigFile(dir);
+  const apiUrl = typeof config?.shareApiUrl === "string" ? config.shareApiUrl.trim() : "";
+  if (!apiUrl) return env;
+  const token = typeof config.shareToken === "string" ? config.shareToken.trim() : "";
+  /** @type {NodeJS.ProcessEnv} */
+  const filled = { ...env, FOLIO_AXI_HTML_APP_API_URL: apiUrl };
+  if (token && !env.FOLIO_AXI_HTML_APP_TOKEN?.trim()) filled.FOLIO_AXI_HTML_APP_TOKEN = token;
+  return filled;
+}
+
 /**
  * Concrete listen addresses. Never includes 0.0.0.0 / ::.
  * The first entry is the primary (requested) host. Loopback is always included: it is the one

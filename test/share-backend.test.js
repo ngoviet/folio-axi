@@ -1,0 +1,377 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { createShareOutput, createShareUnpublishOutput, createShareUpdateOutput, shareCommand } from "../src/cli.js";
+import { hostRejectedShareWrite, publishToHtmlApp, shareBackend } from "../src/html-app.js";
+import { withConfiguredShareBackend } from "../src/paths.js";
+import { createChromeHtml, serve } from "../src/server.js";
+
+const URL_VAR = "FOLIO_AXI_HTML_APP_API_URL";
+const TOKEN_VAR = "FOLIO_AXI_HTML_APP_TOKEN";
+const TOKEN = "k".repeat(40);
+// Anything that names ht-ml.app or calls the host a third party is false on the owner's own server.
+const THIRD_PARTY = /ht-ml\.app|third-party/i;
+
+async function withStateDir(run) {
+  const dir = await mkdtemp(path.join(tmpdir(), "folio-share-backend-"));
+  const saved = new Map([URL_VAR, TOKEN_VAR, "FOLIO_AXI_STATE_DIR"].map((name) => [name, process.env[name]]));
+  for (const name of saved.keys()) delete process.env[name];
+  process.env.FOLIO_AXI_STATE_DIR = dir;
+  try {
+    await run(dir, (config) => writeFile(path.join(dir, "config.json"), JSON.stringify(config)));
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+// A backend that keeps the contract in docs/self-hosting-share.md, and remembers what reached it.
+async function withOwnShareServer(run, { rejectWith = undefined } = {}) {
+  const sites = new Map();
+  const authorizations = [];
+  const server = http.createServer(async (req, res) => {
+    let text = "";
+    for await (const chunk of req.setEncoding("utf8")) text += chunk;
+    const authorization = String(req.headers.authorization || "");
+    authorizations.push(`${req.method} ${authorization}`);
+    const answer = (status, body) => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    if (rejectWith) return answer(rejectWith.status, { detail: `${rejectWith.detail} ${authorization}` });
+    const { html_content: html, password } = JSON.parse(text);
+    if (req.method === "POST" && req.url === "/v1/sites") {
+      if (authorization !== `Bearer ${TOKEN}`) return answer(401, { detail: "invalid token" });
+      const id = `page${sites.size + 1}`;
+      const site = { html, password, updateKey: `uk-${id}` };
+      sites.set(id, site);
+      const url = `https://share.example.com/${id}`;
+      return answer(201, { url, site_id: id, update_key: site.updateKey, status: "published" });
+    }
+    const id = String(req.url).replace("/v1/sites/", "");
+    const site = sites.get(id);
+    if (req.method !== "PUT" || !site) return answer(404, { detail: "not found" });
+    if (authorization !== `Bearer ${site.updateKey}`) return answer(401, { detail: "invalid update_key" });
+    site.html = html;
+    if (password) site.password = password;
+    return answer(200, { url: `https://share.example.com/${id}`, site_id: id, status: "published" });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(undefined)));
+  const { port } = /** @type {import("node:net").AddressInfo} */ (server.address());
+  try {
+    await run({ apiUrl: `http://127.0.0.1:${port}`, sites, authorizations });
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(() => resolve(undefined)));
+  }
+}
+
+// Everything this process prints while `run` works, still passed through to the test reporter.
+async function capturedOutput(run) {
+  let printed = "";
+  const streams = [process.stdout, process.stderr];
+  const writes = streams.map((stream) => stream.write);
+  streams.forEach((stream, index) => {
+    stream.write = /** @type {any} */ (
+      (chunk, ...rest) => {
+        printed += String(chunk);
+        return /** @type {any} */ (writes[index]).call(stream, chunk, ...rest);
+      }
+    );
+  });
+  try {
+    await run();
+  } finally {
+    streams.forEach((stream, index) => (stream.write = writes[index]));
+  }
+  return printed;
+}
+
+function errorText(error) {
+  const { message, suggestions = [] } = /** @type {Error & { suggestions?: string[] }} */ (error);
+  return [message, ...suggestions].join("\n");
+}
+
+test("config.json names the share server for every process, and its token only goes there", async () => {
+  await withStateDir(async (dir, writeConfig) => {
+    const bare = { FOLIO_AXI_PORT: "4388" };
+    assert.equal(withConfiguredShareBackend(bare, dir), bare, "no file");
+    assert.equal(withConfiguredShareBackend(bare, ""), bare, "no directory to look in");
+
+    await writeConfig({ shareApiUrl: " https://nas.example.com:9443 ", shareToken: TOKEN });
+    assert.deepEqual(withConfiguredShareBackend(bare, dir), {
+      FOLIO_AXI_PORT: "4388",
+      [URL_VAR]: "https://nas.example.com:9443",
+      [TOKEN_VAR]: TOKEN,
+    });
+    assert.deepEqual(bare, { FOLIO_AXI_PORT: "4388" }, "the caller's environment is not modified");
+
+    // A backend named in the environment is another host: the file's token must not be sent to it.
+    const elsewhere = { [URL_VAR]: "https://elsewhere.example" };
+    assert.equal(withConfiguredShareBackend(elsewhere, dir), elsewhere);
+    // A token alone in the environment still wins over the file's.
+    assert.equal(withConfiguredShareBackend({ [TOKEN_VAR]: "mine" }, dir)[TOKEN_VAR], "mine");
+
+    // A token with no address would go to ht-ml.app.
+    await writeConfig({ shareToken: TOKEN });
+    assert.equal(withConfiguredShareBackend(bare, dir), bare);
+    for (const shareApiUrl of ["", "  ", 5, null, ["https://x.example"]]) {
+      await writeConfig({ shareApiUrl, shareToken: TOKEN });
+      assert.equal(withConfiguredShareBackend(bare, dir), bare, JSON.stringify(shareApiUrl));
+    }
+  });
+});
+
+test("shareBackend tells the owner's server from ht-ml.app", () => {
+  assert.deepEqual(shareBackend({}), { selfHosted: false, address: "ht-ml.app" });
+  assert.deepEqual(shareBackend({ [URL_VAR]: "https://api.ht-ml.app/" }), { selfHosted: false, address: "ht-ml.app" });
+  assert.deepEqual(shareBackend({ [URL_VAR]: "https://nas.example.com:9443/" }), {
+    selfHosted: true,
+    address: "nas.example.com:9443",
+  });
+  assert.deepEqual(shareBackend({ [URL_VAR]: "nas.example.com" }), { selfHosted: true, address: "nas.example.com" });
+});
+
+test("a mistyped share address fails closed instead of falling back to ht-ml.app", async () => {
+  for (const address of ["nas.example.com:9443", "nas", "ftp://nas.example.com", "file:///etc/passwd"]) {
+    let called = false;
+    const fetchNothing = /** @type {any} */ (
+      async () => {
+        called = true;
+      }
+    );
+    await assert.rejects(
+      publishToHtmlApp("<h1>x</h1>", { env: { [URL_VAR]: address }, fetch: fetchNothing }),
+      (/** @type {Error} */ error) => {
+        assert.match(error.message, /http/);
+        assert.ok(hostRejectedShareWrite(error), "nothing was sent, so nothing may be live");
+        return true;
+      },
+    );
+    assert.equal(called, false, address);
+  }
+});
+
+test("`folio-axi share` publishes, republishes and unpublishes on the owner's server", async () => {
+  await withStateDir(async (dir, writeConfig) => {
+    const artifact = path.join(dir, "report.html");
+    // Over the 6 MB that ht-ml.app accepts.
+    const image = `data:image/png;base64,${"A".repeat(7 * 1024 * 1024)}`;
+    await writeFile(
+      artifact,
+      `<!doctype html><style>body{background:#fff}</style><h1>Báo cáo</h1><img src="${image}">`,
+    );
+
+    await withOwnShareServer(async ({ apiUrl, sites, authorizations }) => {
+      await writeConfig({ shareApiUrl: apiUrl, shareToken: TOKEN });
+
+      const created = /** @type {any} */ (await shareCommand([artifact]));
+      const { url, site_id: siteId, update_key: updateKey } = created.share;
+      assert.equal(url, `https://share.example.com/${siteId}`);
+      assert.doesNotMatch(JSON.stringify(created), THIRD_PARTY);
+      const site = sites.get(siteId);
+      assert.match(site.html, /Báo cáo/);
+      assert.ok(site.html.length > 7 * 1024 * 1024);
+      assert.equal(site.password, undefined);
+
+      const credentials = ["--site", siteId, "--update-key", updateKey];
+      await writeFile(artifact, "<!doctype html><style>body{background:#fff}</style><h1>Bản hai</h1>");
+      const locked = await shareCommand([artifact, ...credentials, "--private"]);
+      assert.doesNotMatch(JSON.stringify(locked), THIRD_PARTY);
+      assert.match(site.html, /Bản hai/);
+      assert.ok(site.password, "--private sets a password on the owner's server");
+
+      const unpublished = await shareCommand(["--unpublish", ...credentials]);
+      assert.doesNotMatch(JSON.stringify(unpublished), THIRD_PARTY);
+      assert.doesNotMatch(site.html, /Báo cáo|Bản hai/);
+
+      // The token creates pages; changing one is authorized by its update_key alone.
+      assert.deepEqual(authorizations, [`POST Bearer ${TOKEN}`, `PUT Bearer ${updateKey}`, `PUT Bearer ${updateKey}`]);
+      assert.equal(JSON.stringify([created, locked, unpublished]).includes(TOKEN), false);
+    });
+  });
+});
+
+test("the owner's server rejecting a publish is reported in its own name", async () => {
+  await withStateDir(async (dir, writeConfig) => {
+    const artifact = path.join(dir, "report.html");
+    await writeFile(artifact, "<!doctype html><h1>x</h1>");
+    await withOwnShareServer(async ({ apiUrl }) => {
+      await writeConfig({ shareApiUrl: apiUrl, shareToken: "not-the-token" });
+      await assert.rejects(shareCommand([artifact]), (/** @type {Error} */ error) => {
+        assert.match(error.message, /share server publish failed: .*token/);
+        assert.doesNotMatch(error.message, THIRD_PARTY);
+        return true;
+      });
+    });
+    // The server is down: the outcome is unknown and the advice must still be about this server.
+    await assert.rejects(shareCommand([artifact]), (error) => {
+      const { message, suggestions } = /** @type {Error & { suggestions: string[] }} */ (error);
+      assert.ok(suggestions.length > 0);
+      assert.doesNotMatch([message, ...suggestions].join("\n"), THIRD_PARTY);
+      return true;
+    });
+  });
+});
+
+test("the Publish dialog sends the page to the owner's server and says so", async () => {
+  await withStateDir(async (dir, writeConfig) => {
+    const artifact = path.join(dir, "report.html");
+    await writeFile(artifact, "<!doctype html><h1>Từ trình duyệt</h1>");
+    await withOwnShareServer(async ({ apiUrl, sites }) => {
+      const folio = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+      try {
+        const base = `http://127.0.0.1:${folio.port}`;
+        const post = (route, body) =>
+          fetch(`${base}${route}`, {
+            method: "POST",
+            headers: { "content-type": "application/json", origin: base },
+            body: JSON.stringify(body),
+          });
+        const session = await (await post("/api/sessions", { file: artifact })).json();
+        const dialog = async () => {
+          const html = await (await fetch(`${base}/session/${session.key}`)).text();
+          return html.slice(html.indexOf('id="shareDialog"'), html.indexOf('id="layoutGateOverlay"'));
+        };
+        assert.match(await dialog(), /ht-ml\.app is a separate, third-party hosting service/);
+
+        // Read per request: setting the server up needs no Folio restart.
+        await writeConfig({ shareApiUrl: apiUrl, shareToken: TOKEN });
+        const own = await dialog();
+        assert.match(own, /your share server/);
+        assert.ok(own.includes(new URL(apiUrl).host));
+        assert.doesNotMatch(own.replace("Nothing is sent to ht-ml.app.", ""), THIRD_PARTY);
+        assert.equal(own.includes(TOKEN), false);
+
+        const shared = await post(`/api/${session.key}/share`, { generate_password: true });
+        const body = await shared.json();
+        assert.equal(shared.status, 200, JSON.stringify(body));
+        assert.equal(JSON.stringify(body).includes(TOKEN), false);
+        assert.deepEqual([...sites.keys()], [body.site_id]);
+        assert.match(sites.get(body.site_id).html, /Từ trình duyệt/);
+        assert.equal(sites.get(body.site_id).password, body.password);
+      } finally {
+        await folio.close();
+      }
+    });
+  });
+});
+
+test("an address from config.json cannot inject markup into the dialog", () => {
+  const html = createChromeHtml(
+    { key: "k", file: "/tmp/review.html", status: "active" },
+    { shareBackend: { selfHosted: true, address: "<img src=x onerror=alert(1)>" } },
+  );
+  assert.doesNotMatch(html, /<img src=x/);
+});
+
+test("output for the owner's server keeps the caveats that are still true", () => {
+  const site = { url: "https://share.example.com/x", site_id: "x", update_key: "uk", status: "published" };
+  const base = { source: "/tmp/r.html", site, warnings: [], selfHosted: true };
+
+  const created = createShareOutput({ ...base, selfPaintWarning: "unpainted" });
+  assert.doesNotMatch(JSON.stringify(created), THIRD_PARTY);
+  assert.match(created.next_step, /PUBLIC page that anyone with the link can view/);
+  assert.match(created.next_step, /your share server/);
+  assert.match(created.next_step, /update_key is a secret shown only once/);
+
+  const locked = createShareUpdateOutput({ ...base, passwordProtected: true, selfPaintWarning: "unpainted" });
+  assert.doesNotMatch(JSON.stringify(locked), THIRD_PARTY);
+  // Folio cannot see what sits in front of someone's server, so the public -> private caveat stays.
+  assert.match(locked.next_step, /cache/i);
+
+  const unpublished = createShareUnpublishOutput({ site, selfHosted: true });
+  assert.doesNotMatch(JSON.stringify(unpublished), THIRD_PARTY);
+  assert.match(unpublished.next_step, /previous content is gone/);
+  assert.match(unpublished.next_step, /cache/i);
+  assert.match(unpublished.next_step, /--private/);
+});
+
+test("the share token stays out of CLI output, the server's output and state.json", async () => {
+  await withStateDir(async (dir, writeConfig) => {
+    const artifact = path.join(dir, "report.html");
+    await writeFile(artifact, "<!doctype html><h1>x</h1>");
+    const stateFile = path.join(dir, "state.json");
+    const seen = [];
+    const printed = await capturedOutput(async () => {
+      const folio = await serve({ port: 0, stateFile, version: "9.9.9-test" });
+      try {
+        const base = `http://127.0.0.1:${folio.port}`;
+        const post = async (route, body) => {
+          const response = await fetch(`${base}${route}`, {
+            method: "POST",
+            headers: { "content-type": "application/json", origin: base },
+            body: JSON.stringify(body),
+          });
+          return { status: response.status, text: await response.text() };
+        };
+        const { key } = JSON.parse((await post("/api/sessions", { file: artifact })).text);
+        const publishBothWays = async (expectedStatus) => {
+          const fromBrowser = await post(`/api/${key}/share`, {});
+          assert.equal(fromBrowser.status, expectedStatus, fromBrowser.text);
+          seen.push(fromBrowser.text);
+          seen.push(await shareCommand([artifact]).then(JSON.stringify, errorText));
+        };
+
+        await withOwnShareServer(async ({ apiUrl }) => {
+          await writeConfig({ shareApiUrl: apiUrl, shareToken: TOKEN });
+          await publishBothWays(200);
+        });
+        // The backend is down.
+        await publishBothWays(502);
+        // A backend or proxy that repeats the request's headers in its error.
+        for (const status of [401, 500]) {
+          await withOwnShareServer(
+            async ({ apiUrl }) => {
+              await writeConfig({ shareApiUrl: apiUrl, shareToken: TOKEN });
+              await publishBothWays(502);
+            },
+            { rejectWith: { status, detail: "denied:" } },
+          );
+        }
+      } finally {
+        await folio.close();
+      }
+    });
+    assert.equal(seen.length, 8);
+    for (const text of seen) assert.equal(text.includes(TOKEN), false, text);
+    assert.match(seen[4], /denied:/, "the backend's own reason is still shown");
+    assert.equal(printed.includes(TOKEN), false);
+    assert.equal((await readFile(stateFile, "utf8")).includes(TOKEN), false);
+  });
+});
+
+test("a token no header can carry is refused without being shown", async () => {
+  // fetch() quotes the whole header in its own error, so the token must never reach it.
+  for (const separator of ["\n", "\0", "ế"]) {
+    const token = `first-half${separator}second-half`;
+    await assert.rejects(
+      publishToHtmlApp("<h1>x</h1>", { env: { [URL_VAR]: "http://127.0.0.1:9", [TOKEN_VAR]: token } }),
+      (error) => {
+        assert.match(errorText(error), /share server publish failed: .*token/);
+        assert.doesNotMatch(errorText(error), /first-half|second-half/);
+        assert.ok(hostRejectedShareWrite(error), "nothing was sent, so nothing may be live");
+        return true;
+      },
+    );
+  }
+});
+
+test("a login written into the share address is refused and never shown", async () => {
+  for (const address of ["https://owner:hunter2@nas.example.com", "owner:hunter2@nas.example.com"]) {
+    const env = { [URL_VAR]: address };
+    assert.deepEqual(shareBackend(env), { selfHosted: true, address: "nas.example.com" });
+    await assert.rejects(publishToHtmlApp("<h1>x</h1>", { env }), (error) => {
+      assert.doesNotMatch(errorText(error), /hunter2/);
+      assert.ok(hostRejectedShareWrite(error), "nothing was sent, so nothing may be live");
+      return true;
+    });
+  }
+});
