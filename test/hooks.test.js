@@ -137,6 +137,18 @@ test("formatHookFeedback trims an oversized DOM snapshot and keeps the batch com
   assert.equal(prompts.complete, false, "prompts themselves are never trimmed");
 });
 
+test("a cut batch never ends in half an emoji", () => {
+  // The budget counts UTF-16 code units, so for one of two neighbouring lengths the cut falls inside a pair.
+  for (const pad of ["", "y"]) {
+    const response = { status: "feedback", prompts: [{ prompt: pad + "\u{1F327}".repeat(1000) }] };
+    const cut = formatHookFeedback("/a.html", response, 900);
+    assert.equal(cut.complete, false);
+    assert.ok(cut.text.length <= 900);
+    assert.equal(cut.text.isWellFormed(), true, `pad ${pad.length}`);
+    assert.match(cut.text, /\[cut\] Run/);
+  }
+});
+
 test("hook commands quote paths and retain the complete recovery line", () => {
   const file = `C:\\work\\${"long directory ".repeat(20)}my page.html`;
   const quoted = `"${file.replaceAll("\\", "\\\\")}"`;

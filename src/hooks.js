@@ -207,7 +207,8 @@ export function formatHookFeedback(file, response, budget = HOOK_FEEDBACK_LIMIT)
   if (text.length <= budget) return { text, complete: true };
   const recovery = `[cut] Run \`folio-axi poll ${quotedFile}\` to read the whole batch.`;
   if (recovery.length > budget) return { text: "[cut] Feedback remains queued.".slice(0, budget), complete: false };
-  const prefix = text.slice(0, Math.max(0, budget - recovery.length - 1));
+  // The cut counts UTF-16 code units: drop a trailing high surrogate, half of the emoji it fell inside.
+  const prefix = text.slice(0, Math.max(0, budget - recovery.length - 1)).replace(/[\ud800-\udbff]$/, "");
   return { text: prefix ? `${prefix}\n${recovery}` : recovery, complete: false };
 }
 
