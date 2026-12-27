@@ -161,3 +161,5 @@ before returning the HTML.
 - **Gate publish with a token.** An unauthenticated `/v1/sites` lets anyone host arbitrary HTML on your domain — a phishing and malware vector wearing your name.
 - **Isolate the viewer origin.** Published artifacts run their own JavaScript; serve them from a dedicated host with a restrictive CSP so a script in one artifact can't reach your app's cookies or session.
 - **Honor `password`.** When present, require it before serving the artifact.
+- **Limit guesses.** A password Folio generates is six digits. Slow down or block a viewer after a few
+  wrong ones, and give each page an address nobody can guess.

@@ -1180,7 +1180,7 @@ test("share dispatches create, republish, and unpublish to the right host reques
     assert.equal("password" in republish.body, false, "a plain republish must not touch the password");
 
     assert.equal(locked.method, "PUT");
-    assert.match(String(locked.body.password), /^[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/, "--private rotates");
+    assert.match(String(locked.body.password), PASSWORD_ONLY, "--private rotates");
 
     assert.equal(unpublish.method, "PUT");
     assert.equal(unpublish.url, "/v1/sites/abc123");
@@ -1189,7 +1189,8 @@ test("share dispatches create, republish, and unpublish to the right host reques
     // the very content the user asked to take down.
     assert.doesNotMatch(unpublish.body.html_content, new RegExp(marker));
     assert.match(unpublish.body.html_content, /has been unpublished/);
-    assert.ok(unpublish.body.password, "the placeholder must be locked behind a password");
+    // Nobody is given this password, so it is not one of the short ones people type.
+    assert.match(String(unpublish.body.password), /^[A-Za-z0-9_-]{43}$/, "the placeholder must stay locked");
   } finally {
     await htmlApp.close();
     if (previousApiUrl === undefined) delete process.env.FOLIO_AXI_HTML_APP_API_URL;
@@ -1214,7 +1215,8 @@ async function startFailingHtmlApp(status, detail) {
   };
 }
 
-const PASSWORD_SHAPE = /[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}/;
+const PASSWORD_ONLY = /^[1-9][0-9]{5}$/;
+const PASSWORD_SHAPE = /\b[1-9][0-9]{5}\b/;
 
 // A recovery hint is only recovery if the CLI accepts it. Pull the command Folio printed out of
 // the text it printed and run it back through the real argument parser, so a hint that drifts into
@@ -1772,7 +1774,7 @@ test("share help distinguishes public default from password-protected shares", (
   const homeShareHelp = home.help.find((item) => item.includes("folio-axi share <html-file>"));
 
   assert.match(help, /PUBLIC by default/);
-  assert.match(help, /Pass --private to publish a PRIVATE page behind a generated password/);
+  assert.match(help, /Pass --private to publish a PRIVATE page behind a generated six-digit password/);
   assert.match(help, /--password <pw> instead when the user chose the password/);
   assert.match(help, /shared secret/);
   assert.match(help, /not blocked by CSP on ht-ml\.app/);
@@ -2941,7 +2943,7 @@ test("resolveShareRequest --private mints a password instead of asking the agent
 
   assert.equal(request.mode, "create");
   assert.equal(request.generatedPassword, true);
-  assert.match(String(request.password), /^[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/);
+  assert.match(String(request.password), PASSWORD_ONLY);
 });
 
 test("resolveShareRequest keeps an explicit password verbatim and refuses to also generate one", () => {
@@ -3159,7 +3161,7 @@ test("createShareUnpublishOutput says the page still exists and how to bring it 
   assert.doesNotMatch(output.next_step, /--clear-password/);
   assert.match(output.next_step, /--private/);
   assert.equal(parseSuggestedShareCommand(output.next_step).mode, "update");
-  assert.doesNotMatch(JSON.stringify(output), /[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}/);
+  assert.doesNotMatch(JSON.stringify(output), PASSWORD_SHAPE);
 });
 
 test("createShareUnpublishOutput separates the immediate content swap from the lagging lock", () => {
