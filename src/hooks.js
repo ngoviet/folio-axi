@@ -199,7 +199,8 @@ export function formatHookFeedback(file, response, budget = HOOK_FEEDBACK_LIMIT)
     // JSON escaping makes the encoded snapshot longer than its characters, so shrink until it fits.
     let keep = budget - render("").length - SNAPSHOT_TRIMMED.length;
     do {
-      text = render(`${snapshot.slice(0, Math.max(0, keep))}${SNAPSHOT_TRIMMED}`);
+      const kept = snapshot.slice(0, Math.max(0, keep)).replace(/[\ud800-\udbff]$/, "");
+      text = render(`${kept}${SNAPSHOT_TRIMMED}`);
       keep -= text.length - budget + 16;
     } while (text.length > budget && keep > 0);
     if (text.length > budget) text = render(SNAPSHOT_TRIMMED);
@@ -207,7 +208,8 @@ export function formatHookFeedback(file, response, budget = HOOK_FEEDBACK_LIMIT)
   if (text.length <= budget) return { text, complete: true };
   const recovery = `[cut] Run \`folio-axi poll ${quotedFile}\` to read the whole batch.`;
   if (recovery.length > budget) return { text: "[cut] Feedback remains queued.".slice(0, budget), complete: false };
-  const prefix = text.slice(0, Math.max(0, budget - recovery.length - 1));
+  // The cut counts UTF-16 code units: drop a trailing high surrogate, half of the emoji it fell inside.
+  const prefix = text.slice(0, Math.max(0, budget - recovery.length - 1)).replace(/[\ud800-\udbff]$/, "");
   return { text: prefix ? `${prefix}\n${recovery}` : recovery, complete: false };
 }
 

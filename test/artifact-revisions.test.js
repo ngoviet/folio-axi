@@ -181,11 +181,24 @@ test("rejected entries count against the scan budget, so a huge registry cannot 
   );
 });
 
-test("the registry yields at most the number of rows the legend can distinguish", () => {
-  const limits = revisionLimits();
-  const entries = Array.from({ length: limits.entries + 4 }, (_, index) => ({ id: `r${index}` }));
+test("the legend keeps the newest distinct rounds and their marks in registry order", () => {
+  const entries = Array.from({ length: revisionLimits().entries + 1 }, (_, index) => ({ id: `r${index + 1}` }));
+  const { revisions, marks } = readArtifactRevisions(
+    doc({
+      registry: registryJson([...entries, { id: "r1" }, { id: "bad id" }]),
+      marked: entries.map(({ id }) => marked(id)),
+    }),
+  );
 
-  assert.equal(parseRevisionRegistry(doc({ registry: registryJson(entries) })).length, limits.entries);
+  const newest = entries.slice(1);
+  assert.deepEqual(
+    revisions.map(({ id, index, mark_count }) => [id, index, mark_count]),
+    newest.map(({ id }, index) => [id, index, 1]),
+  );
+  assert.deepEqual(
+    marks.map((mark) => mark.revision_id),
+    newest.map(({ id }) => id),
+  );
 });
 
 test("marks stop at the cap so one artifact cannot flood the legend", () => {
@@ -432,4 +445,22 @@ test("a block marked for a revision named __proto__ is still attributed to it", 
     [["__proto__", "revised copy"]],
   );
   assert.equal(revisions[0].mark_count, 1);
+});
+
+test("long revision text is never cut inside an emoji", () => {
+  const limits = revisionLimits();
+  const long = (max) => `${"x".repeat(max - 1)}\u{1F327} rain`;
+  const { revisions, marks } = readArtifactRevisions(
+    doc({
+      registry: registryJson([
+        { id: "r1", label: long(limits.label), summary: long(limits.summary), timestamp: long(limits.timestamp) },
+      ]),
+      marked: [marked("r1", { text: long(limits.excerpt) })],
+    }),
+  );
+
+  assert.equal(revisions[0].label, "x".repeat(limits.label - 1));
+  assert.equal(revisions[0].summary, "x".repeat(limits.summary - 1));
+  assert.equal(revisions[0].timestamp, "x".repeat(limits.timestamp - 1));
+  assert.equal(marks[0].excerpt, "x".repeat(limits.excerpt - 1));
 });

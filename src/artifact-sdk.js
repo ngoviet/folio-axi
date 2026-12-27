@@ -896,6 +896,14 @@ export function createArtifactSdk(
     }
   }
 
+  // Cut by UTF-16 code units, but never leave half of a surrogate pair at the end: a lone
+  // surrogate (half an emoji) makes the persisted session store invalid for strict JSON readers.
+  function clipText(text, max) {
+    const clipped = text.slice(0, max);
+    const last = clipped.charCodeAt(clipped.length - 1);
+    return last >= 0xd800 && last <= 0xdbff ? clipped.slice(0, -1) : clipped;
+  }
+
   // `table` is opt-in because resolving a cell's row and column walks the whole table, while
   // `snapshot()` calls this for every element in the document and reads only uid/tag/text.
   // `selector` is opt-out because generating one can query the whole document to prove it is
@@ -905,7 +913,7 @@ export function createArtifactSdk(
       uid: uid(el),
       selector: withSelector ? selector(el) : "",
       tag: (el.tagName || "").toLowerCase(),
-      text: (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 240),
+      text: clipText((el.innerText || el.textContent || "").trim().replace(/\s+/g, " "), 240),
     };
 
     // Semantic table coordinates are extra context, never a replacement identity: the highlight
@@ -1221,7 +1229,7 @@ export function createArtifactSdk(
       uid: "",
       selector: commonAncestorSelector,
       tag: "text",
-      text: text.slice(0, 240),
+      text: clipText(text, 240),
       target,
       element: ancestor,
       range: range.cloneRange(),
@@ -1346,7 +1354,7 @@ export function createArtifactSdk(
       if (!(el instanceof Element) || depth > 6 || isLavishUi(el)) return;
 
       const c = context(el, { withSelector: false });
-      const name = c.text ? ' "' + c.text.slice(0, 80).replace(/"/g, "'") + '"' : "";
+      const name = c.text ? ' "' + clipText(c.text, 80).replace(/"/g, "'") + '"' : "";
       lines.push("  ".repeat(depth) + "uid=" + c.uid + " " + c.tag + name);
       for (const child of el.children) walk(child, depth + 1);
     }
@@ -2303,14 +2311,14 @@ export function createArtifactSdk(
       // could point the annotation at different text, so only element cards come back.
       card:
         activeCardContext && activeCardContext.tag !== "text" && text.trim()
-          ? { selector: String(activeCardContext.selector || ""), text: text.slice(0, 4000) }
+          ? { selector: String(activeCardContext.selector || ""), text: clipText(text, 4000) }
           : null,
       fields: lavishQuestionControls().map((entry) => ({
         key: entry.key,
         index: entry.index,
         question: entry.question,
         type: entry.type,
-        value: String(entry.el.value === undefined || entry.el.value === null ? "" : entry.el.value).slice(0, 2000),
+        value: clipText(String(entry.el.value === undefined || entry.el.value === null ? "" : entry.el.value), 2000),
         checked: entry.type === "checkbox" || entry.type === "radio" ? Boolean(entry.el.checked) : null,
       })),
       ...(detailsReported ? { details: collectDetailsState() } : {}),

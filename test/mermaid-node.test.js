@@ -317,3 +317,8 @@ test("normalizeMermaidNodeTarget coerces missing/non-string fields to strings", 
     selector: "",
   });
 });
+
+test("readNodeLabel never cuts a long label inside an emoji", () => {
+  assert.equal(readNodeLabel(el("span", { text: `${"m".repeat(119)}\u{1F327} rain` })), "m".repeat(119));
+  assert.equal(readNodeLabel(el("span", { text: `${"m".repeat(118)}\u{1F327} rain` })), `${"m".repeat(118)}\u{1F327}`);
+});

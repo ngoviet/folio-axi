@@ -35,8 +35,9 @@ export function revisionPalette() {
   ];
 }
 
-// Deterministic by registry order, so a revision keeps its colour for as long
-// as the agent keeps writing the registry in the same order.
+// Deterministic by position among the listed revisions. Once older rounds
+// leave the window, the remaining rounds shift position and can change colour,
+// but the listed rows never share a swatch.
 export function revisionPresentationForIndex(index) {
   const palette = revisionPalette();
   const position = Number.isInteger(index) && index >= 0 ? index % palette.length : 0;
@@ -76,7 +77,8 @@ export function truncateRevisionText(value, max) {
   const text = String(value).trim();
   const limit = Number.isInteger(max) && max > 0 ? max : 0;
   if (!limit || text.length <= limit) return text;
-  return text.slice(0, limit);
+  // Never keep half of an emoji the cut fell inside.
+  return text.slice(0, limit).replace(/[\ud800-\udbff]$/, "");
 }
 
 // An id has to survive being written into a `data-lavish-revision` attribute and
@@ -141,14 +143,16 @@ export function parseRevisionRegistry(doc) {
   const seen = new Set();
   let examined = 0;
   for (const raw of parsed) {
-    if (examined >= limits.rawEntries || revisions.length >= limits.entries) break;
+    if (examined >= limits.rawEntries) break;
     examined += 1;
     const entry = normalizeRevisionEntry(raw, revisions.length);
     if (!entry || seen.has(entry.id)) continue;
     seen.add(entry.id);
     revisions.push(entry);
   }
-  return revisions;
+  // Rounds are appended oldest first. Cap after validation and deduplication
+  // so the newest distinct rounds fill the available swatches in order.
+  return revisions.slice(-limits.entries).map((entry, index) => ({ ...entry, index }));
 }
 
 // Generated HTML repeats ids more often than anyone would like, and `#id`

@@ -34,7 +34,9 @@ export function readNodeLabel(labelEl) {
     source = labelEl.cloneNode(true);
     for (const br of source.querySelectorAll("br")) br.replaceWith(document.createTextNode(" "));
   }
-  return (source.textContent || "").trim().replace(/\s+/g, " ").slice(0, 120);
+  const label = (source.textContent || "").trim().replace(/\s+/g, " ").slice(0, 120);
+  // Never keep half of an emoji the cut fell inside.
+  return label.replace(/[\ud800-\udbff]$/, "");
 }
 
 // Resolve the <g> element Mermaid renders for a graph node from an event target
