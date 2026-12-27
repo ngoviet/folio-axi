@@ -916,6 +916,9 @@ async function withLiveServer(fn, serverOptions = {}) {
     FOLIO_AXI_HOST: "127.0.0.1",
     FOLIO_AXI_NO_OPEN: "1",
     FOLIO_AXI_WAKE_HOOK: "",
+    // The hook looks at the Claude Code run it belongs to, not at whichever one runs these tests.
+    CLAUDE_CODE_SESSION_ATTENDED: "1",
+    CLAUDE_PID: "",
     FOLIO_SESSION_ID: "",
     CLAUDE_SESSION_ID: "",
     CLAUDE_CODE_SESSION_ID: "",

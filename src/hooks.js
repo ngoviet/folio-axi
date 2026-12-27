@@ -390,6 +390,7 @@ function wakePages(sessions, sessionId) {
  *   readSessions: () => Promise<any[]>,
  *   waitForFeedback: (sessionId: string, options: { startedAt: number, promptsOnly: boolean, timeoutMs: number }) => Promise<any>,
  *   take: (file: string, sessionId: string, options?: { stranded?: boolean }) => Promise<any>,
+ *   isOneShot?: () => Promise<boolean>,
  *   ensureServer?: () => Promise<unknown>,
  *   sleep?: (ms: number) => Promise<unknown>,
  *   lifetimeMs?: number,
@@ -404,6 +405,7 @@ export async function runWakeHook({
   readSessions,
   waitForFeedback,
   take,
+  isOneShot = async () => false,
   ensureServer = async () => {},
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   lifetimeMs = WAKE_HOOK_TIMEOUT_SECONDS * 1000,
@@ -416,6 +418,11 @@ export async function runWakeHook({
   // Most turns end with no page open: the hook leaves at once, before any server call.
   if (wakePages(await readSessions(), sessionId).length === 0) return none;
   const startedAt = Date.now();
+  // `claude -p "<prompt>"` waits for this hook instead of running it in the background (#77).
+  if (await isOneShot()) {
+    log("not waiting: a one-shot run, or one whose command line could not be read");
+    return none;
+  }
   const deadline = startedAt + lifetimeMs - WAKE_DEADLINE_MARGIN_MS;
   let failures = 0;
   let emptyTakes = 0;
