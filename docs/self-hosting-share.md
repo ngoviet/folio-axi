@@ -103,6 +103,10 @@ only credential, so treating a bad one as a no-op silently loses the update.
 placeholder page behind a fresh password, so a backend implementing this contract needs no delete
 route either.
 
+Explain a refused request in a JSON string named `detail`, `error` or `message`, or in a plain-text
+body. Folio shows that text to the user, with the request's token or `update_key` hidden if it is
+repeated there. For JSON without such a string, Folio reports only what the status means.
+
 Both requests time out after 30 seconds.
 
 ## Minimal reference (Cloudflare Worker)

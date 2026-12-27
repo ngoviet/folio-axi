@@ -356,20 +356,42 @@ async function requestHtmlApp({ method, path, body, bearer, options, env, action
   const data = text ? parseJson(text) : {};
   if (!response.ok) {
     // Some backends and proxies repeat the request's headers in their error.
-    const detail = describeError(response.status, data, text, bearer);
+    const detail = describeError({
+      status: response.status,
+      data,
+      text,
+      secret: bearer,
+      action,
+      selfHosted: apiUrl !== DEFAULT_API_URL,
+    });
     throw htmlAppRequestError(`${label} ${action} failed: ${detail}`, { status: response.status });
   }
   return data;
 }
 
-function describeError(status, data, text, secret = "") {
-  const hideSecret = (value) => (secret ? value.replaceAll(secret, "[hidden]") : value);
-  const detail = hideSecret(optionalString(data.detail || data.error || data.message));
+function describeError({ status, data, text, secret, action, selfHosted }) {
+  const messages = [data?.detail, data?.error, data?.message];
+  const message = messages.find((value) => (selfHosted ? typeof value === "string" && value.trim() : value));
+  const detail = hideSecret(optionalString(message), secret);
   if (detail) return detail;
-  if (status === 422) return "the HTML failed the host's content safety scan";
-  if (status === 401) return "unauthorized (invalid update_key, or the site is password protected)";
+  if (status === 422) return `the HTML failed ${selfHosted ? "the host" : "ht-ml.app"}'s content safety scan`;
+  if (status === 401) {
+    return selfHosted && action === "publish"
+      ? "unauthorized (the shareToken was rejected or is missing)"
+      : "unauthorized (invalid update_key, or the site is password protected)";
+  }
   if (status === 403) return "forbidden";
-  return text ? hideSecret(text).slice(0, 200) : `HTTP ${status}`;
+  return text && !selfHosted ? hideSecret(text, secret).slice(0, 200) : `HTTP ${status}`;
+}
+
+function hideSecret(value, secret) {
+  if (!secret) return value;
+  const spelled = Array.from(secret, (char) => {
+    const hex = char.charCodeAt(0).toString(16);
+    const anyCaseHex = hex.replace(/[a-f]/g, (digit) => `[${digit}${digit.toUpperCase()}]`);
+    return `(?:\\\\*\\x${hex}|\\\\+u00${anyCaseHex})`;
+  });
+  return value.replace(new RegExp(spelled.join(""), "g"), "[hidden]");
 }
 
 function optionalString(value) {

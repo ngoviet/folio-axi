@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { createShareOutput, createShareUnpublishOutput, createShareUpdateOutput, shareCommand } from "../src/cli.js";
-import { hostRejectedShareWrite, publishToHtmlApp, shareBackend } from "../src/html-app.js";
+import { hostRejectedShareWrite, publishToHtmlApp, shareBackend, updateHtmlApp } from "../src/html-app.js";
 import { withConfiguredShareBackend } from "../src/paths.js";
 import { createChromeHtml, serve } from "../src/server.js";
 
@@ -542,5 +542,95 @@ test("a login written into the share address is refused and never shown", async 
       assert.ok(hostRejectedShareWrite(error), "nothing was sent, so nothing may be live");
       return true;
     });
+  }
+});
+
+function answering(status, body) {
+  return /** @type {any} */ (async () => new Response(body, { status }));
+}
+
+async function failureText(run) {
+  try {
+    await run();
+  } catch (error) {
+    return errorText(error);
+  }
+  return assert.fail("the request must fail");
+}
+
+test("a secret the backend repeats is hidden however its JSON encoder escaped it", async () => {
+  const secret = 'ab/cd"ef+gh';
+  const spellings = [
+    'ab/cd"ef+gh',
+    String.raw`ab/cd\"ef+gh`,
+    String.raw`ab\/cd\"ef+gh`,
+    String.raw`ab/cd\u0022ef\u002Bgh`,
+    String.raw`ab\\/cd\\\"ef+gh`,
+  ];
+  for (const url of ["https://nas.example.com", "https://api.ht-ml.app"]) {
+    for (const spelling of spellings) {
+      const bodies = [
+        JSON.stringify({ detail: `denied: Bearer ${spelling}` }),
+        `denied: Bearer ${spelling}`,
+        `denied: ${"x".repeat(175)} Bearer ${spelling}`,
+        `{"headers":{"authorization":"Bearer ${spelling}"}}`,
+      ];
+      for (const body of bodies) {
+        const options = { env: { [URL_VAR]: url, [TOKEN_VAR]: secret }, fetch: answering(500, body) };
+        const texts = [
+          await failureText(() => publishToHtmlApp("<h1>x</h1>", options)),
+          await failureText(() => updateHtmlApp("page1", "<h1>x</h1>", { ...options, updateKey: secret })),
+        ];
+        for (const text of texts) {
+          assert.doesNotMatch(text, /ab\\*\/|cd\\|cd"|ef\+|ef\\|gh/, body);
+          if (body.includes("denied:")) assert.match(text, /denied: .*Bearer \[hidden\]/);
+        }
+      }
+    }
+  }
+});
+
+test("a JSON error without a message shows only its status on the owner's server", async () => {
+  for (const body of [
+    '{"trace":"internal"}',
+    '{"detail":{"trace":"internal"}}',
+    '["internal"]',
+    '"internal"',
+    "null",
+  ]) {
+    const env = { [URL_VAR]: "https://nas.example.com" };
+    const text = await failureText(() => publishToHtmlApp("<h1>x</h1>", { env, fetch: answering(500, body) }));
+    assert.equal(text, "share server publish failed: HTTP 500", body);
+  }
+  const usable = {
+    env: { [URL_VAR]: "https://nas.example.com" },
+    fetch: answering(500, '{"detail":[],"error":"full"}'),
+  };
+  assert.equal(await failureText(() => publishToHtmlApp("x", usable)), "share server publish failed: full");
+  const htmlApp = { env: {}, fetch: answering(500, '{"trace":"internal"}') };
+  assert.equal(
+    await failureText(() => publishToHtmlApp("x", htmlApp)),
+    'ht-ml.app publish failed: {"trace":"internal"}',
+  );
+});
+
+test("a refusal without a message is explained for the server and the action it came from", async () => {
+  const own = { [URL_VAR]: "https://nas.example.com" };
+  const updateKeyReason = "unauthorized (invalid update_key, or the site is password protected)";
+  for (const body of ["", "{}"]) {
+    const publish = (env, status) => failureText(() => publishToHtmlApp("x", { env, fetch: answering(status, body) }));
+    const update = (env) =>
+      failureText(() => updateHtmlApp("page1", "x", { env, updateKey: "uk", fetch: answering(401, body) }));
+
+    assert.equal(await publish({}, 422), "ht-ml.app publish failed: the HTML failed ht-ml.app's content safety scan");
+    assert.equal(
+      await publish(own, 422),
+      "share server publish failed: the HTML failed the host's content safety scan",
+    );
+
+    assert.match(await publish(own, 401), /^share server publish failed: unauthorized .*shareToken.*rejected.*missing/);
+    assert.equal(await publish({}, 401), `ht-ml.app publish failed: ${updateKeyReason}`);
+    assert.equal(await update(own), `share server update failed: ${updateKeyReason}`);
+    assert.equal(await update({}), `ht-ml.app update failed: ${updateKeyReason}`);
   }
 });
