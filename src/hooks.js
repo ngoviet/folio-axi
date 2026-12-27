@@ -9,7 +9,8 @@
 //                     for a background poll on an owned page nobody polls.
 //   Stop (wake)       `asyncRewake`: runs in the background after each turn, waits on the server
 //                     while the session is idle, and exits 2 with fresh feedback, which wakes it.
-//                     It leaves a page a poll listens on to that poll.
+//                     It leaves a page a poll listens on to that poll, and never waits in a
+//                     one-shot run (src/one-shot-run.js).
 //   UserPromptSubmit  adds waiting feedback to the user's next chat turn, and releases the wake
 //                     hook while the session is busy (Stop hands over what arrives meanwhile).
 //   SessionEnd        tells the server this session is gone, so its pages say that nobody is
@@ -376,7 +377,8 @@ function wakePages(sessions, sessionId) {
 
 /**
  * Folio A1: `folio-axi hook wake`, installed beside Stop with `asyncRewake`. Claude Code starts it
- * after every turn and keeps it in the background; exit 2 wakes the idle session with what the
+ * after every turn and keeps it in the background, except in a one-shot run, where the hook does
+ * not wait (`deps.isOneShot`); exit 2 wakes the idle session with what the
  * hook wrote to stderr. It waits on the server (`deps.waitForFeedback`, which only reports pages)
  * and takes with `deps.take`, which never hands out a batch another taker has not acked, so a poll
  * or another hook never delivers the same batch. The exception is a page the wait reports
