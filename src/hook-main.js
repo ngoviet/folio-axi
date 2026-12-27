@@ -296,6 +296,7 @@ async function runWakeCli() {
       waitForFeedback: agentWait,
       take: async (file, owner, { stranded = false } = {}) =>
         (await import("./cli.js")).hookPollOnce(file, owner, stranded ? { stranded: true } : { fresh: true }),
+      isOneShot: async () => (await import("./one-shot-run.js")).isOneShotRun(process.env),
       ensureServer: async () => (await import("./cli.js")).hookEnsureServer(),
       log,
     });
