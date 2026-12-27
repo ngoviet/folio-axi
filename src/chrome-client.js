@@ -4,6 +4,8 @@ const sessionDataElement = document.getElementById("lavish-session");
 const sessionData = JSON.parse(sessionDataElement?.textContent || "{}");
 const key = String(sessionData.key || "");
 const filePath = String(sessionData.file || "");
+// Folio: publishing goes to the owner's own share server instead of ht-ml.app.
+const shareSelfHosted = sessionData.shareSelfHosted === true;
 const queueStorageKey = "folio-axi:queued:" + key;
 const terminalStorageKey = "folio-axi:terminal:" + key;
 // Review-chrome state that must survive a browser refresh. Keyed per session so one review's
@@ -4453,7 +4455,9 @@ function reportIndeterminatePublish(data) {
   const visibility = publishedVisibilityText(data.public, rendered, "PUBLIC - anyone with the link could read it");
   shareStatus.textContent =
     reason +
-    "ht-ml.app may or may not have published this page, so treat the outcome as unknown. If it did publish, the page is live " +
+    (shareSelfHosted
+      ? "Your share server may or may not have published this page, so treat the outcome as unknown. If it did publish, the page is live "
+      : "ht-ml.app may or may not have published this page, so treat the outcome as unknown. If it did publish, the page is live ") +
     visibility +
     ", and its URL and update key were lost with the failed response, so it can never be republished or unpublished. Publishing again creates a SECOND page rather than replacing it." +
     (rendered.password ? " Copy the password now - it is shown once here and Folio does not store it." : "");
@@ -4473,12 +4477,16 @@ function reportIncompletePublish(data) {
   shareStatus.classList.add("error");
   const visibility = publishedVisibilityText(data.public, rendered, "PUBLIC - anyone with the link can read it");
   const updateKeyNote = !rendered.updateKey
-    ? "No update key came back, and ht-ml.app issues one only once and has no delete, so this page can never be republished or unpublished. "
+    ? shareSelfHosted
+      ? "No update key came back, and your share server issues one only once, so this page can never be republished or unpublished. "
+      : "No update key came back, and ht-ml.app issues one only once and has no delete, so this page can never be republished or unpublished. "
     : rendered.siteId
       ? "Copy the update key below - it is issued once. "
       : "Copy the update key below - it is issued once, though" + NO_SITE_ID_WARNING.slice(1) + " ";
   shareStatus.textContent =
-    "ht-ml.app accepted this publish, so the page IS live and " +
+    (shareSelfHosted
+      ? "Your share server accepted this publish, so the page IS live and "
+      : "ht-ml.app accepted this publish, so the page IS live and ") +
     visibility +
     ", but its response was malformed and Folio could not read the whole result back. " +
     (rendered.url ? "Its address is below. " : "The response carried no URL, so Folio cannot show the address. ") +
@@ -4491,7 +4499,7 @@ async function publishShare(event) {
   event.preventDefault();
   sharePublishButton.disabled = true;
   shareStatus.classList.remove("error");
-  shareStatus.textContent = "Publishing to ht-ml.app...";
+  shareStatus.textContent = shareSelfHosted ? "Publishing to your share server..." : "Publishing to ht-ml.app...";
   renderShareResult();
   const generating = shareGenerateInput.checked;
   const password = generating ? "" : sharePasswordInput.value.trim();
@@ -4500,7 +4508,10 @@ async function publishShare(event) {
     const response = await fetch("/api/" + key + "/share", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(generating ? { generate_password: true } : password ? { password } : {}),
+      body: JSON.stringify({
+        ...(generating ? { generate_password: true } : password ? { password } : {}),
+        destination: sessionData.shareDestination,
+      }),
     });
     const data = await response.json();
     if (!response.ok) {

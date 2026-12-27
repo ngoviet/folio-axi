@@ -22,7 +22,7 @@ export const LANGUAGE_STORAGE_KEY = "folio-axi:language";
 // rule, and so does the attachment name the chip shows. Text and attributes inside these are never
 // translated, even when they match a table entry.
 export const FOREIGN_CONTENT_SELECTOR =
-  ".chat-md,.bubble-text,.anchor,.note-draft,.revision-label,.revision-time,.revision-summary,.menu-file-text,.project-name,.project-worktree,.project-branch,.info-value,.panel-summary.is-unread,.chat-attachment-copy > strong,img.bubble-attachment,#endedOverlay .ended-copy";
+  ".chat-md,.bubble-text,.anchor,.note-draft,.revision-label,.revision-time,.revision-summary,.menu-file-text,.project-name,.project-worktree,.project-branch,.info-value,.panel-summary.is-unread,.chat-attachment-copy > strong,img.bubble-attachment,#endedOverlay .ended-copy,.share-address";
 
 // Elements whose own attributes are someone else's text while their text is Folio's: an expired
 // image says "Image expired" in the chrome's language, and its tooltip is the user's file name.
@@ -249,6 +249,24 @@ const VI_EXACT = {
   "to also lock it behind a new generated password.": "để khoá trang bằng một mật khẩu mới được tạo.",
   Publish: "Xuất bản",
   "Publishing to ht-ml.app...": "Đang xuất bản lên ht-ml.app...",
+  // The same dialog when the owner configured a share server
+  "Publish to your share server": "Xuất bản lên server chia sẻ của bạn",
+  "Publishing sends this artifact to your own share server. Nothing is sent to ht-ml.app.":
+    "Xuất bản sẽ gửi trang này lên server chia sẻ của chính bạn. Không có gì gửi tới ht-ml.app.",
+  "This uploads this artifact to your share server with local assets inlined. Without a password, the page is PUBLIC and anyone with the link can open it. With a password, the page is PRIVATE and viewers must supply the password to view.":
+    "Thao tác này tải trang lên server chia sẻ của bạn kèm các tài nguyên cục bộ. Không có mật khẩu thì trang CÔNG KHAI, ai có link cũng mở được. Có mật khẩu thì trang RIÊNG TƯ, người xem phải nhập mật khẩu.",
+  "Keep the update key private. Your share server returns it once and it is the only way to update this page later. Republish this page's HTML with":
+    "Hãy giữ kín khoá cập nhật. Server chia sẻ của bạn chỉ trả khoá một lần và đó là cách duy nhất để cập nhật trang này sau đó. Xuất bản lại HTML của trang bằng",
+  "Publishing to your share server...": "Đang xuất bản lên server chia sẻ của bạn...",
+  "Publishing is blocked": "Đang chặn xuất bản",
+  "Folio cannot use the share settings in config.json in its state directory, so it refuses to publish and sends nothing.":
+    "Folio không dùng được cấu hình chia sẻ trong config.json ở thư mục trạng thái, nên từ chối xuất bản và không gửi gì đi.",
+  "Fix that file, or remove its shareApiUrl key to use ht-ml.app, then reload this page.":
+    "Hãy sửa tệp đó, hoặc xoá khoá shareApiUrl để dùng ht-ml.app, rồi tải lại trang này.",
+  "Folio refuses to publish and sent nothing: config.json in its state directory cannot be read, is not a JSON object, or has a shareApiUrl that is not an address. Fix the file, or remove its shareApiUrl key to use ht-ml.app.":
+    "Folio từ chối xuất bản và chưa gửi gì đi: config.json ở thư mục trạng thái không đọc được, không phải một object JSON, hoặc có shareApiUrl không phải địa chỉ. Hãy sửa tệp, hoặc xoá khoá shareApiUrl để dùng ht-ml.app.",
+  "Nothing was published: the share server Folio publishes to is not the one this page shows. Reload this page to see where it would go, then publish again.":
+    "Chưa xuất bản gì: server chia sẻ Folio đang dùng không phải nơi trang này đang hiện. Hãy tải lại trang để xem trang sẽ được gửi tới đâu, rồi xuất bản lại.",
 
   // Whiteboard
   "Close whiteboard": "Đóng bảng trắng",
@@ -303,6 +321,10 @@ const VI_FRAGMENTS = [
     "Chưa rõ ht-ml.app đã xuất bản trang này hay chưa, hãy coi kết quả là chưa biết. Nếu đã xuất bản thì trang đang hoạt động ",
   ],
   [
+    "Your share server may or may not have published this page, so treat the outcome as unknown. If it did publish, the page is live ",
+    "Chưa rõ server chia sẻ của bạn đã xuất bản trang này hay chưa, hãy coi kết quả là chưa biết. Nếu đã xuất bản thì trang đang hoạt động ",
+  ],
+  [
     ", and its URL and update key were lost with the failed response, so it can never be republished or unpublished.",
     ", còn URL và khoá cập nhật đã mất theo phản hồi lỗi, nên trang không bao giờ xuất bản lại hay gỡ được.",
   ],
@@ -313,6 +335,10 @@ const VI_FRAGMENTS = [
   [
     "ht-ml.app accepted this publish, so the page IS live and ",
     "ht-ml.app đã nhận lượt xuất bản, nên trang ĐANG hoạt động và ",
+  ],
+  [
+    "Your share server accepted this publish, so the page IS live and ",
+    "Server chia sẻ của bạn đã nhận lượt xuất bản, nên trang ĐANG hoạt động và ",
   ],
   [
     ", but its response was malformed and Folio could not read the whole result back.",
@@ -326,6 +352,10 @@ const VI_FRAGMENTS = [
   [
     "No update key came back, and ht-ml.app issues one only once and has no delete, so this page can never be republished or unpublished.",
     "Không nhận được khoá cập nhật, mà ht-ml.app chỉ cấp một lần và không có chức năng xoá, nên trang này không bao giờ xuất bản lại hay gỡ được.",
+  ],
+  [
+    "No update key came back, and your share server issues one only once, so this page can never be republished or unpublished.",
+    "Không nhận được khoá cập nhật, mà server chia sẻ của bạn chỉ cấp một lần, nên trang này không bao giờ xuất bản lại hay gỡ được.",
   ],
   [
     "Copy the update key below - it is issued once, though",

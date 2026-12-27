@@ -1051,6 +1051,12 @@ html[lang="en"] .language-option[data-language-option="en"] {
   letter-spacing: var(--track-label);
   text-transform: uppercase;
 }
+.share-address {
+  color: var(--fg-muted);
+  letter-spacing: var(--track-normal);
+  overflow-wrap: anywhere;
+  text-transform: none;
+}
 .share-link {
   color: inherit;
   text-decoration: underline;

@@ -1,10 +1,35 @@
 # Self-hosting the share backend
 
-`folio-axi share` publishes to [ht-ml.app](https://ht-ml.app) by default. Set
-`FOLIO_AXI_HTML_APP_API_URL` to point `share` at a backend you control instead.
-This page documents the contract that backend must implement.
+`folio-axi share` and the browser's Publish dialog send pages to
+[ht-ml.app](https://ht-ml.app) by default. You can send them to a backend you control
+instead. Folio does not include one: this page says how to point Folio at yours, and documents
+the contract that backend must implement.
 
 ## Configuration
+
+Add the address of your backend, and its token if it has one, to `config.json` in the state
+directory (`~/.folio-axi/config.json`) on each machine that runs Folio:
+
+```json
+{ "shareApiUrl": "https://share-api.example.com", "shareToken": "<your backend's token>" }
+```
+
+The file is read on every publish, so nothing needs a restart. The Publish dialog, the errors and the
+CLI output then name your share server instead of ht-ml.app.
+
+- `shareToken` is sent only to `shareApiUrl`, only when a page is created. Folio does not print it,
+  log it, or store it anywhere else. A token without an address is ignored.
+- An address Folio cannot use fails the publish, and so does one with a user name or password in it.
+  Folio never falls back to ht-ml.app: it publishes there only when `config.json` does not exist, or is
+  a JSON object with no `shareApiUrl` key. A file that cannot be read or is not valid JSON, and an empty
+  `shareApiUrl`, refuse every publish until you fix them, even if you only use ht-ml.app.
+- A review page that was already open when the address changed refuses to publish until you reload it,
+  because its Publish dialog still names the old server.
+- `config.json` holds the token in plain text, so keep the file readable only by you.
+
+These environment variables do the same for one shell. The file is the setting that lasts: the Folio
+server publishes for the browser, and another session may restart it without your variables. When
+`FOLIO_AXI_HTML_APP_API_URL` is set, it wins and both keys in the file are ignored.
 
 | Env var                      | Purpose                                                                                                                                                                                                                      |
 | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -77,6 +102,10 @@ only credential, so treating a bad one as a no-op silently loses the update.
 `share` never issues a `DELETE`. ht-ml.app has no delete endpoint, and `--unpublish` is a `PUT` of a
 placeholder page behind a fresh password, so a backend implementing this contract needs no delete
 route either.
+
+Explain a refused request in a JSON string named `detail`, `error` or `message`, or in a plain-text
+body. Folio shows that text to the user, with the request's token or `update_key` hidden if it is
+repeated there. For JSON without such a string, Folio reports only what the status means.
 
 Both requests time out after 30 seconds.
 

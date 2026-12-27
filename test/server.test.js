@@ -3986,7 +3986,7 @@ test("POST /api/:key/share publishes the local-inlined artifact to ht-ml.app", a
     const shareRes = await fetch(`${base}/api/${session.key}/share`, {
       method: "POST",
       headers: { "content-type": "application/json", origin: base },
-      body: JSON.stringify({ password: "pw" }),
+      body: JSON.stringify({ password: "pw", destination: process.env.FOLIO_AXI_HTML_APP_API_URL }),
     });
     const body = await shareRes.json();
 
@@ -4036,7 +4036,7 @@ test("POST /api/:key/share generates a password on request and hands it back onc
     const shareRes = await fetch(`${base}/api/${session.key}/share`, {
       method: "POST",
       headers: { "content-type": "application/json", origin: base },
-      body: JSON.stringify({ generate_password: true }),
+      body: JSON.stringify({ generate_password: true, destination: process.env.FOLIO_AXI_HTML_APP_API_URL }),
     });
     const body = await shareRes.json();
 
@@ -4085,7 +4085,7 @@ async function publishThroughShareRoute(dir, status, body) {
     const shareRes = await fetch(`${base}/api/${session.key}/share`, {
       method: "POST",
       headers: { "content-type": "application/json", origin: base },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, destination: process.env.FOLIO_AXI_HTML_APP_API_URL }),
     });
     return { status: shareRes.status, body: await shareRes.json() };
   } finally {
@@ -4144,7 +4144,7 @@ test("POST /api/:key/share reports an incomplete 200 as published, not as an unk
     const shareRes = await fetch(`${base}/api/${session.key}/share`, {
       method: "POST",
       headers: { "content-type": "application/json", origin: base },
-      body: JSON.stringify({}),
+      body: JSON.stringify({ destination: process.env.FOLIO_AXI_HTML_APP_API_URL }),
     });
     const body = await shareRes.json();
 
@@ -4201,7 +4201,7 @@ test("POST /api/:key/share never echoes a password the user typed", async () => 
     const shareRes = await fetch(`${base}/api/${session.key}/share`, {
       method: "POST",
       headers: { "content-type": "application/json", origin: base },
-      body: JSON.stringify({ password: "hunter2" }),
+      body: JSON.stringify({ password: "hunter2", destination: process.env.FOLIO_AXI_HTML_APP_API_URL }),
     });
     const body = await shareRes.json();
 
@@ -4238,7 +4238,7 @@ test("POST /api/:key/share returns unresolved local asset warnings", async () =>
     const shareRes = await fetch(`${base}/api/${session.key}/share`, {
       method: "POST",
       headers: { "content-type": "application/json", origin: base },
-      body: JSON.stringify({}),
+      body: JSON.stringify({ destination: process.env.FOLIO_AXI_HTML_APP_API_URL }),
     });
     const body = await shareRes.json();
 
