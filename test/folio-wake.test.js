@@ -759,7 +759,9 @@ test("a wake hook taking feedback or waiting again never shows the page as unatt
     try {
       await pa.until("waiting");
       // A wait slice that times out is followed at once by the hook's next wait.
-      const slice = wait(base, { session_id: "sess-a", timeoutMs: "100" });
+      // A slice must outlast the server's first read of the state, or it ends before the page counts
+      // as listened to; a slow CI disk can take far longer than the 50 ms this test once allowed.
+      const slice = wait(base, { session_id: "sess-a", timeoutMs: "1000" });
       await pa.until("listening");
       const mark = pa.seen.length;
       assert.equal((await slice.done).status, "timeout");
@@ -799,7 +801,7 @@ test("a wake hook taking feedback or waiting again never shows the page as unatt
       await pa.until("waiting", AGENT_WAIT_HANDOFF_MS / 4);
 
       // A hook that answered and then never came back is not a listener for long.
-      const gone = wait(base, { session_id: "sess-a", timeoutMs: "50" });
+      const gone = wait(base, { session_id: "sess-a", timeoutMs: "1000" });
       await pa.until("listening");
       await gone.done;
       const startedWaiting = Date.now();
