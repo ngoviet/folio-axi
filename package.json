@@ -1,6 +1,6 @@
 {
   "name": "folio-axi",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "packageManager": "pnpm@12.30.1",
   "description": "Folio (based on lavish-axi 0.1.96): HTML review pages whose feedback always reaches the right agent session.",
   "type": "module",

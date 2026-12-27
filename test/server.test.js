@@ -4041,7 +4041,7 @@ test("POST /api/:key/share generates a password on request and hands it back onc
     const body = await shareRes.json();
 
     assert.equal(shareRes.status, 200);
-    assert.match(body.password, /^[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/);
+    assert.match(body.password, /^[1-9][0-9]{5}$/);
     assert.equal(requests[0].body.password, body.password, "the published page uses the password shown to the user");
   } finally {
     await server.close();
@@ -4105,7 +4105,7 @@ test("POST /api/:key/share reports an indeterminate publish and keeps the passwo
 
     assert.equal(generated.status, 502);
     assert.equal(generated.body.outcome, "indeterminate");
-    assert.match(generated.body.password, /^[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/);
+    assert.match(generated.body.password, /^[1-9][0-9]{5}$/);
     assert.equal(generated.body.public, false, "a generated password means it is not public");
 
     const plain = await publishThroughShareRoute(dir, 503, {});

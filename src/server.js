@@ -1910,7 +1910,7 @@ export async function serve({
       const body = req.body || {};
       // The password is generated here rather than in the chrome because chrome-client.js is
       // served raw and cannot import modules: a browser-side generator would be a second copy of
-      // the alphabet and length rules, free to drift from the one the CLI uses.
+      // the length rule, free to drift from the one the CLI uses.
       const generatePassword = body.generate_password === true;
       const password = generatePassword ? generateSharePassword() : optionalBodyString(body.password);
       const source = await readFile(session.file, "utf8");
