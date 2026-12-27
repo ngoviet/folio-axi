@@ -1,8 +1,9 @@
 // Hosted sharing transport: publish a self-contained HTML page to ht-ml.app
-// (https://ht-ml.app), a third-party hosting service not part of Folio, and return a visitable
-// share URL. Creation needs no account or API key - `POST /v1/sites` sends the HTML to
-// ht-ml.app's servers with an optional password, then returns a `url` plus a secret
-// `update_key` (the only credential, returned once, used later to update the page).
+// (https://ht-ml.app), a third-party hosting service not part of Folio, or to a backend the owner
+// configured (docs/self-hosting-share.md), and return a visitable share URL.
+// Creation needs no account or API key - `POST /v1/sites` sends the HTML to that host with an
+// optional password, then returns a `url` plus a secret `update_key`
+// (the only credential, returned once, used later to update the page).
 // Shares are public by default; when a password is supplied, viewers must enter it before viewing.
 // An optional bearer token is supported for callers who have one but is never required.
 //

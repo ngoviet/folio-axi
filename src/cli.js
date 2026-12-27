@@ -1032,7 +1032,7 @@ function assetWarningSummaries(warnings) {
   return exportWarningSummaries(warnings);
 }
 
-// Publish, republish, or unpublish a page on third-party ht-ml.app; `resolveShareRequest` owns
+// Publish, republish, or unpublish a page on ht-ml.app or the owner's share server; `resolveShareRequest` owns
 // which of the three the arguments describe. Creating POSTs the local-inlined HTML - built the same
 // way as `export`, remote refs left as links - to `/v1/sites`, needs no account or API key, and
 // returns the share URL plus the secret update_key. Republishing and unpublishing instead PUT to
