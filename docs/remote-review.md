@@ -48,7 +48,8 @@ anyone who reaches that one can review every page.
    allow WebSocket upgrades (the `Upgrade` and `Connection` headers).
 3. Let the proxy's address, and only that one, through this machine's firewall to that port.
 4. Run `folio-axi remote`. It prints whether links work and, when a request was turned away, the reason
-   and the address it came from, which is how a wrong `remoteProxy` shows.
+   with the address it came from or the host name it asked for, which is how a wrong `remoteProxy` or a
+   proxy that changes `Host` shows.
 
 ## Use
 
