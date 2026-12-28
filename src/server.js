@@ -807,6 +807,10 @@ export async function serve({
   }
 
   function sendDenied(req, res, { status, error, title, message, workingUrl = undefined }) {
+    if (req[REMOTE_LINK]) {
+      res.status(status).json({ error });
+      return;
+    }
     const resolvedWorkingUrl = workingUrl || workingUrlFor(req);
     if (wantsHtml(req)) {
       res
@@ -1002,13 +1006,15 @@ export async function serve({
 
   // Folio: review from the internet, on its own listener and by per-page links (src/remote-review.js).
   // The links are handed out only to this machine: whoever holds one can review that page.
-  // A CLI configured with this machine's LAN address dials that one instead of loopback.
+  // A CLI configured with this machine's LAN address or name dials that one instead of loopback.
   const isLocalControl = (req) => {
     const own = (address) => isLoopbackAddress(address) || localInterfaceAddresses().includes(address);
     const hostname = hostnameFromHostHeader(req.headers.host ?? "") || "";
     return (
       own(String(req.socket.remoteAddress || "").replace(/^::ffff:/, "")) &&
-      (hostname === "localhost" || own(hostname)) &&
+      (hostname === "localhost" ||
+        own(hostname) ||
+        requestedListenHosts.some((name) => name.toLowerCase() === hostname)) &&
       !Object.keys(req.headers).some(isRelayHeader) &&
       !hasPresentOriginOrReferer(req)
     );

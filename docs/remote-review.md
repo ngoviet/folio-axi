@@ -40,8 +40,9 @@ anyone who reaches that one can review every page.
    must stay on this machine. A name may contain spaces: `"remoteExclude": "client work, private"` is two
    folders.
 
-   A variable wins over the file. The server reads the file again at the next `folio-axi` command, so no
-   restart is needed.
+   A variable wins over the file. No restart is needed: the server reads the file again when you run
+   `folio-axi <html-file>`, `folio-axi remote` or `folio-axi remote reset`, and not at other commands. Run
+   `folio-axi remote` right after changing `remoteExclude`: until then the old links keep working.
 
 2. In the proxy, forward the public address to `http://192.168.1.5:4389`, pass `Host` unchanged, and
    allow WebSocket upgrades (the `Upgrade` and `Connection` headers).

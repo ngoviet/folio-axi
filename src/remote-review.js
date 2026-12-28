@@ -389,8 +389,9 @@ export function createRemoteReview({
   /** Whether the page or file lies in a folder the owner keeps off the internet, at any depth. */
   function isExcluded(file) {
     if (access.state !== "on") return false;
-    const folders = path.dirname(file).toLowerCase().split(/[\\/]/);
-    return access.exclude.some((name) => folders.includes(name.toLowerCase()));
+    const comparable = (name) => name.normalize("NFC").toLowerCase();
+    const folders = comparable(path.dirname(file)).split(/[\\/]/);
+    return access.exclude.some((name) => folders.includes(comparable(name)));
   }
 
   // Asked on every request, not only when a link is made: the setting also ends links given out before.
@@ -552,16 +553,20 @@ export function createRemoteReview({
   async function handleRemoteUpgrade(req, socket, head) {
     socket.on("error", () => {});
     try {
-      const match = EVENTS_PATH.exec(String(req.url || ""));
-      const allowed = match && acceptsHost(req) && isOwnOrigin(req) && linkedKeys(req).includes(match[1]);
-      if (!allowed || (await isWithheld(match[1]))) {
-        socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-        return;
+      const key = EVENTS_PATH.exec(String(req.url || ""))?.[1];
+      const allowed = () => acceptsHost(req) && isOwnOrigin(req) && linkedKeys(req).includes(key);
+      if (key && allowed()) {
+        eventSockets.set(socket, key);
+        socket.once("close", () => eventSockets.delete(socket));
+        const withheld = await isWithheld(key);
+        if (socket.destroyed) return;
+        if (!withheld && allowed()) {
+          toLocal(req, req.url, key);
+          handleUpgrade(req, socket, head);
+          return;
+        }
       }
-      eventSockets.set(socket, match[1]);
-      socket.once("close", () => eventSockets.delete(socket));
-      toLocal(req, req.url, match[1]);
-      handleUpgrade(req, socket, head);
+      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     } catch (error) {
       writeLog(`[folio] remote review upgrade failed: ${error?.message || error}`);
       socket.destroy();

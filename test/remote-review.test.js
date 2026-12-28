@@ -9,7 +9,7 @@ import test from "node:test";
 import { createOpenOutput, createPollOutput } from "../src/cli.js";
 import { formatHookFeedback, REVIEW_LINK_RULE } from "../src/hooks.js";
 import { withConfiguredServerSettings } from "../src/paths.js";
-import { createRemoteLinks, resolveRemoteAccess } from "../src/remote-review.js";
+import { createRemoteLinks, createRemoteReview, resolveRemoteAccess } from "../src/remote-review.js";
 import { serve } from "../src/server.js";
 import { SessionStore } from "../src/session-store.js";
 
@@ -102,6 +102,7 @@ async function withServer(options, fn) {
       hosts: ["127.0.0.1"],
       log: () => {},
       idleTimeoutMs: options.idleTimeoutMs ?? null,
+      ...options.serve,
     });
   let server = await start();
   const context = {
@@ -751,6 +752,32 @@ test("a folder name with spaces is excluded as one name", async () => {
   });
 });
 
+test("an excluded folder is matched in either Unicode form of its name", async () => {
+  const name = "Kh\u00e1ch h\u00e0ng";
+  for (const [setting, folder] of [
+    [name.normalize("NFC"), name.normalize("NFD")],
+    [name.normalize("NFD"), name.normalize("NFC")],
+  ]) {
+    await withServer({ env: { ...ENV, FOLIO_AXI_REMOTE_EXCLUDE: setting } }, async ({ open }) => {
+      assert.equal((await open(`${folder}/plan.html`)).remote_url, undefined);
+      assert.match((await open("other/plan.html")).remote_url, /\/r\//);
+    });
+  }
+});
+
+test("a not-found answer through the gate does not name this machine", async () => {
+  await withServer({ serve: { linkHost: "my-pc.example.test" } }, async ({ local, gatePort, server }) => {
+    const headers = { accept: "text/html" };
+    const through = await send(await gatePort(), "/sdk.js", { headers });
+    assert.equal(through.status, 404);
+    const answer = JSON.stringify(through.headers) + through.text;
+    for (const told of ["my-pc", "127.0.0.1", String(server.port)]) assert.ok(!answer.includes(told), told);
+    const here = await local("/sdk.js", { headers });
+    assert.equal(here.status, 404);
+    assert.ok(here.text.includes(`http://my-pc.example.test:${server.port}/`));
+  });
+});
+
 test("remoteExclude written as something other than text closes the gate", async () => {
   await withServer({ env: {} }, async ({ state, local, open }) => {
     const config = { remoteUrl: PUBLIC_ORIGIN, remoteListen: "127.0.0.1:0", remoteExclude: ["private"] };
@@ -832,6 +859,77 @@ test("links are handed out only to this machine's own programs", async () => {
       assert.equal((await local(query, { headers })).status, 403, JSON.stringify(headers));
     }
   });
+});
+
+test("this machine controls links by the name its server was asked to listen on", async () => {
+  const serveOptions = {
+    hosts: ["127.0.0.1", "My-PC.example.test"],
+    allowedHosts: ["proxy.example.test"],
+    lookupHost: async (host) => [{ address: host === "My-PC.example.test" ? "127.0.0.1" : host, family: 4 }],
+  };
+  await withServer({ serve: serveOptions }, async ({ open, local, server }) => {
+    const page = await open("plan.html");
+    const host = `my-pc.example.test:${server.port}`;
+    const query = `/api/remote?file=${encodeURIComponent(page.file)}`;
+    const body = { file: page.file };
+    assert.equal((await local(query, { host })).json().link, page.remote_url);
+    assert.equal((await local("/api/sessions", { method: "POST", host, body })).json().remote_url, page.remote_url);
+    const reset = await local("/api/remote/reset", { method: "POST", host, body });
+    assert.equal(reset.status, 200, reset.text);
+
+    assert.equal((await local(query, { host: `proxy.example.test:${server.port}` })).status, 403);
+    for (const headers of [{ "x-forwarded-for": "203.0.113.9" }, { origin: `http://${host}` }]) {
+      assert.equal((await local(query, { host, headers })).status, 403, JSON.stringify(headers));
+    }
+  });
+});
+
+test("a reset ends an event connection that is still being checked", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "folio-remote-links-"));
+  const key = "0123456789abcdef";
+  const links = createRemoteLinks(path.join(dir, "remote-links.json"));
+  let checking;
+  const reached = new Promise((resolve) => (checking = resolve));
+  let release;
+  const page = new Promise((resolve) => (release = () => resolve({ file: path.join(dir, "plan.html"), title: "P" })));
+  const review = createRemoteReview({
+    resolveAccess: () => resolveRemoteAccess({ ...ENV, FOLIO_AXI_REMOTE_EXCLUDE: "private" }),
+    links,
+    app: () => {},
+    handleUpgrade: (_req, socket) => socket.end("HTTP/1.1 101 Switching Protocols\r\n\r\n"),
+    findPage: () => {
+      checking();
+      return page;
+    },
+    onVisit: async () => {},
+    localPort: () => 1,
+  });
+  try {
+    await review.sync();
+    const port = Number(String(review.status().listen).split(":").pop());
+    const connect = () =>
+      upgrade(port, `/events/${key}`, {
+        cookie: `__Secure-folio-link=${links.linkToken(key)}`,
+        origin: PUBLIC_ORIGIN,
+      });
+    const answer = connect().then(
+      ({ status, socket }) => {
+        socket.destroy();
+        return status;
+      },
+      () => "cut off",
+    );
+    await reached;
+    await review.reset(key);
+    release();
+    assert.equal(await answer, "cut off");
+    const fresh = await connect();
+    assert.equal(fresh.status, 101);
+    fresh.socket.destroy();
+  } finally {
+    await review.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("a machine that is not the proxy is cut off, and the status says who it was", async () => {
