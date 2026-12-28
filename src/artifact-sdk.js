@@ -537,6 +537,9 @@ export function createArtifactSdk(
   let activeAttachments = null;
   // Re-clamps the open card when its size changes; dropped with the card.
   let activeCardResizeObserver = null;
+  let annotationViewport = null;
+  let positionActiveCard = null;
+  let cleanUpCardLayout = null;
 
   // A clean, self-contained close glyph: the SVG path is inlined directly (no
   // <use>/sprite/symbol/CSS-mask reference), so it paints inside the sandboxed
@@ -2452,6 +2455,9 @@ export function createArtifactSdk(
   function closeCard() {
     const hadCard = activeCardContext !== null;
     activeCardContext = null;
+    cleanUpCardLayout?.();
+    cleanUpCardLayout = null;
+    positionActiveCard = null;
     if (activeAttachments) {
       activeAttachments.destroy();
       activeAttachments = null;
@@ -2567,16 +2573,32 @@ export function createArtifactSdk(
       '<button class="lavish-cancel" type="button">Cancel</button><button class="lavish-send" type="button">Queue</button></div>';
     root.appendChild(card);
 
-    // Clamp the card fully inside the viewport. Called again whenever its height
-    // changes (attachment chip rows are added/removed) so a grown card never pushes
-    // its Queue/Cancel buttons off the bottom of the frame (W3). The anchor `rect` is
-    // captured once; only the card's own measured size varies between calls.
+    // Clamp the card fully inside the visible part of the frame, below its anchor when there is
+    // room. The opaque iframe cannot see the phone keyboard, so the chrome relays which part of the
+    // frame is visible; until it does, and on a desktop, that is the whole frame. A phone card too
+    // tall for what the keyboard leaves scrolls inside itself. The anchor `rect` is captured once.
     function positionCard() {
+      const phone = annotationViewport?.mobile === true ? annotationViewport : null;
+      const visibleTop = phone ? phone.top : 0;
+      const visibleHeight = phone ? phone.height : window.innerHeight;
+      card.style.maxHeight = phone ? Math.max(0, phone.height - 24) + "px" : "";
+      card.style.overflowY = phone ? "auto" : "";
       const left = Math.min(Math.max(12, rect.left), window.innerWidth - card.offsetWidth - 12);
-      const top = Math.min(Math.max(12, rect.bottom + 8), window.innerHeight - card.offsetHeight - 12);
+      const lowest = visibleTop + visibleHeight - card.offsetHeight - 12;
+      const top = Math.min(
+        Math.max(visibleTop + 12, rect.bottom + 8),
+        phone ? Math.max(visibleTop + 12, lowest) : lowest,
+      );
       card.style.left = left + "px";
       card.style.top = top + "px";
     }
+    positionActiveCard = positionCard;
+    window.addEventListener("resize", positionCard);
+    window.addEventListener("scroll", positionCard);
+    cleanUpCardLayout = () => {
+      window.removeEventListener("resize", positionCard);
+      window.removeEventListener("scroll", positionCard);
+    };
     positionCard();
     // Translation lands after this first measure and can rewrap the card, so clamp it again.
     if (typeof ResizeObserver !== "undefined") {
@@ -2773,6 +2795,19 @@ export function createArtifactSdk(
     // without the source check the artifact could post to itself and drive the SDK.
     if (event.source !== parent) return;
     const msg = event.data || {};
+    if (msg.type === "lavish:annotationViewport") {
+      if (
+        msg.artifact_load_token !== artifactLoadToken ||
+        typeof msg.mobile !== "boolean" ||
+        !Number.isFinite(msg.top) ||
+        msg.top < 0 ||
+        !Number.isFinite(msg.height) ||
+        msg.height < 0
+      )
+        return;
+      annotationViewport = { mobile: msg.mobile, top: msg.top, height: msg.height };
+      positionActiveCard?.();
+    }
     if (msg.type === "lavish:setAnnotationMode") setAnnotationMode(msg.enabled);
     if (msg.type === "lavish:setLanguage") {
       cardLanguage = msg.language === "vi" ? "vi" : "en";
