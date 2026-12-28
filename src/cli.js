@@ -44,6 +44,7 @@ import {
   folioHookEntries,
   installedFolioHooks,
   isInsideDirectory,
+  REVIEW_LINK_RULE,
   WAKE_HOOK,
   wakeHookEnabled,
 } from "./hooks.js";
@@ -86,6 +87,7 @@ const COMMANDS = new Set([
   "share",
   "libraries",
   "doctor",
+  "remote",
 ]);
 // SDK-reserved built-ins (e.g. `update`) must reach runAxiCli untouched; otherwise
 // the bare-arg normalization below would rewrite them into the hidden `open` command.
@@ -201,6 +203,7 @@ export async function run(argv) {
         share: shareCommand,
         libraries: librariesCommand,
         doctor: doctorCommand,
+        remote: remoteCommand,
         update: updateCommand,
       },
       getCommandHelp: (command) => getCommandHelp(command, { agent }),
@@ -437,6 +440,7 @@ export function createOpenOutput({
   agent = "generic",
   selfPaintWarning = undefined,
   networkWarning = undefined,
+  remoteUrl = "",
 }) {
   const selfPaintPrefix = selfPaintWarning
     ? `First fix the unpainted page surface flagged in self_paint_warning and save - Folio live-reloads the artifact automatically, so you do not need to re-run \`folio-axi ${cmdPath(file)}\`. `
@@ -447,17 +451,20 @@ export function createOpenOutput({
     ? "Folio could not serve every address it was asked to (see network_warning): when you next message the user, tell them, because review links at that address will not load until it clears. "
     : "";
   return {
-    session: { file, url, status },
+    session: { file, url, status, ...(remoteUrl ? { remote_url: remoteUrl } : {}) },
     ...(networkWarning ? { network_warning: networkWarning } : {}),
     ...(selfPaintWarning ? { self_paint_warning: selfPaintWarning } : {}),
-    next_step: `${networkPrefix}${selfPaintPrefix}Do not respond to the user just yet. Now you must run \`folio-axi poll ${cmdPath(file)}\`.${openLinkSentence(url, status)} This command long-polls until the user sends feedback or ends the session, and it stays silent the whole time - that is normal, never kill it. Layout issues the browser detects do not return this poll; they wait in the user's Layout issues inbox until the user queues them, then arrive as an ordinary tag "layout-warnings" prompt. Do not pass --timeout-ms during normal agent use. ${pollExecutionGuidance({ agent })} After applying feedback, run \`folio-axi poll ${cmdPath(file)} --agent-reply "<message for the user>"\` without --timeout-ms to show a concise response in Folio and keep waiting for more feedback. If instead you are handing back a result without starting another long-poll, run \`folio-axi reply ${cmdPath(file)} --agent-reply "<message for the user>"\` to get an acceptance receipt. ${POLL_AGENT_REPLY_RULE} ${POLL_AGENT_REPLY_NEXT_POINTER} If the user ends the session, stop polling and do not reopen it by re-running \`folio-axi ${cmdPath(file)}\` unless the user asks for further review or something genuinely important needs their visual attention - deliver routine updates directly in this conversation instead. When reopening is warranted, run \`folio-axi ${cmdPath(file)} --reopen\`.`,
+    next_step: `${networkPrefix}${selfPaintPrefix}Do not respond to the user just yet. Now you must run \`folio-axi poll ${cmdPath(file)}\`.${openLinkSentence(url, status, remoteUrl)} This command long-polls until the user sends feedback or ends the session, and it stays silent the whole time - that is normal, never kill it. Layout issues the browser detects do not return this poll; they wait in the user's Layout issues inbox until the user queues them, then arrive as an ordinary tag "layout-warnings" prompt. Do not pass --timeout-ms during normal agent use. ${pollExecutionGuidance({ agent })} After applying feedback, run \`folio-axi poll ${cmdPath(file)} --agent-reply "<message for the user>"\` without --timeout-ms to show a concise response in Folio and keep waiting for more feedback. If instead you are handing back a result without starting another long-poll, run \`folio-axi reply ${cmdPath(file)} --agent-reply "<message for the user>"\` to get an acceptance receipt. ${POLL_AGENT_REPLY_RULE} ${POLL_AGENT_REPLY_NEXT_POINTER} If the user ends the session, stop polling and do not reopen it by re-running \`folio-axi ${cmdPath(file)}\` unless the user asks for further review or something genuinely important needs their visual attention - deliver routine updates directly in this conversation instead. When reopening is warranted, run \`folio-axi ${cmdPath(file)} --reopen\`.`,
   };
 }
 
 // Folio: the browser only opens on this machine. The owner often drives it from another device,
 // where nothing appears, so a link that device can open is passed on once the poll is running.
 // A loopback link is useless elsewhere and stays out, as upstream intended.
-function openLinkSentence(url, status) {
+function openLinkSentence(url, status, remoteUrl) {
+  if (remoteUrl) {
+    return ` Once the poll is running, include the review link ${remoteUrl} in your message to the user. It opens this page from any device, and whoever has it can review the page.`;
+  }
   if (status === "ready") {
     return ` Folio could not launch a browser, so no browser window opened: once the poll is running, give the user the review link ${url} in your message.`;
   }
@@ -539,6 +546,7 @@ async function openCommand(args) {
     agent: detectInvokingAgent(process.env),
     selfPaintWarning,
     networkWarning: response.network_warning,
+    remoteUrl: response.remote_url,
   });
 }
 
@@ -887,6 +895,8 @@ function createFeedbackNextStep(file, artifactFailures, sessionEnded, endedBy, p
   const attachmentNote = prompts.some((prompt) => Array.isArray(prompt?.attachments) && prompt.attachments.length)
     ? `Some prompts carry image attachments the user added: each is an object in the prompt's \`attachments\` array with an absolute local \`path\` (plus id, mime, and dimensions). Open those image files to see what the user is referring to. `
     : "";
+  // Folio: a review link lets someone other than the user write these prompts.
+  const linkNote = prompts.some((prompt) => prompt?.via === "link") ? `${REVIEW_LINK_RULE} ` : "";
   // Folio: note threads. Only an agent that can still reply on the page is told how.
   const threadNote =
     (sessionEnded && endedBy !== "user") || !prompts.some((prompt) => prompt?.note)
@@ -904,13 +914,13 @@ function createFeedbackNextStep(file, artifactFailures, sessionEnded, endedBy, p
         count > 0
           ? ""
           : ` Only run \`folio-axi ${cmdPath(file)} --reopen\` if the user explicitly asks for further review or something genuinely important needs their visual attention.`;
-      return `${failureNote}${layoutNote}${whiteboardNote}${attachmentNote}${threadNote}This was the last feedback before the user ended the session. Stop polling ${file} and do not reopen it - deliver any remaining updates directly in this conversation instead. \`folio-axi reply ${cmdPath(file)} --agent-reply "<message>"\` also adds your answer to the ended page without reopening it, for a user who still has it open.${reopenNote}`;
+      return `${failureNote}${layoutNote}${whiteboardNote}${attachmentNote}${linkNote}${threadNote}This was the last feedback before the user ended the session. Stop polling ${file} and do not reopen it - deliver any remaining updates directly in this conversation instead. \`folio-axi reply ${cmdPath(file)} --agent-reply "<message>"\` also adds your answer to the ended page without reopening it, for a user who still has it open.${reopenNote}`;
     }
-    return `${failureNote}${layoutNote}${whiteboardNote}${attachmentNote}This was the last feedback before the Folio session ended. Stop polling ${file}. Deliver any remaining updates directly in this conversation, or run \`folio-axi ${cmdPath(file)}\` to open a fresh session if the user needs further visual review.`;
+    return `${failureNote}${layoutNote}${whiteboardNote}${attachmentNote}${linkNote}This was the last feedback before the Folio session ended. Stop polling ${file}. Deliver any remaining updates directly in this conversation, or run \`folio-axi ${cmdPath(file)}\` to open a fresh session if the user needs further visual review.`;
   }
   const prefix =
     count > 0 ? artifactFailuresPrefix(file, artifactFailures) : `Apply the requested changes to ${file}. `;
-  return `${prefix}${layoutNote}${whiteboardNote}${attachmentNote}${threadNote}Do not respond to the user just yet. If you are continuing to wait for feedback, run \`folio-axi poll ${cmdPath(file)} --agent-reply "<message for the user>"\` without --timeout-ms to reply and keep polling. If instead you are handing back a result without starting another long-poll, run \`folio-axi reply ${cmdPath(file)} --agent-reply "<message for the user>"\` to post it and receive an acceptance receipt. ${POLL_AGENT_REPLY_RULE} ${POLL_AGENT_REPLY_NEXT_POINTER} The poll waits silently until the user sends more feedback or ends the session, and only when FOLIO_AXI_DISCONNECT_GRACE_MS is set does it release after every review window stays disconnected past that grace period - never kill it. ${pollExecutionGuidance({ agent })}`;
+  return `${prefix}${layoutNote}${whiteboardNote}${attachmentNote}${linkNote}${threadNote}Do not respond to the user just yet. If you are continuing to wait for feedback, run \`folio-axi poll ${cmdPath(file)} --agent-reply "<message for the user>"\` without --timeout-ms to reply and keep polling. If instead you are handing back a result without starting another long-poll, run \`folio-axi reply ${cmdPath(file)} --agent-reply "<message for the user>"\` to post it and receive an acceptance receipt. ${POLL_AGENT_REPLY_RULE} ${POLL_AGENT_REPLY_NEXT_POINTER} The poll waits silently until the user sends more feedback or ends the session, and only when FOLIO_AXI_DISCONNECT_GRACE_MS is set does it release after every review window stays disconnected past that grace period - never kill it. ${pollExecutionGuidance({ agent })}`;
 }
 
 // The narrow fatal path. Ordinary layout findings never reach the poll: they wait in the user's
@@ -953,6 +963,54 @@ async function endCommand(args) {
     body: JSON.stringify({ file: absolute }),
   });
   return { session: { file: absolute, status: response.status || "ended" } };
+}
+
+// Folio: review from the internet (src/remote-review.js). The status, one page's link, or new links in
+// place of the old ones.
+async function remoteCommand(args) {
+  const reset = args[0] === "reset";
+  const rest = reset ? args.slice(1) : args;
+  const all = rest.includes("--all");
+  const file = firstPositionalArg(rest);
+  if (reset ? Boolean(file) === all : all) {
+    throw new AxiError(
+      reset ? "remote reset needs one HTML file, or --all" : "--all belongs to `folio-axi remote reset`",
+      "VALIDATION_ERROR",
+      ["Run `folio-axi remote reset <html-file>` or `folio-axi remote reset --all`"],
+    );
+  }
+  const absolute = file ? await canonicalExistingFile(file) : "";
+  const baseUrl = await ensureServer();
+  if (reset) {
+    const response = await fetchJson(`${baseUrl}/api/remote/reset`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(all ? { all: true } : { file: absolute }),
+    });
+    return {
+      remote: { status: "reset", ...(all ? { pages: "all" } : { file: absolute }) },
+      ...(response.link ? { link: response.link } : {}),
+      help: [
+        all
+          ? "Every link given out before this no longer works. Run `folio-axi remote <html-file>` for a page's new link"
+          : "The page's old link no longer works. Send the new one to the people who should still review it",
+      ],
+    };
+  }
+  const { link, ...remote } = await fetchJson(
+    `${baseUrl}/api/remote${absolute ? `?file=${encodeURIComponent(absolute)}` : ""}`,
+  );
+  return {
+    remote,
+    ...(link ? { link } : {}),
+    help: [
+      remote.status === "off"
+        ? `Review links for the internet are not set up. The owner puts remoteUrl, remoteListen and remoteProxy in ${path.join(stateDir(), "config.json")}; no restart is needed`
+        : link
+          ? "Whoever has this link can read and review this page, and nothing else. Run `folio-axi remote reset <html-file>` to replace it"
+          : "Run `folio-axi remote <html-file>` for the review link of an open page",
+    ],
+  };
 }
 
 async function canonicalExistingFile(file) {
@@ -3088,7 +3146,7 @@ export function getCommandHelp(command, { agent = "generic" } = {}) {
 }
 
 function createTopLevelHelp({ agent = "generic" } = {}) {
-  return `folio-axi - Folio AXI\n\nUsage:\n  folio-axi [--all]\n  folio-axi <html-file> [--no-open] [--no-gate] [--reopen]\n  folio-axi poll <html-file> [--owner <label>] [--takeover] [--agent-reply "..."] [--agent-reply-file <path>] [--to <note>]\n  folio-axi reply <html-file> (--agent-reply "..." | --agent-reply-file <path>) [--to <note>]\n  folio-axi end <html-file>\n  folio-axi export <html-file> [--out <path>]\n  folio-axi share <html-file> [--private | --password <pw>] [--token <t>]\n  folio-axi share <html-file> --site <site_id> --update-key <key> [--private | --password <pw>]\n  folio-axi share --unpublish --site <site_id> --update-key <key>\n  folio-axi stop\n  folio-axi playbook [playbook_id]\n  folio-axi design\n  folio-axi libraries [--search <text>] [--library <id>]\n  folio-axi setup hooks [--write]\n  folio-axi doctor\n  folio-axi hook <session-start|stop|wake|prompt-submit|session-end>\n\n${DESIGN_SYSTEM_HINT}\n\nNote: poll long-polls until the user sends feedback or ends the session, staying silent while it waits - never kill it. Layout issues the browser detects are passive: they collect in the user's Layout issues inbox in the Folio top bar and reach the agent only when the user selects them and queues the fixes, as an ordinary tag "layout-warnings" prompt. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ agent })} ${POLL_SEND_AND_END_RULE} Use \`folio-axi reply\` when handing a result back without waiting for more feedback: it exits 0 only after the server accepts the reply, so the board stops showing Working. \`poll --agent-reply\` posts a reply and then keeps waiting.\n\n`;
+  return `folio-axi - Folio AXI\n\nUsage:\n  folio-axi [--all]\n  folio-axi <html-file> [--no-open] [--no-gate] [--reopen]\n  folio-axi poll <html-file> [--owner <label>] [--takeover] [--agent-reply "..."] [--agent-reply-file <path>] [--to <note>]\n  folio-axi reply <html-file> (--agent-reply "..." | --agent-reply-file <path>) [--to <note>]\n  folio-axi end <html-file>\n  folio-axi export <html-file> [--out <path>]\n  folio-axi share <html-file> [--private | --password <pw>] [--token <t>]\n  folio-axi share <html-file> --site <site_id> --update-key <key> [--private | --password <pw>]\n  folio-axi share --unpublish --site <site_id> --update-key <key>\n  folio-axi stop\n  folio-axi playbook [playbook_id]\n  folio-axi design\n  folio-axi libraries [--search <text>] [--library <id>]\n  folio-axi setup hooks [--write]\n  folio-axi remote [<html-file>]\n  folio-axi remote reset (<html-file> | --all)\n  folio-axi doctor\n  folio-axi hook <session-start|stop|wake|prompt-submit|session-end>\n\n${DESIGN_SYSTEM_HINT}\n\nNote: poll long-polls until the user sends feedback or ends the session, staying silent while it waits - never kill it. Layout issues the browser detects are passive: they collect in the user's Layout issues inbox in the Folio top bar and reach the agent only when the user selects them and queues the fixes, as an ordinary tag "layout-warnings" prompt. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ agent })} ${POLL_SEND_AND_END_RULE} Use \`folio-axi reply\` when handing a result back without waiting for more feedback: it exits 0 only after the server accepts the reply, so the board stops showing Working. \`poll --agent-reply\` posts a reply and then keeps waiting.\n\n`;
 }
 
 function createCommandHelp({ agent = "generic" } = {}) {
@@ -3096,6 +3154,7 @@ function createCommandHelp({ agent = "generic" } = {}) {
     open: `Usage: folio-axi <html-file> [--no-open] [--no-gate] [--reopen]\n\nOpen or resume a Folio review session for an HTML artifact. Use --no-open when you need to ensure the server/session exists without opening another browser window. Use --no-gate to skip the open-time layout curtain for this browser open. While the user-ended record exists, this refuses to reopen it and returns guidance instead - pass --reopen when the user asks for further review or something important needs their visual attention. Eligible records are pruned at startup after FOLIO_AXI_ENDED_RETENTION_DAYS (default 7 days), after which a plain open starts a fresh session. Sessions ended by the agent (\`folio-axi end\`) reopen normally without the flag.\n`,
     poll: `Usage: folio-axi poll <html-file> [--owner <label>] [--takeover] [--agent-reply "..."] [--agent-reply-file <path>] [--to <note>]\n\nThis command exclusively long-polls for queued user prompts. Pass --owner <label> to make the active listener visible in session listings; --takeover displaces an existing listener, which receives LISTENER_REPLACED. A second poll without --takeover fails with LISTENER_ACTIVE instead of silently returning waiting.\n\nThis command long-polls indefinitely for queued user prompts. It stays silent while it waits - that is normal, never kill it. Browser-detected layout issues do NOT return this poll: they are filed passively in the user's Layout issues inbox and arrive as an ordinary tag "layout-warnings" prompt only after the user selects them and queues the fixes. Warning lifecycle: an issue stays unresolved and counted while queued, becomes recurring if a newer artifact revision still shows it, and is resolved only after a newer artifact load plus a complete diagnostic pass at the same viewport no longer detects it. A failed or incomplete pass preserves it as unverified rather than clearing it. The only response that arrives without user action is artifact_failures - a fatal failure that made the review surface itself unusable. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ agent })} Use --agent-reply after applying prior feedback to display a concise response in Folio before waiting again. When you are handing a result back and are not about to long-poll, run \`folio-axi reply <html-file> --agent-reply "..."\` instead: that command exits 0 only after the server accepts the reply, so the board stops showing Working without this poll staying open. ${POLL_AGENT_REPLY_RULE} ${POLL_AGENT_REPLY_HELP_POINTER} Do not combine --agent-reply with --agent-reply-file. ${NOTE_THREAD_RULE} --to needs --agent-reply or --agent-reply-file.\n\nExamples:\n  folio-axi poll report.html --agent-reply "Renamed the payment step."\n  folio-axi poll report.html --agent-reply "Left the footer: it is generated." --to n4\n  folio-axi poll report.html --agent-reply-file reply.md\n  folio-axi poll report.html --agent-reply-file -\n\n${POLL_SEND_AND_END_RULE}\n`,
     reply: `Usage: folio-axi reply <html-file> (--agent-reply "..." | --agent-reply-file <path>) [--to <note>]\n\nPost an agent reply to the open Folio session and exit once the server confirms it was accepted. Exit 0 only when the server answers that the reply was sent, which is when the board stops showing Working. If that answer does not arrive within ${AGENT_REPLY_RECEIPT_TIMEOUT_MS / 1000} seconds, exit non-zero with a timeout error. Use this when you are handing a result back and are not about to wait for more feedback. A reply without --to also marks every note the poll delivered to you as Done in the reviewer's panel, so reply once you have handled them. With --to <note> the reply appears under that note and marks only that note's thread Done; the output lists the delivered notes still without an answer, and the board keeps showing Working until none is left. A note that is not on the page is refused with NOT_FOUND and nothing is posted.\n\nUse \`folio-axi poll <html-file> --agent-reply "..."\` instead when the reply should be followed by a long-poll. That command posts the reply and then keeps waiting, so it does not exit when the reply is accepted.\n\nPass exactly one of --agent-reply or --agent-reply-file. ${POLL_AGENT_REPLY_RULE} ${POLL_AGENT_REPLY_HELP_POINTER} Do not combine the two flags. An empty reply is refused. ${NOTE_THREAD_RULE}\n\nExamples:\n  folio-axi reply report.html --agent-reply "Renamed the payment step."\n  folio-axi reply report.html --agent-reply "Kept the old name: the API uses it." --to n3\n  folio-axi reply report.html --agent-reply-file reply.md\n  folio-axi reply report.html --agent-reply-file -\n`,
+    remote: `Usage: folio-axi remote [<html-file>]\n       folio-axi remote reset (<html-file> | --all)\n\nReview links for the internet. Each page has its own long link, and whoever has it can read that page and send feedback on it from any device, with no sign-in; the link shows no other page and controls nothing else. With no file, print whether links work, the address and listener they use, and the last request that was refused. With a file, also print that page's link. \`reset\` replaces the link of one page, or of every page with --all: the old ones stop working at once and open tabs lose their connection.\n\nLinks work once the owner sets remoteUrl, remoteListen and remoteProxy in config.json in the state directory and points an HTTPS reverse proxy at that listener. Feedback sent through a link carries \`via: link\`.\n\nExamples:\n  folio-axi remote\n  folio-axi remote .folio/plan.html\n  folio-axi remote reset .folio/plan.html\n`,
     doctor: `Usage: folio-axi doctor\n\nCheck the path feedback takes from a review page to this agent session, and change nothing: the five Claude Code hooks are in ~/.claude/settings.json and the checkout they run still exists (a missing wake hook is only a warning, since it is a safety net behind the poll, and FOLIO_AXI_WAKE_HOOK=0 stops asking for it; installing hooks needs the owner's approval); a server of this installation answers, and its version against this CLI's; FOLIO_SESSION_ID is set in this shell; FOLIO_AXI_HOST (or the host in config.json) is an address the server serves; and which open pages of the current folder no poll is waiting on (only a poll counts: a waiting wake hook does not). It only reads: it never starts or replaces a server, never takes or queues feedback, and writes no file, so it cannot wake a poll. A server that is not running is reported, not counted as a failure, because the next open starts it. Exit 0 when no check failed, 1 when one did, 2 on bad usage.\n`,
     update: `Usage: folio-axi update\n\nFolio is not published to npm, so it does not update itself. This prints the checkout to update: run \`git pull\` and then \`pnpm run build\` there, and \`folio-axi stop\` so the next open starts the new server. It never contacts the npm registry.\n`,
     end: `Usage: folio-axi end <html-file>\n\nEnd a Folio session as the agent. A session ended this way still reopens normally on the next \`folio-axi <html-file>\`, unlike a user ending it from the browser, which requires --reopen while the ended record exists. Eligible records are pruned at startup after FOLIO_AXI_ENDED_RETENTION_DAYS (default 7 days), after which a plain open starts a fresh session.\n`,

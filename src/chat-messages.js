@@ -51,7 +51,7 @@ const LIST_FENCE_OPEN = /^(\s*)(```|~~~)(?!.*\2)/;
 const LONG_INLINE_CODE = 24;
 const HEADING = /^(#{1,6})\s+(.+?)(?:\s+#+)?\s*$/;
 
-function escapeHtml(value) {
+export function escapeHtml(value) {
   return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 

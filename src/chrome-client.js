@@ -4,6 +4,12 @@ const sessionDataElement = document.getElementById("lavish-session");
 const sessionData = JSON.parse(sessionDataElement?.textContent || "{}");
 const key = String(sessionData.key || "");
 const filePath = String(sessionData.file || "");
+// Folio: this page was opened by its review link (src/remote-review.js). The address bar keeps the
+// link itself, which is the address that can be passed on without taking the review from this tab.
+const viaLink = sessionData.viaLink === true;
+if (viaLink && location.pathname.endsWith("/review")) {
+  window.history.replaceState(null, "", location.pathname.slice(0, -"/review".length) + location.search);
+}
 // Folio: publishing goes to the owner's own share server instead of ht-ml.app.
 const shareSelfHosted = sessionData.shareSelfHosted === true;
 const queueStorageKey = "folio-axi:queued:" + key;
@@ -1184,8 +1190,9 @@ function replaceExpiredThumbnail(event) {
 
 chatLog.addEventListener("error", replaceExpiredThumbnail, true);
 
-const UNSENT_OWNERSHIP_COPY =
-  "Unsent notes are saved with this review, so opening it again in a new tab, window or device brings them back.";
+const UNSENT_OWNERSHIP_COPY = viaLink
+  ? "Unsent notes stay in this browser tab until you send them."
+  : "Unsent notes are saved with this review, so opening it again in a new tab, window or device brings them back.";
 const DEFAULT_SEND_HINT = "Nothing queued in this tab. " + UNSENT_OWNERSHIP_COPY;
 const EMPTY_SEND_HINT_HOLD_MS = 9000;
 // Sent to the agent when Send & End has nothing else to deliver, so both stay English. The
@@ -6042,7 +6049,8 @@ events.set("layout-warnings", (data) => setLayoutWarnings(data.warnings || []));
 events.set("ended", () => markSessionEnded());
 connectLiveEvents();
 
-draftTabId = loadDraftTabId();
+// Folio: the server keeps no unsent notes for a review link, so this tab saves none there.
+draftTabId = viaLink ? "" : loadDraftTabId();
 const restoredDraftCount = adoptStoredDrafts();
 // Notes the server does not hold yet (a tab opened before drafts were kept) go up at once.
 saveDraftsNow();

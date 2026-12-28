@@ -1,0 +1,581 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
+import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { createOpenOutput, createPollOutput } from "../src/cli.js";
+import { formatHookFeedback, REVIEW_LINK_RULE } from "../src/hooks.js";
+import { withConfiguredServerSettings } from "../src/paths.js";
+import { createRemoteLinks, resolveRemoteAccess } from "../src/remote-review.js";
+import { serve } from "../src/server.js";
+
+// Folio: review from the internet. The link is the key: whoever has a page's link reads and reviews
+// that page, and reaches nothing else.
+
+const PUBLIC_HOST = "review.example.test:8443";
+const PUBLIC_ORIGIN = `https://${PUBLIC_HOST}`;
+const ENV = {
+  FOLIO_AXI_REMOTE_URL: PUBLIC_ORIGIN,
+  FOLIO_AXI_REMOTE_LISTEN: "127.0.0.1:0",
+};
+
+/**
+ * @param {number} port
+ * @param {string} requestPath
+ * @param {{ method?: string, headers?: Record<string, string>, body?: any, host?: string }} [init]
+ */
+function send(port, requestPath, { method = "GET", headers = {}, body, host = PUBLIC_HOST } = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body);
+    const request = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path: requestPath,
+        method,
+        agent: false,
+        headers: {
+          host,
+          ...(payload === undefined
+            ? {}
+            : { "content-type": "application/json", "content-length": Buffer.byteLength(payload) }),
+          ...headers,
+        },
+      },
+      (response) => {
+        let text = "";
+        response.setEncoding("utf8");
+        response.on("data", (chunk) => (text += chunk));
+        response.on("end", () =>
+          resolve({
+            status: response.statusCode,
+            headers: response.headers,
+            text,
+            json: () => JSON.parse(text),
+          }),
+        );
+      },
+    );
+    request.on("error", reject);
+    request.end(payload);
+  });
+}
+
+// The status line a WebSocket upgrade is answered with.
+function upgrade(port, requestPath, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const socket = connect(port, "127.0.0.1", () => {
+      const lines = Object.entries({
+        host: PUBLIC_HOST,
+        connection: "Upgrade",
+        upgrade: "websocket",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+        ...headers,
+      }).map(([name, value]) => `${name}: ${value}`);
+      socket.write(`GET ${requestPath} HTTP/1.1\r\n${lines.join("\r\n")}\r\n\r\n`);
+    });
+    socket.once("data", (chunk) => resolve({ status: Number(chunk.toString().split(" ")[1]), socket }));
+    socket.once("error", reject);
+    socket.once("close", () => reject(new Error("closed before an answer")));
+  });
+}
+
+const cookieFrom = (response) => String(response.headers["set-cookie"]?.[0] || "").split(";")[0];
+const linkPath = (link) => new URL(link).pathname;
+
+async function withServer(options, fn) {
+  const dir = await mkdtemp(path.join(tmpdir(), "folio-remote-"));
+  const state = path.join(dir, "state");
+  await mkdir(state);
+  const start = () =>
+    serve({
+      port: 0,
+      stateFile: path.join(state, "state.json"),
+      version: "9.9.9-test",
+      env: options.env ?? ENV,
+      detectTailscale: null,
+      hosts: ["127.0.0.1"],
+      log: () => {},
+      idleTimeoutMs: options.idleTimeoutMs ?? null,
+    });
+  let server = await start();
+  const context = {
+    dir,
+    state,
+    local: (requestPath, init = {}) => send(server.port, requestPath, { host: `127.0.0.1:${server.port}`, ...init }),
+    async gatePort() {
+      const status = (await context.local("/api/remote")).json();
+      return Number(String(status.listen).split(":").pop());
+    },
+    async open(name, html = "<!doctype html><title>Plan A</title><body>hello</body>") {
+      const file = path.join(dir, name);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, html);
+      return (await context.local("/api/sessions", { method: "POST", body: { file } })).json();
+    },
+    async restart() {
+      await server.close();
+      server = await start();
+    },
+    get server() {
+      return server;
+    },
+  };
+  try {
+    await fn(context);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true, maxRetries: 10 });
+  }
+}
+
+// Opens a page's link the way a browser does and returns what the browser then holds.
+async function visit(gate, link) {
+  const door = await send(gate, linkPath(link));
+  const review = await send(gate, `${linkPath(link)}/review`);
+  return { door, review, data: sessionData(review.text), cookie: cookieFrom(review) };
+}
+
+// What the review page asks before it loads the frame: only the newest tab of a page is given one.
+async function beginLoad(request, key, data, sequence = 1) {
+  const response = await request(`/api/${key}/artifact-loads/begin`, {
+    method: "POST",
+    body: { request_id: `load-${sequence}`, request_sequence: sequence, chrome_load_token: data.chromeLoadToken },
+  });
+  assert.equal(response.status, 200, response.text);
+  const load = response.json();
+  return `?artifact_load_token=${load.artifact_load_token}&artifact_revision=${load.artifact_revision}`;
+}
+
+const sessionData = (html) =>
+  JSON.parse(/<script id="lavish-session" type="application\/json">(.*?)<\/script>/s.exec(html)[1]);
+
+test("the settings are refused, with the reason, unless all of them are usable", () => {
+  assert.deepEqual(resolveRemoteAccess({}), { state: "off" });
+  assert.deepEqual(resolveRemoteAccess({ FOLIO_AXI_REMOTE_LISTEN: "127.0.0.1:1" }), { state: "off" });
+  const on = resolveRemoteAccess(ENV);
+  assert.ok(on.state === "on");
+  assert.equal(on.origin, PUBLIC_ORIGIN);
+  assert.deepEqual(on.proxies, ["127.0.0.1", "::1"]);
+
+  const bad = (env) => {
+    const access = resolveRemoteAccess({ ...ENV, ...env });
+    assert.equal(access.state, "invalid", JSON.stringify(env));
+    return access.problem;
+  };
+  for (const url of [
+    "review.example.test",
+    "http://review.example.test",
+    "https://review.example.test/folio",
+    "https://user:secret@review.example.test",
+    "https://review.example.test/?a=1",
+  ]) {
+    assert.match(bad({ FOLIO_AXI_REMOTE_URL: url }), /remoteUrl/);
+  }
+  for (const listen of ["", "4389", "0.0.0.0:4389", "[::]:4389", "my-pc:4389", "192.168.1.5", "127.0.0.1:99999"]) {
+    assert.match(bad({ FOLIO_AXI_REMOTE_LISTEN: listen }), /remoteListen/);
+  }
+  // Off loopback, anything on the network could reach the listener: the proxy has to be named.
+  assert.match(bad({ FOLIO_AXI_REMOTE_LISTEN: "192.168.1.5:4389" }), /remoteProxy/);
+  for (const proxy of ["nas", "0.0.0.0", "192.168.1.0/24"]) {
+    assert.match(bad({ FOLIO_AXI_REMOTE_LISTEN: "192.168.1.5:4389", FOLIO_AXI_REMOTE_PROXY: proxy }), /remoteProxy/);
+  }
+  const lan = resolveRemoteAccess({
+    ...ENV,
+    FOLIO_AXI_REMOTE_LISTEN: "192.168.1.5:4389",
+    FOLIO_AXI_REMOTE_PROXY: "192.168.1.9 192.168.1.10",
+  });
+  assert.deepEqual(lan.state === "on" && lan.proxies, ["192.168.1.9", "192.168.1.10"]);
+});
+
+test("config.json turns remote review on and off without a restart", async () => {
+  await withServer({ env: {} }, async ({ state, local, open }) => {
+    assert.deepEqual((await local("/api/remote")).json(), { status: "off" });
+    assert.equal((await open("plan.html")).remote_url, undefined);
+
+    const config = { remoteUrl: PUBLIC_ORIGIN, remoteListen: "127.0.0.1:0", remoteProxy: "127.0.0.1" };
+    await writeFile(path.join(state, "config.json"), JSON.stringify(config));
+    assert.equal(withConfiguredServerSettings({}, state).FOLIO_AXI_REMOTE_URL, PUBLIC_ORIGIN);
+    const opened = await open("plan.html");
+    assert.match(opened.remote_url, /^https:\/\/review\.example\.test:8443\/r\/[0-9a-f]{48}$/);
+    assert.equal((await local("/api/remote")).json().status, "on");
+
+    await writeFile(path.join(state, "config.json"), JSON.stringify({ ...config, remoteListen: "0.0.0.0:0" }));
+    const broken = (await local("/api/remote")).json();
+    assert.equal(broken.status, "problem");
+    assert.match(broken.problem, /remoteListen/);
+    const reopened = await open("plan.html");
+    assert.equal(reopened.remote_url, undefined);
+    assert.match(reopened.network_warning, /Review links for the internet do not work/);
+
+    await writeFile(path.join(state, "config.json"), "{}");
+    assert.deepEqual((await local("/api/remote")).json(), { status: "off" });
+  });
+});
+
+test("the link's own address is a preview page that leaves the open review alone", async () => {
+  await withServer({}, async ({ open, gatePort, local }) => {
+    const page = await open("plan.html", "<!doctype html><title>Plan <A> & B</title><body>secret text</body>");
+    const gate = await gatePort();
+    const tab = sessionData((await local(`/session/${page.key}`)).text);
+
+    const door = await send(gate, linkPath(page.remote_url), { headers: { "accept-language": "vi" } });
+    assert.equal(door.status, 200);
+    assert.match(door.text, /<title>Duyệt trang: Plan/);
+    assert.match(door.text, /property="og:title"/);
+    assert.doesNotMatch(door.text, /secret text/);
+    assert.doesNotMatch(door.text, /<A>/);
+    assert.equal(door.headers["set-cookie"], undefined);
+    assert.match(door.headers["x-robots-tag"], /noindex/);
+
+    // The tab that was open can still load its page: nobody took the review from it.
+    const query = await beginLoad(local, page.key, tab);
+    assert.equal((await local(`/artifact/${page.key}/index.html${query}`)).status, 200);
+  });
+});
+
+test("whoever has the link reads the page and sends feedback, marked as coming from the link", async () => {
+  await withServer({}, async ({ open, gatePort, local }) => {
+    const page = await open("plan.html");
+    const gate = await gatePort();
+    const { review, data, cookie } = await visit(gate, page.remote_url);
+    assert.equal(review.status, 200);
+    assert.equal(data.viaLink, true);
+    for (const set of review.headers["set-cookie"]) {
+      assert.match(set, /^__Secure-folio-link=/);
+      assert.match(set, /; Secure; HttpOnly; SameSite=Lax$/);
+      assert.ok(set.includes(page.key) || set.includes("Path=/api/whiteboard-libraries"), set);
+    }
+
+    // The frame: its navigation carries the cookie, and lands on an address that needs none.
+    const asReviewer = (requestPath, init) =>
+      send(gate, requestPath, { ...init, headers: { cookie, origin: PUBLIC_ORIGIN } });
+    const query = await beginLoad(asReviewer, page.key, data);
+    const moved = await send(gate, `/artifact/${page.key}/index.html${query}`, { headers: { cookie } });
+    assert.equal(moved.status, 302);
+    const framed = await send(gate, moved.headers.location);
+    assert.equal(framed.status, 200);
+    assert.match(framed.text, /hello/);
+    assert.match(framed.headers["content-security-policy"], /sandbox/);
+    assert.equal(framed.headers["referrer-policy"], "no-referrer");
+    const sdk = /src="(\/sdk\.js[^"]+)"/.exec(framed.text)[1];
+    assert.equal((await send(gate, sdk)).status, 200);
+
+    const sent = await send(gate, `/api/${page.key}/prompts`, {
+      method: "POST",
+      headers: { cookie, origin: PUBLIC_ORIGIN },
+      body: { prompts: [{ uid: "1", prompt: "Looks good", tag: "message", via: "owner" }] },
+    });
+    assert.equal(sent.status, 200, sent.text);
+    // The same browser on this machine cannot claim the mark, and does not get it.
+    const own = await local(`/api/${page.key}/prompts`, {
+      method: "POST",
+      headers: { origin: `http://127.0.0.1:${new URL(page.url).port}` },
+      body: { prompts: [{ uid: "2", prompt: "Mine", tag: "message", via: "link" }] },
+    });
+    assert.equal(own.status, 200, own.text);
+
+    const polled = (await local(`/api/poll?file=${encodeURIComponent(page.file)}&timeoutMs=1000`)).json();
+    assert.deepEqual(
+      polled.prompts.map((prompt) => [prompt.prompt, prompt.via]),
+      [
+        ["Looks good", "link"],
+        ["Mine", undefined],
+      ],
+    );
+  });
+});
+
+test("a request needs the page's own live link, and only reaches what a review needs", async () => {
+  await withServer({}, async ({ open, gatePort, server }) => {
+    const mine = await open("mine.html");
+    const other = await open("other.html", "<!doctype html><title>Other</title><body>private</body>");
+    const gate = await gatePort();
+    const { cookie } = await visit(gate, mine.remote_url);
+    const token = linkPath(mine.remote_url).slice("/r/".length);
+
+    // No list, no other page, no guessed or altered link.
+    const closed = ["/", `/session/${mine.key}`, `/session/${other.key}`, "/r/", `/r/${mine.key}${"0".repeat(32)}`];
+    closed.push(`/r/${other.key}${token.slice(16)}`, `/r/${token}/review/x`, `/r/${token.toUpperCase()}`);
+    for (const requestPath of closed) {
+      const refused = await send(gate, requestPath, { headers: { cookie } });
+      assert.equal(refused.status, 404, requestPath);
+      assert.doesNotMatch(refused.text, /other\.html|private/i);
+    }
+    for (const requestPath of [`/api/${other.key}/export`, `/artifact/${other.key}/index.html`]) {
+      assert.equal((await send(gate, requestPath, { headers: { cookie } })).status, 401, requestPath);
+    }
+    assert.equal((await send(gate, `/api/${mine.key}/export`)).status, 401);
+    // One page's read-only address does not open another page's files.
+    const frame = await send(gate, `/artifact/${mine.key}/index.html`, { headers: { cookie } });
+    const assetToken = frame.headers.location.split("/")[2];
+    assert.notEqual(assetToken, token);
+    assert.equal((await send(gate, `/a/${assetToken}/artifact/${other.key}/index.html`)).status, 404);
+    assert.equal((await send(gate, `/r/${assetToken}`)).status, 404);
+
+    // The CLI's control routes, the poll above all, do not exist here.
+    /** @type {[string, string, any?][]} */
+    const control = [
+      ["POST", "/shutdown", {}],
+      ["POST", "/api/sessions", { file: mine.file }],
+      ["GET", `/api/poll?file=${encodeURIComponent(mine.file)}&timeoutMs=1`],
+      ["POST", `/api/${mine.key}/ack`, { delivery_id: "x" }],
+      ["POST", `/api/${mine.key}/agent-reply`, { text: "x" }],
+      ["POST", "/api/agent-session", {}],
+      ["GET", "/api/agent-wait?session_id=x"],
+      ["POST", "/api/end", { file: mine.file }],
+      ["GET", "/api/remote"],
+      ["POST", "/api/remote/reset", { all: true }],
+    ];
+    for (const [method, requestPath, body] of control) {
+      const refused = await send(gate, requestPath, { method, body, headers: { cookie, origin: PUBLIC_ORIGIN } });
+      assert.equal(refused.status, 404, `${method} ${requestPath}`);
+    }
+    for (const [method, action] of [
+      ["POST", "share"],
+      ["PUT", "drafts"],
+      ["POST", "artifact-failures"],
+    ]) {
+      const refused = await send(gate, `/api/${mine.key}/${action}`, {
+        method,
+        body: { tab: "t", seq: 1, queue: [] },
+        headers: { cookie, origin: PUBLIC_ORIGIN },
+      });
+      assert.equal(refused.status, 403, action);
+    }
+
+    // Another site cannot send with this browser's cookie, and neither can a request that names none.
+    for (const headers of [{ cookie, origin: "https://evil.example" }, { cookie }, { cookie, origin: "null" }]) {
+      const refused = await send(gate, `/api/${mine.key}/prompts`, {
+        method: "POST",
+        headers,
+        body: { prompts: [{ prompt: "x", tag: "message" }] },
+      });
+      assert.equal(refused.status, 403, JSON.stringify(headers));
+    }
+
+    // Another name, and request lines a proxy should never forward.
+    assert.equal((await send(gate, linkPath(mine.remote_url), { host: "127.0.0.1:4388" })).status, 421);
+    for (const requestPath of ["//evil.example/x", `http://127.0.0.1:${server.port}/`, "/a\\b", "/x#y"]) {
+      assert.equal((await send(gate, requestPath, { headers: { cookie } })).status, 400, requestPath);
+    }
+
+    // Outside, the health answer names nothing about this machine.
+    assert.deepEqual((await send(gate, "/health")).json(), { ok: true, app: "folio-axi" });
+  });
+});
+
+test("live events need the page's link and this site's origin", async () => {
+  await withServer({}, async ({ open, gatePort }) => {
+    const mine = await open("mine.html");
+    const other = await open("other.html");
+    const gate = await gatePort();
+    const { cookie } = await visit(gate, mine.remote_url);
+    const accepted = await upgrade(gate, `/events/${mine.key}`, { cookie, origin: PUBLIC_ORIGIN });
+    assert.equal(accepted.status, 101);
+    accepted.socket.destroy();
+    for (const [requestPath, headers] of [
+      [`/events/${mine.key}`, { origin: PUBLIC_ORIGIN }],
+      [`/events/${mine.key}`, { cookie, origin: "https://evil.example" }],
+      [`/events/${mine.key}`, { cookie }],
+      [`/events/${other.key}`, { cookie, origin: PUBLIC_ORIGIN }],
+    ]) {
+      const refused = await upgrade(gate, requestPath, headers);
+      assert.equal(refused.status, 403, `${requestPath} ${JSON.stringify(headers)}`);
+      refused.socket.destroy();
+    }
+  });
+});
+
+test("a link holder sees the page's name, not where it lives or what another tab has not sent", async () => {
+  await withServer({}, async ({ open, gatePort, local, dir }) => {
+    const page = await open("private-folder/plan.html");
+    const saved = await local(`/api/${page.key}/drafts`, {
+      method: "PUT",
+      headers: { origin: `http://127.0.0.1:${new URL(page.url).port}` },
+      body: { tab: "tab-1", seq: 1, queue: [{ prompt: "half a thought", tag: "message", prompt_id: "p-1" }] },
+    });
+    assert.equal(saved.status, 200, saved.text);
+    assert.match((await local(`/session/${page.key}`)).text, /half a thought/);
+
+    const { review, data } = await visit(await gatePort(), page.remote_url);
+    assert.equal(data.file, "plan.html");
+    assert.equal(data.project.path, "");
+    assert.deepEqual(data.initialDrafts, []);
+    assert.doesNotMatch(review.text, /half a thought/);
+    for (const text of [dir, dir.replaceAll("\\", "/"), dir.replaceAll("\\", "\\\\")]) {
+      assert.ok(!review.text.includes(text), text);
+    }
+    assert.match(review.text, /Unsent notes stay in this browser tab until you send them\./);
+    assert.match(review.text, /id="shareArtifact" type="button" hidden/);
+  });
+});
+
+test("beside the page, only what it draws with or points at is served", async () => {
+  await withServer({}, async ({ dir, open, gatePort }) => {
+    const page = await open(
+      "reports/plan.html",
+      '<!doctype html><title>P</title><link rel="stylesheet" href="look.css"><a href="data/figures.csv?v=1">data</a><a href="other.html">x</a>',
+    );
+    const reports = path.join(dir, "reports");
+    await mkdir(path.join(reports, "data"));
+    for (const name of ["look.css", "data/figures.csv", "data/salaries.csv", "other.html", ".env", "notes.md"]) {
+      await writeFile(path.join(reports, name), "content of " + name);
+    }
+    const gate = await gatePort();
+    const { cookie } = await visit(gate, page.remote_url);
+    const frame = await send(gate, `/artifact/${page.key}/index.html`, { headers: { cookie } });
+    const base = frame.headers.location.replace(/index\.html$/, "");
+    const statuses = {};
+    for (const name of [
+      "look.css",
+      "data/figures.csv",
+      "data/salaries.csv",
+      "other.html",
+      "plan.html",
+      ".env",
+      "notes.md",
+      "notes.md::$DATA",
+      "look.css%5C..%5Cnotes.md",
+      "..%2Fstate%2Fstate.json",
+      "../state/state.json",
+    ]) {
+      statuses[name] = (await send(gate, base + name)).status;
+    }
+    assert.deepEqual(statuses, {
+      "look.css": 200,
+      "data/figures.csv": 200,
+      "data/salaries.csv": 404,
+      "other.html": 404,
+      "plan.html": 404,
+      ".env": 404,
+      "notes.md": 404,
+      "notes.md::$DATA": 404,
+      "look.css%5C..%5Cnotes.md": 404,
+      "..%2Fstate%2Fstate.json": 404,
+      "../state/state.json": 404,
+    });
+  });
+});
+
+test("a link survives a restart, and a reset ends it with everything opened from it", async () => {
+  await withServer({}, async (context) => {
+    const mine = await context.open("mine.html");
+    const other = await context.open("other.html");
+    await context.restart();
+    const gate = await context.gatePort();
+    const { cookie } = await visit(gate, mine.remote_url);
+    const frame = await send(gate, `/artifact/${mine.key}/index.html`, { headers: { cookie } });
+    const events = await upgrade(gate, `/events/${mine.key}`, { cookie, origin: PUBLIC_ORIGIN });
+    assert.equal(events.status, 101);
+    const dropped = new Promise((resolve) => events.socket.once("close", resolve));
+
+    const reset = (await context.local("/api/remote/reset", { method: "POST", body: { file: mine.file } })).json();
+    assert.notEqual(reset.link, mine.remote_url);
+    await dropped;
+    assert.equal((await send(gate, linkPath(mine.remote_url))).status, 404);
+    assert.equal((await send(gate, `/api/${mine.key}/export`, { headers: { cookie } })).status, 401);
+    assert.equal((await send(gate, frame.headers.location)).status, 404);
+    assert.equal((await send(gate, linkPath(reset.link))).status, 200);
+    assert.equal((await send(gate, linkPath(other.remote_url))).status, 200);
+
+    await context.local("/api/remote/reset", { method: "POST", body: { all: true } });
+    for (const link of [reset.link, other.remote_url]) {
+      assert.equal((await send(gate, linkPath(link))).status, 404);
+    }
+    const stored = JSON.parse(await readFile(path.join(context.state, "remote-links.json"), "utf8"));
+    assert.match(stored.secret, /^[0-9a-f]{64}$/);
+    assert.doesNotMatch(await readFile(path.join(context.state, "state.json"), "utf8"), new RegExp(stored.secret));
+  });
+});
+
+test("links are handed out only to this machine's own programs", async () => {
+  await withServer({}, async ({ open, local, server }) => {
+    const page = await open("plan.html");
+    const query = `/api/remote?file=${encodeURIComponent(page.file)}`;
+    assert.equal((await local(query)).json().link, page.remote_url);
+    assert.equal((await local("/api/remote?file=missing.html")).status, 404);
+    for (const headers of [
+      { referer: `http://127.0.0.1:${server.port}/session/${page.key}` },
+      { "x-forwarded-for": "203.0.113.9" },
+    ]) {
+      assert.equal((await local(query, { headers })).status, 403, JSON.stringify(headers));
+    }
+  });
+});
+
+test("a machine that is not the proxy is cut off, and the status says who it was", async () => {
+  await withServer({ env: { ...ENV, FOLIO_AXI_REMOTE_PROXY: "192.0.2.10" } }, async ({ gatePort, local }) => {
+    const gate = await gatePort();
+    await assert.rejects(send(gate, "/health"));
+    const status = (await local("/api/remote")).json();
+    assert.equal(status.last_refused.reason, "not the configured proxy");
+    assert.equal(status.last_refused.address, "127.0.0.1");
+  });
+});
+
+test("a server that serves links does not stop for being idle", async () => {
+  await withServer({ idleTimeoutMs: 60 }, async ({ open, gatePort }) => {
+    const page = await open("plan.html");
+    const gate = await gatePort();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal((await send(gate, linkPath(page.remote_url))).status, 200);
+  });
+});
+
+test("a taken port is reported and does not stop the server", async () => {
+  await withServer({}, async ({ gatePort }) => {
+    const taken = await gatePort();
+    await withServer({ env: { ...ENV, FOLIO_AXI_REMOTE_LISTEN: `127.0.0.1:${taken}` } }, async ({ local, open }) => {
+      const status = (await local("/api/remote")).json();
+      assert.equal(status.status, "problem");
+      assert.match(status.problem, /EADDRINUSE/);
+      assert.equal((await open("plan.html")).remote_url, undefined);
+    });
+  });
+});
+
+test("an unreadable secret file gives new links instead of guessable ones", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "folio-remote-links-"));
+  try {
+    const file = path.join(dir, "remote-links.json");
+    await writeFile(file, '{"secret":""}');
+    const links = createRemoteLinks(file);
+    const key = "0123456789abcdef";
+    assert.equal(links.linkToken(key), "");
+    assert.equal(links.keyForLink(""), "");
+    assert.equal(links.keyForLink(key), "");
+    await links.prepare();
+    assert.equal(links.keyForLink(links.linkToken(key)), key);
+    assert.equal(links.keyForLink(links.assetToken(key)), "");
+    assert.equal(createRemoteLinks(file).linkToken(key), links.linkToken(key));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the agent is told where the link is and how to treat what came through it", () => {
+  const link = `${PUBLIC_ORIGIN}/r/${"a".repeat(48)}`;
+  const opened = createOpenOutput({
+    file: "/x/plan.html",
+    url: "http://127.0.0.1:4388/session/k",
+    status: "opened",
+    remoteUrl: link,
+  });
+  assert.equal(opened.session.remote_url, link);
+  assert.ok(opened.next_step.includes(`include the review link ${link}`));
+  const plain = createOpenOutput({ file: "/x/plan.html", url: "http://127.0.0.1:4388/session/k", status: "opened" });
+  assert.equal("remote_url" in plain.session, false);
+
+  const batch = (via) => ({ status: "feedback", prompts: [{ uid: "1", prompt: "ok", ...(via ? { via } : {}) }] });
+  for (const via of ["", "link"]) {
+    const polled = createPollOutput({ file: "/x/plan.html", response: batch(via) });
+    assert.equal(polled.next_step.includes(REVIEW_LINK_RULE), via === "link");
+    const hooked = formatHookFeedback("/x/plan.html", batch(via));
+    assert.equal(hooked.text.includes(REVIEW_LINK_RULE), via === "link");
+  }
+});

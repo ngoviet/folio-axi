@@ -84,6 +84,9 @@ const SERVER_SETTINGS_IN_CONFIG_FILE = {
   staleOpenDays: "FOLIO_AXI_STALE_OPEN_DAYS",
   linkHost: "FOLIO_AXI_LINK_HOST",
   allowedHosts: "FOLIO_AXI_ALLOWED_HOSTS",
+  remoteUrl: "FOLIO_AXI_REMOTE_URL",
+  remoteListen: "FOLIO_AXI_REMOTE_LISTEN",
+  remoteProxy: "FOLIO_AXI_REMOTE_PROXY",
 };
 
 /**

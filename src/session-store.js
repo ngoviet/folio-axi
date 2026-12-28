@@ -344,8 +344,11 @@ export class SessionStore {
     if (!restoring) {
       let noteSeq = lastNoteNumber(session);
       for (const prompt of acceptedPrompts) {
-        // Only a restore keeps a note id it was handed: the server numbers new notes itself.
+        // Only a restore keeps a note id it was handed: the server numbers new notes itself. The same
+        // goes for the mark of a prompt that came through the page's review link.
         delete prompt.note;
+        if (options.viaLink === true) prompt.via = "link";
+        else delete prompt.via;
         resolveThreadAnswer(prompt, session.chat);
         const entry = chatEntryForPrompt(prompt, at);
         if (!entry) continue;
@@ -1260,6 +1263,8 @@ function normalizePrompt(prompt) {
   if (replyTo) normalized.reply_to = replyTo;
   const note = normalizeNoteId(prompt.note);
   if (note) normalized.note = note;
+  // Folio: like `note`, kept only for a restore; the server marks a new prompt itself.
+  if (prompt.via === "link") normalized.via = "link";
   return { prompt: normalized, malformed };
 }
 
