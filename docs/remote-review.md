@@ -1,0 +1,74 @@
+# Review links for the internet
+
+Folio normally answers only on this machine and on networks you trust. With review links set up, each
+page also gets one long address that opens it from anywhere, for example a phone on mobile data.
+
+**The link is the key.** There is no sign-in: whoever has a page's link can read that page, send
+feedback on it and end its review. The link opens that page only. It lists no other page, and it cannot
+publish the page, control the server or act as the agent.
+
+## What you need
+
+- A machine that is always reachable over HTTPS and can forward requests to this one, such as a NAS with
+  a reverse proxy and a certificate for its public name.
+- An address for this machine that does not change on the network it shares with that proxy.
+
+Folio opens a second listener for the proxy. The proxy must never forward to the main port (4388):
+anyone who reaches that one can review every page.
+
+## Set up
+
+1. Add three settings to `config.json` in the state directory (`~/.folio-axi/config.json`):
+
+   ```json
+   {
+     "remoteUrl": "https://review.example.com:8443",
+     "remoteListen": "192.168.1.5:4389",
+     "remoteProxy": "192.168.1.9"
+   }
+   ```
+
+   | Setting        | Variable                  | Meaning                                                                                   |
+   | -------------- | ------------------------- | ----------------------------------------------------------------------------------------- |
+   | `remoteUrl`    | `FOLIO_AXI_REMOTE_URL`    | The public address: `https://`, the name, and the port when it is not 443. Nothing after. |
+   | `remoteListen` | `FOLIO_AXI_REMOTE_LISTEN` | This machine's address and a free port. One address, never `0.0.0.0`.                     |
+   | `remoteProxy`  | `FOLIO_AXI_REMOTE_PROXY`  | The proxy's address, or several separated by spaces. Any other machine is cut off.        |
+
+   A variable wins over the file. The server reads the file again at the next `folio-axi` command, so no
+   restart is needed.
+
+2. In the proxy, forward the public address to `http://192.168.1.5:4389`, pass `Host` unchanged, and
+   allow WebSocket upgrades (the `Upgrade` and `Connection` headers).
+3. Let the proxy's address, and only that one, through this machine's firewall to that port.
+4. Run `folio-axi remote`. It prints whether links work and, when a request was turned away, the reason
+   and the address it came from, which is how a wrong `remoteProxy` shows.
+
+## Use
+
+- `folio-axi <html-file>` prints the page's link as `remote_url` and asks the agent to pass it on.
+- `folio-axi remote <html-file>` prints it again.
+- `folio-axi remote reset <html-file>` replaces one page's link, and `folio-axi remote reset --all`
+  every link. The old ones stop working at once, also in tabs that are already open.
+
+Links stay the same across restarts. They are derived from a secret in `remote-links.json` in the state
+directory; deleting that file ends them all.
+
+## What a visitor sees
+
+- The review page as on this machine, with the file's name in place of its path, and without the git
+  branch, the machine's name or **Publish link**.
+- Files beside the page when they are style sheets, scripts, images, fonts, audio or video. Any other
+  file only when the page itself points at it in an `href`, `src`, `data` or `poster` attribute, and
+  another HTML page never, because the folder usually holds other reports.
+- Unsent notes stay in the visitor's own tab. They are not stored on this machine, and notes another tab
+  has not sent are not shown.
+
+Feedback sent through a link carries `via: link` when the agent reads it.
+
+## Limits
+
+- One tab reviews a page at a time, as everywhere in Folio: opening the link moves the review to the
+  newest tab, and the earlier one offers **Take over here**.
+- This machine has to be on, with a Folio server running. While links work, the server does not stop
+  itself for being idle.
+- A chat app that previews links gets the page's title and nothing else.

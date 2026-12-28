@@ -29,6 +29,20 @@ Live-event WebSockets carry an application-level ping/pong (`liveEventHeartbeatM
 State lives at `~/.folio-axi/state.json` (`FOLIO_AXI_STATE_DIR`), shared across all projects and keyed by a sha256 prefix of the canonicalized file path - the canonical HTML path _is_ the identity, so the CLI never needs opaque session IDs (`src/session-store.js:sessionKey`).
 That makes the session key **derived, not secret**: anyone who learns the artifact path (or sees a session URL) knows it, so no route may treat key possession as authorization.
 
+### Remote review
+
+`src/remote-review.js` serves review links from the internet on its own listener, which the owner's HTTPS reverse proxy forwards to. The main port keeps its rule: whoever reaches it can review every page, so a proxy never points there. The gate runs in the same process and hands each request it has checked to the same Express app and `handleEventUpgrade`, so there is one implementation of every route.
+
+- **What a link is.** The page's session key and 128 bits of an HMAC over that key, a purpose and a per-page reset count, keyed by the secret in `remote-links.json` (owner-only, temp file then rename). Nothing is stored per page. Raising the count or replacing the secret ends the old links, their cookies, their frame addresses and their open event sockets, because each is checked against the same derivation. A reset only counts once it is on disk. `link` and `asset` are separate purposes: the frame's address reaches the page's own scripts, so it must not open the review.
+- **Who may connect.** The listener destroys any socket whose peer is not in `remoteProxy`, and off loopback that setting is required. `Host` must be the public name. An unusable setting keeps the listener closed with a reported `problem`; it never falls back to a wider one.
+- **What a link reaches.** `PAGE_ROUTES`, deny by default, with the key in the path equal to the key the cookie's link signs. `REFUSED_ROUTES` are asked for by every review page and refused with a reason. Drafts are refused because a stored draft is adopted by the next tab that opens the page, the owner's included, and would then be sent as that person's words; `artifact-failures` because it wakes the agent with text the browser supplies. Every write needs the public `Origin`, present and equal.
+- **Rewriting inward.** `toLocal` replaces the public `Host`, `Origin` and `Referer` with this server's loopback ones and drops the cookie and the forwarded host and protocol, so the existing guards see an ordinary same-origin request. It runs only after the gate's own checks. `REMOTE_LINK` on the request is how a route knows; no header carries it.
+- **The opaque frame.** The artifact document has an opaque origin, so its requests for relative files carry no cookie. The frame's navigation does (the chrome starts it), and is redirected to `/a/<asset token>/artifact/<key>/index.html`, under which relative files resolve by themselves. That document answers `Referrer-Policy: no-referrer`.
+- **Files beside the page.** Passive types only, or a file the page's HTML points at. Never another HTML file: reports share a folder under guessable names. Names Windows opens as another file (a stream, a trailing dot or space, a backslash) are refused before the disk is touched.
+- **The door page.** The link itself answers a small page that moves on by script to `/review`. Every load of the chrome calls `issueReviewerHandoff`, which takes the review from the open tab, so a chat app fetching the link for its preview must not reach it. The chrome puts the link back in the address bar.
+- **Control stays here.** `/api/remote` and the `remote_url` of an open answer only `isLocalControl`: a peer and a `Host` that are this machine's own addresses, no relay header, no `Origin` or `Referer`.
+- **Staying up.** While the gate is serving, neither the idle timer nor the end of the last session stops the server: nothing would start it again when a link is opened.
+
 ### Request flow
 
 1. `folio-axi <file.html>` (`openCommand`) -> POST `/api/sessions` -> `SessionStore.upsertSession` -> the CLI opens the returned session URL in the browser.
