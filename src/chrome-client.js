@@ -4,6 +4,12 @@ const sessionDataElement = document.getElementById("lavish-session");
 const sessionData = JSON.parse(sessionDataElement?.textContent || "{}");
 const key = String(sessionData.key || "");
 const filePath = String(sessionData.file || "");
+// Folio: this page was opened by its review link (src/remote-review.js). The address bar keeps the
+// link itself, which is the address that can be passed on without taking the review from this tab.
+const viaLink = sessionData.viaLink === true;
+if (viaLink && location.pathname.endsWith("/review")) {
+  window.history.replaceState(null, "", location.pathname.slice(0, -"/review".length) + location.search);
+}
 // Folio: publishing goes to the owner's own share server instead of ht-ml.app.
 const shareSelfHosted = sessionData.shareSelfHosted === true;
 const queueStorageKey = "folio-axi:queued:" + key;
@@ -349,7 +355,7 @@ const pendingAcknowledgements = new Set();
 const feedbackPreparations = new Set();
 /** @type {TerminalSubmission | null} */
 let terminalSubmission =
-  loadJsonState(terminalStorageKey, false) === true
+  !viaLink && loadJsonState(terminalStorageKey, false) === true
     ? { prompts: queued.slice(), inFlight: false, order: ++nextSendOperationOrder }
     : null;
 // Folio: a reservation that holds only the chrome's own ending sentence (an empty Send & End that
@@ -1184,8 +1190,9 @@ function replaceExpiredThumbnail(event) {
 
 chatLog.addEventListener("error", replaceExpiredThumbnail, true);
 
-const UNSENT_OWNERSHIP_COPY =
-  "Unsent notes are saved with this review, so opening it again in a new tab, window or device brings them back.";
+const UNSENT_OWNERSHIP_COPY = viaLink
+  ? "Unsent notes stay in this browser tab until you send them."
+  : "Unsent notes are saved with this review, so opening it again in a new tab, window or device brings them back.";
 const DEFAULT_SEND_HINT = "Nothing queued in this tab. " + UNSENT_OWNERSHIP_COPY;
 const EMPTY_SEND_HINT_HOLD_MS = 9000;
 // Sent to the agent when Send & End has nothing else to deliver, so both stay English. The
@@ -2323,11 +2330,34 @@ function noteAgentReply(text) {
   pulseSheetDock();
 }
 
+// The artifact is opaque-origin: relay the visible frame intersection rather than
+// asking its visualViewport to report a top-level keyboard it cannot see.
+function syncAnnotationViewport() {
+  const rect = frame.getBoundingClientRect();
+  const viewport = window.visualViewport;
+  const top = viewport ? viewport.offsetTop : 0;
+  const mobile = isMobileSheet();
+  // Reserve the dock, including safe-area padding. Its top can still reflect the
+  // previous --vv-height during keyboard resize; its height is independent of that.
+  const dockHeight = mobile ? panelHead.getBoundingClientRect().height : 0;
+  const bottom = top + (viewport ? viewport.height : window.innerHeight) - dockHeight;
+  if (!Number.isFinite(bottom) || !Number.isFinite(rect.height)) return;
+  const visibleTop = Math.max(rect.top, top);
+  postToFrame({
+    type: "lavish:annotationViewport",
+    artifact_load_token: artifactLoadToken,
+    mobile,
+    top: Math.max(0, Math.min(rect.height, visibleTop - rect.top)),
+    height: Math.max(0, Math.min(rect.bottom, bottom) - visibleTop),
+  });
+}
+
 // The phone keyboard shrinks the visual viewport without touching the layout viewport on iOS, so
 // the sheet reads its height and offset from here; chrome.css consumes these only under the phone
 // breakpoint. Android reports the same numbers through the layout viewport thanks to the
 // `interactive-widget=resizes-content` viewport meta, which makes this a no-op there.
 function syncVisualViewport() {
+  syncAnnotationViewport();
   const root = document.documentElement;
   if (!root || !root.style || typeof root.style.setProperty !== "function") return;
   const viewport = window.visualViewport;
@@ -2406,6 +2436,7 @@ if (sheetMedia && typeof sheetMedia.addEventListener === "function") {
     if (!isConversationHidden()) unreadAgentReply = "";
     applySheetState();
     applyPanelCollapsed();
+    syncAnnotationViewport();
   });
 }
 if (window.visualViewport && typeof window.visualViewport.addEventListener === "function") {
@@ -2413,6 +2444,10 @@ if (window.visualViewport && typeof window.visualViewport.addEventListener === "
   window.visualViewport.addEventListener("scroll", syncVisualViewport);
 }
 window.addEventListener("resize", syncVisualViewport);
+window.addEventListener("scroll", syncAnnotationViewport);
+// Grid/breakpoint changes can move or resize the frame independently of a
+// visual-viewport event. Observe only the frame, never the opaque document.
+if (typeof window.ResizeObserver === "function") new window.ResizeObserver(syncAnnotationViewport).observe(frame);
 syncVisualViewport();
 
 // ---- Desktop conversation panel collapse ----
@@ -5562,7 +5597,8 @@ window.addEventListener("message", (event) => {
   // removal note below: the iframe cannot be trusted to decide a delete, and the
   // chrome cannot see every live reference, so reclamation is the sweeper's job.
   if (msg.type === "lavish:sendQueuedPrompts") sendQueued();
-  if (msg.type === "lavish:endSession") endSession();
+  // Folio: a review link only sends; the page stays open for everyone else who has it.
+  if (msg.type === "lavish:endSession" && !viaLink) endSession();
   if (msg.type === "lavish:revisions") applyRevisionMessage(msg);
   if (msg.type === "lavish:toggleAnnotationMode") toggleAnnotationMode();
   if (msg.type === "lavish:editQueuedAnchor") editQueuedAnchor(String(msg.selector || ""));
@@ -5936,6 +5972,7 @@ document.addEventListener(
 );
 frame.addEventListener("load", () => {
   artifactFrameLoaded = true;
+  syncAnnotationViewport();
   if (artifactSpokeToken !== artifactLoadToken) armArtifactAvailabilityProbe(artifactLoadToken);
   postToFrame({ type: "lavish:setAnnotationMode", enabled: annotation && !ended });
   // Disclosures set scrollable height; restore the viewport-positioned card after scrolling. The
@@ -6042,7 +6079,8 @@ events.set("layout-warnings", (data) => setLayoutWarnings(data.warnings || []));
 events.set("ended", () => markSessionEnded());
 connectLiveEvents();
 
-draftTabId = loadDraftTabId();
+// Folio: the server keeps no unsent notes for a review link, so this tab saves none there.
+draftTabId = viaLink ? "" : loadDraftTabId();
 const restoredDraftCount = adoptStoredDrafts();
 // Notes the server does not hold yet (a tab opened before drafts were kept) go up at once.
 saveDraftsNow();

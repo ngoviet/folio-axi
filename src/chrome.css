@@ -802,6 +802,9 @@ html[lang="vi"] .language-option[data-language-option="vi"],
 html[lang="en"] .language-option[data-language-option="en"] {
   display: none;
 }
+.menu-item[hidden] {
+  display: none;
+}
 .menu-item:hover:not(:disabled) {
   background: var(--steel-700);
 }
@@ -1958,7 +1961,9 @@ html[lang="vi"] .chat:empty::before {
   background: var(--amber-900);
   color: var(--accent-hover);
 }
-.send-hint[hidden] {
+.send-hint[hidden],
+.actions .button[hidden],
+.menu-rule[hidden] {
   display: none;
 }
 @media (max-width: 320px) {

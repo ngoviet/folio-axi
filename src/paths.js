@@ -78,12 +78,17 @@ function parseConfigFile(dir) {
 // as the text the variable would hold (a JSON number is as natural as a string for a day count),
 // so it is parsed by the same resolver, with the same fallback for a value that means nothing.
 // A non-blank variable wins, typo included: a typo never falls through to a file that could
-// widen who lists the pages. Anything that is not a string or a finite number is not a setting.
+// widen who lists the pages. Anything that is not a string or a finite number is not a setting,
+// except a list or object in `remoteExclude`, which its resolver refuses.
 const SERVER_SETTINGS_IN_CONFIG_FILE = {
   index: "FOLIO_AXI_INDEX",
   staleOpenDays: "FOLIO_AXI_STALE_OPEN_DAYS",
   linkHost: "FOLIO_AXI_LINK_HOST",
   allowedHosts: "FOLIO_AXI_ALLOWED_HOSTS",
+  remoteUrl: "FOLIO_AXI_REMOTE_URL",
+  remoteListen: "FOLIO_AXI_REMOTE_LISTEN",
+  remoteProxy: "FOLIO_AXI_REMOTE_PROXY",
+  remoteExclude: "FOLIO_AXI_REMOTE_EXCLUDE",
 };
 
 /**
@@ -98,7 +103,8 @@ export function withConfiguredServerSettings(env, dir) {
   for (const [key, name] of Object.entries(SERVER_SETTINGS_IN_CONFIG_FILE)) {
     if (String(env[name] ?? "").trim() !== "") continue;
     const value = config[key];
-    const text = typeof value === "string" || (typeof value === "number" && Number.isFinite(value)) ? `${value}` : "";
+    let text = typeof value === "string" || (typeof value === "number" && Number.isFinite(value)) ? `${value}` : "";
+    if (key === "remoteExclude" && value && typeof value === "object") text = JSON.stringify(value);
     if (text.trim() !== "") filled = { ...filled, [name]: text.trim() };
   }
   return filled;

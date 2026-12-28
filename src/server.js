@@ -43,6 +43,7 @@ import { createExcalidrawLibraryCache, excalidrawLibrariesDir } from "./whiteboa
 import { parseLibraryIconDirectives } from "./whiteboard-libraries.js";
 import {
   isValidDiagramIndex,
+  whiteboardFeedbackPaths,
   isValidWhiteboardKey,
   loadWhiteboard,
   saveWhiteboard,
@@ -66,6 +67,7 @@ import {
   findNoteRoot,
   normalizeNoteId,
   openDeliveryNotes,
+  chatWithoutLocalFiles,
   serializeChat,
   serializeChatAckIds,
   serializeChatSync,
@@ -109,8 +111,10 @@ import { detectTailscale } from "./tailscale.js";
 import { artifactTreeRoot, isArtifactPathError, isHtmlPath, resolveAllowedArtifactFile } from "./artifact-path.js";
 import { canonicalFile, normalizeOwnerSessionId, SessionStore, sessionKey } from "./session-store.js";
 import { AsyncMutex } from "./async-mutex.js";
+import { localInterfaceAddresses } from "./local-address.js";
 import { pageInfoFor, projectForFile } from "./project-info.js";
 import { generateSharePassword } from "./share-password.js";
+import { createRemoteLinks, createRemoteReview, REMOTE_LINK, resolveRemoteAccess } from "./remote-review.js";
 import {
   ACCEPTED_IMAGE_MIME,
   isValidAttachmentKey,
@@ -615,8 +619,10 @@ export async function serve({
   // Everything that reports network health reads this, so the warning appears and clears with the
   // bind state instead of being stamped once at startup.
   function currentNetworkWarning() {
+    const remoteProblem = remoteReview.problem();
     return [
       tailscaleDetectionWarning,
+      remoteProblem ? `Review links for the internet do not work: ${remoteProblem}.` : "",
       ...[...pendingBinds].map(([listenHost, error]) => describeBindFailure(listenHost, error)),
     ]
       .filter(Boolean)
@@ -802,6 +808,10 @@ export async function serve({
   }
 
   function sendDenied(req, res, { status, error, title, message, workingUrl = undefined }) {
+    if (req[REMOTE_LINK]) {
+      res.status(status).json({ error });
+      return;
+    }
     const resolvedWorkingUrl = workingUrl || workingUrlFor(req);
     if (wantsHtml(req)) {
       res
@@ -995,6 +1005,72 @@ export async function serve({
     });
   });
 
+  // Folio: review from the internet, on its own listener and by per-page links (src/remote-review.js).
+  // The links are handed out only to this machine: whoever holds one can review that page.
+  // A CLI configured with this machine's LAN address or name dials that one instead of loopback.
+  const isLocalControl = (req) => {
+    const own = (address) => isLoopbackAddress(address) || localInterfaceAddresses().includes(address);
+    const hostname = hostnameFromHostHeader(req.headers.host ?? "") || "";
+    const peer = String(req.socket.remoteAddress || "").replace(/^::ffff:/, "");
+    return (
+      (own(peer) || (peer !== "" && req.socket.remoteAddress === req.socket.localAddress)) &&
+      (hostname === "localhost" ||
+        own(hostname) ||
+        requestedListenHosts.some((name) => name.toLowerCase() === hostname)) &&
+      !Object.keys(req.headers).some(isRelayHeader) &&
+      !hasPresentOriginOrReferer(req)
+    );
+  };
+
+  const remoteControl = (handler) => async (req, res, next) => {
+    try {
+      if (!isLocalControl(req)) {
+        res.status(403).json({ error: "remote review is controlled only from this machine" });
+        return;
+      }
+      await remoteReview.sync();
+      await handler(req, res);
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  app.get(
+    "/api/remote",
+    remoteControl(async (req, res) => {
+      const file = String(req.query.file || "");
+      const key = file ? sessionKey(file) : "";
+      const session = key ? await store.findByKey(key) : null;
+      if (key && !session) {
+        res.status(404).json({ code: "NOT_FOUND", error: "This page has no Folio session: open it first" });
+        return;
+      }
+      const link = session ? remoteReview.linkFor(key, session.file) : "";
+      const excluded = session ? remoteReview.isExcluded(session.file) : false;
+      res.json({ ...remoteReview.status(), ...(link ? { link } : {}), ...(excluded ? { excluded } : {}) });
+    }),
+  );
+
+  app.post(
+    "/api/remote/reset",
+    remoteControl(async (req, res) => {
+      if (req.body?.all === true) {
+        await remoteReview.resetAll();
+        res.json({ status: "reset", scope: "all" });
+        return;
+      }
+      const key = req.body?.file ? sessionKey(String(req.body.file)) : "";
+      const session = key ? await store.findByKey(key) : null;
+      if (!session) {
+        res.status(404).json({ code: "NOT_FOUND", error: "This page has no Folio session: open it first" });
+        return;
+      }
+      await remoteReview.reset(key);
+      const link = remoteReview.linkFor(key, session.file);
+      res.json({ status: "reset", scope: "page", ...(link ? { link } : {}) });
+    }),
+  );
+
   let shutdownResolve;
   const done = new Promise((resolve) => {
     shutdownResolve = resolve;
@@ -1056,11 +1132,14 @@ export async function serve({
       logEvent?.(`session opened key=${key} file=${file}`);
       await syncOutstandingRepairs(key);
       await watchSession(session, watchers, events, logEvent, reloadDebounceMs);
+      await remoteReview.sync();
+      const remoteUrl = isLocalControl(req) ? remoteReview.linkFor(key, file) : "";
       res.json({
         key,
         file,
         url,
         status: "opened",
+        ...(remoteUrl ? { remote_url: remoteUrl } : {}),
         ...networkWarningField(),
       });
     } catch (error) {
@@ -1494,6 +1573,28 @@ export async function serve({
   app.get("/api/poll", handlePoll);
   app.post("/api/poll", handlePoll);
 
+  // Folio: the agent is told to open the files a whiteboard prompt names, so for a link holder they
+  // are always this page's own, never the ones the request carries.
+  function ownWhiteboardFiles(key, body) {
+    if (!Array.isArray(body.prompts)) return body;
+    const prompts = body.prompts.map((prompt) => {
+      const target = prompt?.target;
+      if (!target || typeof target !== "object" || !("scenePath" in target || "previewPath" in target)) return prompt;
+      const own = isValidDiagramIndex(target.diagramIndex)
+        ? whiteboardFeedbackPaths(whiteboardStateRoot, key, Number(target.diagramIndex))
+        : null;
+      return {
+        ...prompt,
+        target: {
+          ...target,
+          scenePath: own && target.scenePath ? own.scenePath : "",
+          previewPath: own && target.previewPath ? own.previewPath : "",
+        },
+      };
+    });
+    return { ...body, prompts };
+  }
+
   // The one route that puts words in the reviewer's mouth: whatever lands here
   // reaches the agent as the user's own instructions. The session key is derived
   // from the artifact path, not a secret, so knowing it must not be enough -
@@ -1504,14 +1605,21 @@ export async function serve({
         res.status(403).json({ error: "cross-origin prompt submission rejected" });
         return;
       }
-      const shouldEndSession = Boolean(req.body?.endSession || req.body?.end_session);
+      const link = req[REMOTE_LINK];
+      // Folio: a review link only sends (src/remote-review.js). A tab opened before that rule still
+      // asks to end; its words are taken and the page stays open.
+      const shouldEndSession = !link && Boolean(req.body?.endSession || req.body?.end_session);
       const hasLayoutWarningPrompt = Array.isArray(req.body?.prompts)
         ? req.body.prompts.some((prompt) => prompt?.tag === "layout-warnings")
         : false;
-      const result = await store.queuePrompts(req.params.key, req.body || {}, {
+      const payload = link
+        ? { ...ownWhiteboardFiles(req.params.key, req.body || {}), endSession: false, end_session: false }
+        : req.body || {};
+      const result = await store.queuePrompts(req.params.key, payload, {
         resolveAttachment: (sessionKeyValue, id) => resolveAttachment(attachmentStateRoot, sessionKeyValue, id),
         maxPerPrompt: attachmentConfig.maxPerPrompt,
         maxPromptBytes: attachmentConfig.maxPromptBytes,
+        viaLink: Boolean(link),
       });
       if (!result) {
         res.status(404).json({ error: "session not found" });
@@ -1560,10 +1668,12 @@ export async function serve({
       // sending chrome can settle its queued bubbles in place, and sync every other tab of this
       // session at send time rather than when a poll happens to take the batch.
       events.emit("chat-sync", req.params.key, publishedSession);
+      const sync = serializeChatSync(publishedSession);
+      if (link) sync.chat = chatWithoutLocalFiles(sync.chat);
       res.json({
         status: "queued",
         pending_prompts: publishedSession.pending_prompts,
-        ...serializeChatSync(publishedSession),
+        ...sync,
       });
       if (shouldEndSession) await shutdownIfNoLiveSessions();
     } catch (error) {
@@ -1873,6 +1983,7 @@ export async function serve({
         baseDir: root,
         confineDir: root,
         resolveAbsolute: resolveDesignAssetPath,
+        ...(req[REMOTE_LINK] ? { isWithheld: remoteReview.isExcluded } : {}),
       });
       const { unresolved, notices } = splitExportWarnings(warnings);
       // Although this response downloads in normal chrome usage, an escaped artifact popup can
@@ -2040,6 +2151,7 @@ export async function serve({
           attachmentMaxBytes: attachmentConfig.maxBytes,
           attachmentMaxCount: attachmentConfig.maxPerPrompt,
           shareBackend: shownShareBackend(),
+          linkFrame: req[REMOTE_LINK]?.frame,
         }),
       );
     } catch (error) {
@@ -2147,6 +2259,10 @@ export async function serve({
       const file = await resolveArtifactAsset(root, assetPath);
       if (!file) {
         res.status(403).send("Forbidden");
+        return;
+      }
+      if (req[REMOTE_LINK] && remoteReview.isExcluded(file)) {
+        next(Object.assign(new Error("Not found"), { status: 404 }));
         return;
       }
       const mediaType = passiveMediaType(file);
@@ -2411,7 +2527,9 @@ export async function serve({
         Number(req.params.index),
         { scene: body.scene ?? null, pngDataUrl: String(body.pngDataUrl || body.png_data_url || "") },
       );
-      res.json({ scene_path: scenePath, preview_path: previewPath });
+      // Folio: a link holder is told no path on this machine; `ownWhiteboardFiles` puts them back.
+      const shown = (file) => (req[REMOTE_LINK] ? path.basename(file) : file);
+      res.json({ scene_path: shown(scenePath), preview_path: shown(previewPath) });
     } catch (error) {
       next(error);
     }
@@ -2460,7 +2578,7 @@ export async function serve({
           evictionGraceMs: attachmentConfig.evictionGraceMs,
         });
       });
-      res.json({ status: "stored", attachment });
+      res.json({ status: "stored", attachment: req[REMOTE_LINK] ? { ...attachment, path: undefined } : attachment });
     } catch (error) {
       next(error);
     }
@@ -2512,6 +2630,15 @@ export async function serve({
     // Body-parser errors carry a meaningful HTTP status (413 payload-too-large,
     // 400 malformed JSON); surface it instead of flattening everything to 500.
     const status = Number(error?.statusCode || error?.status) || 500;
+    // Folio: an unexpected error, or a file that is not there, names files on this machine, which a
+    // link holder is not shown.
+    if (req[REMOTE_LINK] && (status >= 500 || status === 404)) {
+      if (status >= 500) {
+        writeLog(`[folio] remote review request failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      res.status(status).json({ error: "Folio could not answer this request." });
+      return;
+    }
     res.status(status).json({ error: error instanceof Error ? error.message : String(error) });
   });
 
@@ -2561,7 +2688,9 @@ export async function serve({
     eventWebSocketServer.handleUpgrade(req, socket, head, (webSocket) => {
       const client = {
         sendEvent(type, data) {
-          if (webSocket.readyState === WebSocket.OPEN) webSocket.send(JSON.stringify({ type, data }));
+          if (webSocket.readyState !== WebSocket.OPEN) return;
+          if (type === "chat-sync" && req[REMOTE_LINK]) data = { ...data, chat: chatWithoutLocalFiles(data.chat) };
+          webSocket.send(JSON.stringify({ type, data }));
         },
         close(code = 1001, reason = "Folio server shutdown") {
           webSocket.close(code, reason);
@@ -2609,6 +2738,32 @@ export async function serve({
       });
     });
   }
+
+  // Folio: opening a review link is a plain open. It brings back a page its agent or the stale sweep
+  // ended, and leaves one the reviewer ended on this machine closed, as `/api/sessions` does.
+  async function reopenForVisit(key) {
+    const session = await pollOwnershipLock.runExclusive(() => store.reopenAgentEnded(key));
+    if (!session) return;
+    clearFeedbackDelivery(key, activePolls, deliveredFeedback, events);
+    await syncOutstandingRepairs(key);
+    await watchSession(session, watchers, events, logEvent, reloadDebounceMs);
+  }
+
+  const remoteReview = createRemoteReview({
+    resolveAccess: () => resolveRemoteAccess(withConfiguredServerSettings(env, path.dirname(stateFile))),
+    links: createRemoteLinks(path.join(path.dirname(stateFile), "remote-links.json")),
+    app,
+    handleUpgrade: handleEventUpgrade,
+    findPage: async (key) => {
+      const session = await store.findByKey(key);
+      if (!session || !isHtmlPath(session.file)) return null;
+      const { title } = await readArtifactTitle(session.file);
+      return { file: session.file, title: title || path.basename(session.file) };
+    },
+    onVisit: reopenForVisit,
+    localPort: () => publicPort || port,
+    writeLog,
+  });
 
   const httpServers = [];
   const boundHosts = [];
@@ -2803,6 +2958,7 @@ export async function serve({
   }
   serverReady = true;
   scheduleBindRecovery();
+  await remoteReview.sync();
 
   // `cause` is log-only and never reaches a chrome: `reason` is the user-facing SHUTDOWN_REASONS
   // value, and widening it here would let an internal cause render as a banner line that claims
@@ -2853,11 +3009,12 @@ export async function serve({
       w.close().catch(() => {});
     }
     watchers.clear();
-    let remaining = httpServers.length;
+    let remaining = httpServers.length + 1;
     const closed = () => {
       remaining -= 1;
       if (remaining === 0) shutdownResolve();
     };
+    remoteReview.close().then(closed, closed);
     for (const httpServer of httpServers) {
       httpServer.close(closed);
       // Force-close keep-alive sockets so legacy SSE / long-polls don't keep us alive.
@@ -2878,6 +3035,11 @@ export async function serve({
     if (liveEventClients.size > 0 || activePolls.size > 0 || agentWaits.size > 0) return;
     idleTimer = setTimeout(() => {
       idleTimer = null;
+      // A review link may be opened hours after it was sent, and nothing would start the server again.
+      if (remoteReview.serving()) {
+        refreshIdleTimer();
+        return;
+      }
       if (!shuttingDown && liveEventClients.size === 0 && activePolls.size === 0 && agentWaits.size === 0) {
         shutdown("", "", `idle-timeout after ${idleTimeoutMs}ms with no connections`);
       }
@@ -2892,7 +3054,7 @@ export async function serve({
   // block the end response.
   async function shutdownIfNoLiveSessions() {
     // A waiting wake hook does not count: with every page ended it has nothing left to wait for.
-    if (liveEventClients.size > 0 || activePolls.size > 0) return;
+    if (liveEventClients.size > 0 || activePolls.size > 0 || remoteReview.serving()) return;
     try {
       const sessions = await store.listSessions();
       if (sessions.every((session) => session.status === "ended")) {
@@ -4170,10 +4332,10 @@ function pageInfoStrip(project, info) {
     : `<time id="pageSavedAt"></time>`;
   return [
     `<div class="page-info" id="pageInfo" role="region" aria-label="Page info" tabindex="0"><dl>`,
-    item("Project", escapeHtml(project.path), ` title="${escapeHtml(project.path)}"`),
+    project.path ? item("Project", escapeHtml(project.path), ` title="${escapeHtml(project.path)}"`) : "",
     info.branch ? item("Branch", escapeHtml(info.branch)) : "",
     item("Page", escapeHtml(info.page), ` title="${escapeHtml(info.page)}"`),
-    item("Machine", escapeHtml(info.machine)),
+    info.machine ? item("Machine", escapeHtml(info.machine)) : "",
     item("Last saved", saved),
     `</dl></div>`,
   ].join("");
@@ -4235,14 +4397,29 @@ export function createChromeHtml(
     attachmentAcceptedMime = ACCEPTED_IMAGE_MIME,
     project = projectForFile(session.file, { agentCwd: session.agent_cwd }),
     shareBackend: backend = shareBackend({}),
+    linkFrame = "",
   } = {},
 ) {
+  const viaLink = Boolean(linkFrame);
+  let pageInfo = pageInfoFor(session.file, project);
+  if (viaLink) {
+    // Folio: whoever holds a review link sees the page's name, not where it lives on this machine,
+    // and none of the notes another tab has not sent (src/remote-review.js).
+    const name = path.basename(session.file);
+    session = { ...session, file: name, drafts: undefined, chat: chatWithoutLocalFiles(session.chat) };
+    project = { name: project.name, path: "", worktree: "" };
+    pageInfo = { ...pageInfo, branch: "", page: name, machine: "" };
+  }
+  const unsentNotes = viaLink
+    ? "Unsent notes stay in this browser tab until you send them."
+    : "Unsent notes are saved with this review, so opening it again in a new tab, window or device brings them back.";
   const shareCopy = shareDialogCopy(backend);
   const acceptedMime = attachmentAcceptedMime.map(String);
   const sessionJson = jsonScript({
     key: session.key,
     file: session.file,
     project,
+    viaLink,
     // A page loaded (or reloaded) after the session already ended has no future live `ended`
     // event to wait for - it must start read-only instead of looking live until the user tries
     // to send and gets refused (#171).
@@ -4281,7 +4458,6 @@ export function createChromeHtml(
   const { head: pathHead, tail: pathTail } = displayPathParts(session.file);
   // Folio: the page-info strip starts open; the chrome closes it at once when this browser chose so.
   const bodyClass = layoutGateEnabled ? "lavish layout-gate-active page-info-open" : "lavish page-info-open";
-  const pageInfo = pageInfoFor(session.file, project);
   const layoutGateHidden = layoutGateEnabled ? "" : " hidden";
   const modeHotkeyUpper = MODE_TOGGLE_HOTKEY_KEY.toUpperCase();
   const modeToggleHint = `Toggle annotate/explore mode (⌘${modeHotkeyUpper} / Ctrl+${modeHotkeyUpper})`;
@@ -4296,9 +4472,9 @@ ${faviconTag}
 <script data-folio-localizer>${CHROME_LOCALIZER_JS}</script>
 </head>
 <body class="${bodyClass}">
-<div class="bar"><div class="brand"><span class="brand-mark">Folio</span><span class="brand-support">Editor</span></div><button class="project-label" id="projectLabel" type="button" aria-controls="pageInfo" aria-expanded="true" title="${escapeHtml(project.path)}">${chromeIcons.file}<span class="project-name">${escapeHtml(project.name)}</span>${project.worktree ? `<span class="project-worktree">${escapeHtml(project.worktree)}</span>` : pageInfo.branch ? `<span class="project-branch">${escapeHtml(pageInfo.branch)}</span>` : ""}</button><div class="spacer" aria-hidden="true"></div><div class="warnings-wrap" id="warningsWrap" hidden><button class="warnings-button" id="warningsButton" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="warningsDrawer">${chromeIcons.warning}<span class="warnings-count" id="warningsCount">0</span></button><div class="menu warnings-drawer" id="warningsDrawer" role="dialog" aria-labelledby="warningsTitle" aria-describedby="warningsSummary" hidden><div class="warnings-head"><h2 class="warnings-title" id="warningsTitle">Layout issues</h2><p class="warnings-summary" id="warningsSummary"></p></div><div class="warnings-toolbar"><label class="warnings-selectall"><input type="checkbox" id="warningsSelectAll"><span>Select all</span></label><span class="warnings-selected" id="warningsSelected" role="status" aria-live="polite"></span></div><div class="warnings-list" id="warningsList"></div><div class="warnings-foot"><p class="warnings-note">Queueing sends a repair request with your next feedback. An issue is marked resolved only after a newer artifact load and a complete check at the same viewport no longer finds it.</p><button class="button" id="warningsQueueButton" type="button" disabled>Queue selected fixes</button></div></div></div><div class="revisions-wrap" id="revisionsWrap" hidden><button class="revisions-button" id="revisionsButton" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="revisionsDrawer"><span class="revisions-button-text">Revisions</span><span class="revisions-count" id="revisionsCount">0</span></button><div class="menu revisions-drawer" id="revisionsDrawer" role="dialog" aria-labelledby="revisionsTitle" aria-describedby="revisionsSummary" hidden><div class="revisions-head"><h2 class="revisions-title" id="revisionsTitle">Revisions</h2><p class="revisions-summary" id="revisionsSummary"></p></div><div class="revisions-list" id="revisionsList"></div><div class="revisions-foot"><p class="revisions-note">The agent declares these in the artifact itself. Reveal flashes the next block it marked for that revision; nothing about the page is restyled, so the saved file still looks the way it does here.</p></div></div></div><button class="annotate-switch" id="annotation" type="button" aria-pressed="true" title="${escapeHtml(modeToggleHint)}"><span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span><span>Annotate</span></button><button class="sidebar-toggle" id="sidebarToggle" type="button" aria-controls="panel" aria-expanded="true" aria-label="Hide conversation" title="Hide conversation">${chromeIcons.sidebar}<span class="sidebar-toggle-count" id="sidebarToggleCount" aria-hidden="true" hidden></span></button><div class="more-wrap" id="moreWrap"><button class="more-button" id="moreButton" type="button" title="More" aria-haspopup="menu" aria-expanded="false">${chromeIcons.more}</button><div class="menu more-menu" id="moreMenu" hidden><div class="menu-head"><div class="menu-label">Editing</div><button class="menu-file" id="copyPath" type="button" title="${escapeHtml(session.file)}">${chromeIcons.file}<span class="menu-file-text"><span class="path-head">${escapeHtml(pathHead)}</span><span class="path-tail">${escapeHtml(pathTail)}</span></span><span class="copy-hint" id="copyHint"><span class="icon-copy">${chromeIcons.copy}</span><span class="icon-check">${chromeIcons.check}</span><span id="copyHintText">Copy</span></span></button></div><div class="menu-rule"></div><button class="menu-item" id="reloadArtifact" type="button">${chromeIcons.refresh}<span>Reload artifact</span></button><button class="menu-item" id="copySnapshot" type="button">${chromeIcons.camera}<span>Copy DOM snapshot</span></button><button class="menu-item" id="exportArtifact" type="button">${chromeIcons.download}<span>Export standalone HTML</span></button><button class="menu-item" id="shareArtifact" type="button">${chromeIcons.globe}<span>Publish link</span></button><button class="menu-item" id="languageToggle" type="button">${chromeIcons.languages}<span class="language-option" data-language-option="en" lang="en">English</span><span class="language-option" data-language-option="vi" lang="vi">Tiếng Việt</span></button><div class="menu-rule"></div><button class="menu-item danger" id="end" type="button">${chromeIcons.exit}<span>End session</span></button></div></div></div>
+<div class="bar"><div class="brand"><span class="brand-mark">Folio</span><span class="brand-support">Editor</span></div><button class="project-label" id="projectLabel" type="button" aria-controls="pageInfo" aria-expanded="true" title="${escapeHtml(project.path)}">${chromeIcons.file}<span class="project-name">${escapeHtml(project.name)}</span>${project.worktree ? `<span class="project-worktree">${escapeHtml(project.worktree)}</span>` : pageInfo.branch ? `<span class="project-branch">${escapeHtml(pageInfo.branch)}</span>` : ""}</button><div class="spacer" aria-hidden="true"></div><div class="warnings-wrap" id="warningsWrap" hidden><button class="warnings-button" id="warningsButton" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="warningsDrawer">${chromeIcons.warning}<span class="warnings-count" id="warningsCount">0</span></button><div class="menu warnings-drawer" id="warningsDrawer" role="dialog" aria-labelledby="warningsTitle" aria-describedby="warningsSummary" hidden><div class="warnings-head"><h2 class="warnings-title" id="warningsTitle">Layout issues</h2><p class="warnings-summary" id="warningsSummary"></p></div><div class="warnings-toolbar"><label class="warnings-selectall"><input type="checkbox" id="warningsSelectAll"><span>Select all</span></label><span class="warnings-selected" id="warningsSelected" role="status" aria-live="polite"></span></div><div class="warnings-list" id="warningsList"></div><div class="warnings-foot"><p class="warnings-note">Queueing sends a repair request with your next feedback. An issue is marked resolved only after a newer artifact load and a complete check at the same viewport no longer finds it.</p><button class="button" id="warningsQueueButton" type="button" disabled>Queue selected fixes</button></div></div></div><div class="revisions-wrap" id="revisionsWrap" hidden><button class="revisions-button" id="revisionsButton" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="revisionsDrawer"><span class="revisions-button-text">Revisions</span><span class="revisions-count" id="revisionsCount">0</span></button><div class="menu revisions-drawer" id="revisionsDrawer" role="dialog" aria-labelledby="revisionsTitle" aria-describedby="revisionsSummary" hidden><div class="revisions-head"><h2 class="revisions-title" id="revisionsTitle">Revisions</h2><p class="revisions-summary" id="revisionsSummary"></p></div><div class="revisions-list" id="revisionsList"></div><div class="revisions-foot"><p class="revisions-note">The agent declares these in the artifact itself. Reveal flashes the next block it marked for that revision; nothing about the page is restyled, so the saved file still looks the way it does here.</p></div></div></div><button class="annotate-switch" id="annotation" type="button" aria-pressed="true" title="${escapeHtml(modeToggleHint)}"><span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span><span>Annotate</span></button><button class="sidebar-toggle" id="sidebarToggle" type="button" aria-controls="panel" aria-expanded="true" aria-label="Hide conversation" title="Hide conversation">${chromeIcons.sidebar}<span class="sidebar-toggle-count" id="sidebarToggleCount" aria-hidden="true" hidden></span></button><div class="more-wrap" id="moreWrap"><button class="more-button" id="moreButton" type="button" title="More" aria-haspopup="menu" aria-expanded="false">${chromeIcons.more}</button><div class="menu more-menu" id="moreMenu" hidden><div class="menu-head"><div class="menu-label">Editing</div><button class="menu-file" id="copyPath" type="button" title="${escapeHtml(session.file)}">${chromeIcons.file}<span class="menu-file-text"><span class="path-head">${escapeHtml(pathHead)}</span><span class="path-tail">${escapeHtml(pathTail)}</span></span><span class="copy-hint" id="copyHint"><span class="icon-copy">${chromeIcons.copy}</span><span class="icon-check">${chromeIcons.check}</span><span id="copyHintText">Copy</span></span></button></div><div class="menu-rule"></div><button class="menu-item" id="reloadArtifact" type="button">${chromeIcons.refresh}<span>Reload artifact</span></button><button class="menu-item" id="copySnapshot" type="button">${chromeIcons.camera}<span>Copy DOM snapshot</span></button><button class="menu-item" id="exportArtifact" type="button">${chromeIcons.download}<span>Export standalone HTML</span></button><button class="menu-item" id="shareArtifact" type="button"${viaLink ? " hidden" : ""}>${chromeIcons.globe}<span>Publish link</span></button><button class="menu-item" id="languageToggle" type="button">${chromeIcons.languages}<span class="language-option" data-language-option="en" lang="en">English</span><span class="language-option" data-language-option="vi" lang="vi">Tiếng Việt</span></button><div class="menu-rule"${viaLink ? " hidden" : ""}></div><button class="menu-item danger" id="end" type="button"${viaLink ? " hidden" : ""}>${chromeIcons.exit}<span>End session</span></button></div></div></div>
 ${pageInfoStrip(project, pageInfo)}
-<div class="layout"><div class="frame"><iframe id="artifact" sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads" data-artifact-src="/artifact/${session.key}/index.html" title="Page under review"></iframe><div class="artifact-silent" id="artifactSilentNotice" role="alert" hidden><div class="artifact-silent-title">Folio could not show this artifact.</div><p class="artifact-silent-copy" id="artifactSilentCopy"></p><code class="artifact-silent-url" id="artifactSilentUrl"></code><div class="artifact-silent-actions"><button class="button" id="artifactSilentCopyLink" type="button">Copy link</button><button class="button" id="artifactSilentDismiss" type="button">Show anyway</button></div></div></div><div class="panel-scrim" id="panelScrim"></div><aside class="panel" id="panel"><div class="panel-head" id="panelHead"><span class="panel-handle" aria-hidden="true"></span><div class="panel-head-row"><h2>Conversation</h2><span class="panel-summary" id="panelSummary" role="status" aria-live="polite"></span><button class="panel-toggle" id="panelToggle" type="button" aria-expanded="false" aria-controls="panel" aria-label="Show conversation">${chromeIcons.chevronUp}</button></div></div><div class="panel-scroll" id="panelScroll"><div class="chat" id="chatLog"></div><div class="chat chat-queued" id="queuedLog"></div></div><div class="composer" id="chatComposer"><div class="presence-banner handoff-banner" id="handoffBanner" hidden><span>This review is open in another Folio tab. Unsent notes are saved with this review, so opening it again in a new tab, window or device brings them back.</span><button class="handoff-takeover" id="handoffTakeover" type="button">Take over here</button></div><div class="presence-banner handoff-banner" id="outdatedBanner" hidden><span id="outdatedText">The Folio server this page was connected to is no longer running. Reloading will work once it is running again.</span><span class="outdated-actions"><button class="handoff-takeover" id="outdatedReload" type="button">Check and reload</button><button class="handoff-takeover" id="outdatedDismiss" type="button">Dismiss</button></span></div><div class="presence-banner" id="draftSaveBanner" role="status" hidden>Your latest unsent notes are only in this tab: Folio could not save them with this review, so closing this tab would lose them. Folio tries again on your next change and when it reconnects.</div><div class="presence-banner handoff-banner" id="presenceBanner" hidden><span id="presenceText" role="status">The agent session is not waiting on this page right now. What you send is saved and reaches it the next time it is active.</span><button class="handoff-takeover" id="copyAnswers" type="button" hidden>Copy my answers</button></div><textarea id="chatInput" placeholder="Write a message for the agent..."></textarea><div class="chat-attachments" id="chatAttachments"></div><div class="chat-attachment-toolbar"><button class="chat-attach" id="chatAttach" type="button">Attach images</button><input id="chatAttachInput" type="file" accept="${escapeHtml(acceptedMime.join(","))}" multiple hidden><span class="chat-attachment-notice" id="chatAttachmentNotice" role="status"></span></div><div class="queued-hint" id="queuedHint" role="status" hidden>Not sent yet. Click Send to Agent to deliver it.</div><div class="send-hint" id="sendHint" hidden>Nothing queued in this tab. Unsent notes are saved with this review, so opening it again in a new tab, window or device brings them back.</div><div class="actions" id="sendActions"><button class="button button-danger" id="sendAndEnd" type="button">${chromeIcons.exit}<span>Send &amp; End</span></button><button class="button" id="send">Send to Agent</button></div></div></aside></div>
+<div class="layout"><div class="frame"><iframe id="artifact" sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads" data-artifact-src="${linkFrame || `/artifact/${session.key}/index.html`}" title="Page under review"></iframe><div class="artifact-silent" id="artifactSilentNotice" role="alert" hidden><div class="artifact-silent-title">Folio could not show this artifact.</div><p class="artifact-silent-copy" id="artifactSilentCopy"></p><code class="artifact-silent-url" id="artifactSilentUrl"></code><div class="artifact-silent-actions"><button class="button" id="artifactSilentCopyLink" type="button">Copy link</button><button class="button" id="artifactSilentDismiss" type="button">Show anyway</button></div></div></div><div class="panel-scrim" id="panelScrim"></div><aside class="panel" id="panel"><div class="panel-head" id="panelHead"><span class="panel-handle" aria-hidden="true"></span><div class="panel-head-row"><h2>Conversation</h2><span class="panel-summary" id="panelSummary" role="status" aria-live="polite"></span><button class="panel-toggle" id="panelToggle" type="button" aria-expanded="false" aria-controls="panel" aria-label="Show conversation">${chromeIcons.chevronUp}</button></div></div><div class="panel-scroll" id="panelScroll"><div class="chat" id="chatLog"></div><div class="chat chat-queued" id="queuedLog"></div></div><div class="composer" id="chatComposer"><div class="presence-banner handoff-banner" id="handoffBanner" hidden><span>This review is open in another Folio tab. ${unsentNotes}</span><button class="handoff-takeover" id="handoffTakeover" type="button">Take over here</button></div><div class="presence-banner handoff-banner" id="outdatedBanner" hidden><span id="outdatedText">The Folio server this page was connected to is no longer running. Reloading will work once it is running again.</span><span class="outdated-actions"><button class="handoff-takeover" id="outdatedReload" type="button">Check and reload</button><button class="handoff-takeover" id="outdatedDismiss" type="button">Dismiss</button></span></div><div class="presence-banner" id="draftSaveBanner" role="status" hidden>Your latest unsent notes are only in this tab: Folio could not save them with this review, so closing this tab would lose them. Folio tries again on your next change and when it reconnects.</div><div class="presence-banner handoff-banner" id="presenceBanner" hidden><span id="presenceText" role="status">The agent session is not waiting on this page right now. What you send is saved and reaches it the next time it is active.</span><button class="handoff-takeover" id="copyAnswers" type="button" hidden>Copy my answers</button></div><textarea id="chatInput" placeholder="Write a message for the agent..."></textarea><div class="chat-attachments" id="chatAttachments"></div><div class="chat-attachment-toolbar"><button class="chat-attach" id="chatAttach" type="button">Attach images</button><input id="chatAttachInput" type="file" accept="${escapeHtml(acceptedMime.join(","))}" multiple hidden><span class="chat-attachment-notice" id="chatAttachmentNotice" role="status"></span></div><div class="queued-hint" id="queuedHint" role="status" hidden>Not sent yet. Click Send to Agent to deliver it.</div><div class="send-hint" id="sendHint" hidden>Nothing queued in this tab. ${unsentNotes}</div><div class="actions" id="sendActions"><button class="button button-danger" id="sendAndEnd" type="button"${viaLink ? " hidden" : ""}>${chromeIcons.exit}<span>Send &amp; End</span></button><button class="button" id="send">Send to Agent</button></div></div></aside></div>
 <div class="share-overlay" id="shareDialog" role="dialog" aria-modal="true" aria-labelledby="shareTitleText" hidden><form class="share-card" id="shareForm"><div class="share-head"><div><div class="share-kicker">${shareCopy.kicker}</div><h2 id="shareTitleText">Publish artifact</h2></div><button class="share-close" id="shareClose" type="button" aria-label="Close publish dialog"><svg width="14" height="14" viewBox="0 0 10 10" fill="none" aria-hidden="true" focusable="false"><path d="M1 1L9 9M9 1L1 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button></div><p class="share-note">${shareCopy.host}</p><p class="share-copy">${shareCopy.upload}</p><p class="share-note">Do not publish secrets. The Folio annotation SDK is not included.</p><div class="share-grid"><label class="share-check"><input id="shareGenerate" type="checkbox"><span>Generate a password (makes this page private)</span></label><label>Password (optional)<input id="sharePassword" name="password" type="password" autocomplete="new-password" placeholder="Leave blank for a public page"></label></div><div class="share-status" id="shareStatus" role="status"></div><div class="share-result" id="shareResult" hidden><label id="shareUrlResult">Share URL<div class="share-copy-row"><input id="shareUrl" readonly><button class="share-copy-btn" id="copyShareUrl" type="button">Copy URL</button></div></label><label id="sharePasswordResult" hidden>Password (shared secret)<div class="share-copy-row"><input id="sharePasswordOut" readonly><button class="share-copy-btn" id="copySharePassword" type="button">Copy password</button></div></label><label id="shareSiteIdResult" hidden>Site ID<div class="share-copy-row"><input id="shareSiteId" readonly><button class="share-copy-btn" id="copyShareSiteId" type="button">Copy site ID</button></div></label><label id="shareUpdateKeyResult">Update key (secret)<div class="share-copy-row"><input id="shareUpdateKey" readonly><button class="share-copy-btn" id="copyUpdateKey" type="button">Copy key</button></div></label><p class="share-note" id="shareUpdateKeyNote">${shareCopy.updateKey} <code>folio-axi share &lt;file&gt; --site &lt;site id&gt; --update-key &lt;key&gt;</code>, and add <code>--private</code> to also lock it behind a new generated password.</p></div><div class="share-actions"><button class="share-cancel" id="shareCancel" type="button">Cancel</button><button class="button" id="sharePublish" type="submit">Publish</button></div></form></div>
 <div class="ended-overlay layout-gate-overlay" id="layoutGateOverlay"${layoutGateHidden}><div class="ended-card"><div class="ended-title" id="layoutGateTitle">Checking layout.<br>One moment.</div><p class="ended-copy" id="layoutGateCopy">Folio is waiting for this artifact's fonts and first paint.</p><button class="button ended-action" id="layoutGateAction" type="button">Show anyway</button><button class="button ended-action layout-gate-bypass" id="layoutGateBypass" type="button" hidden>Show anyway</button></div></div>
 <div class="ended-overlay" id="endedOverlay" hidden><div class="ended-card"><div class="ended-title">Session ended.<br>Return to your agent to continue.</div><p class="ended-copy">${escapeHtml(session.file)}</p><p class="ended-note" id="endedNote" role="status" hidden></p><button class="button ended-action" id="endedCopyAnswers" type="button" hidden>Copy my answers</button><div class="ended-reply" id="endedReply" hidden><div class="ended-reply-label">Last reply from the agent</div><div class="ended-reply-body" id="endedReplyBody" tabindex="0" role="group" aria-label="Last reply from the agent"></div></div></div></div>

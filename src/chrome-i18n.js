@@ -289,6 +289,10 @@ const VI_FRAGMENTS = [
     "Unsent notes are saved with this review, so opening it again in a new tab, window or device brings them back.",
     "Ghi chú chưa gửi được lưu cùng trang review này, nên mở lại trang ở thẻ, cửa sổ hay máy khác vẫn thấy chúng.",
   ],
+  [
+    "Unsent notes stay in this browser tab until you send them.",
+    "Ghi chú chưa gửi chỉ nằm trong thẻ trình duyệt này cho tới khi bạn gửi.",
+  ],
   ["This review is open in another Folio tab.", "Trang review này đang mở ở một thẻ Folio khác."],
   ["Nothing queued in this tab.", "Không có gì đang chờ trong thẻ này."],
   ["Hide conversation", "Ẩn hội thoại"],

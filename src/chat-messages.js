@@ -51,7 +51,7 @@ const LIST_FENCE_OPEN = /^(\s*)(```|~~~)(?!.*\2)/;
 const LONG_INLINE_CODE = 24;
 const HEADING = /^(#{1,6})\s+(.+?)(?:\s+#+)?\s*$/;
 
-function escapeHtml(value) {
+export function escapeHtml(value) {
   return String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
@@ -584,6 +584,23 @@ export function serializeChat(chat) {
     serialized.push(entry);
   }
   return serialized;
+}
+
+// Folio: the transcript for whoever holds a review link. A whiteboard note ends with where its files
+// are on this machine (`queueWhiteboardFeedback` in chrome-client.js), and an answer quotes its note.
+export function chatWithoutLocalFiles(chat) {
+  const cut = (value) => {
+    const text = String(value || "");
+    const files = text.indexOf("Edited scene JSON: ");
+    return files === -1 ? text : text.slice(0, files).trimEnd();
+  };
+  return (Array.isArray(chat) ? chat : []).map((entry) => {
+    if (entry?.kind === "whiteboard") return { ...entry, text: cut(entry.text) };
+    if (entry?.kind === "reply" && entry.anchor) {
+      return { ...entry, anchor: { ...entry.anchor, excerpt: cut(entry.anchor.excerpt) } };
+    }
+    return entry;
+  });
 }
 
 export function storedChatBytes(chat) {

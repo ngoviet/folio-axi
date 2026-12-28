@@ -344,8 +344,11 @@ export class SessionStore {
     if (!restoring) {
       let noteSeq = lastNoteNumber(session);
       for (const prompt of acceptedPrompts) {
-        // Only a restore keeps a note id it was handed: the server numbers new notes itself.
+        // Only a restore keeps a note id it was handed: the server numbers new notes itself. The same
+        // goes for the mark of a prompt that came through the page's review link.
         delete prompt.note;
+        if (options.viaLink === true) prompt.via = "link";
+        else delete prompt.via;
         resolveThreadAnswer(prompt, session.chat);
         const entry = chatEntryForPrompt(prompt, at);
         if (!entry) continue;
@@ -987,6 +990,25 @@ export class SessionStore {
     });
   }
 
+  // Folio: brings back a page that `folio-axi end` or `endStaleSessions` ended, for someone opening
+  // its review link. Returns null, writing nothing, for a page that is open or that the reviewer ended.
+  // Unlike `upsertSession` no agent did this, so `owner_closed_at` stays as it is.
+  async reopenAgentEnded(key) {
+    return this.runExclusive(async () => {
+      const state = await this.readState();
+      const session = state.sessions[key];
+      if (session?.status !== "ended" || session.ended_by === "user") return null;
+      session.status = "open";
+      delete session.ended_by;
+      delete session.ended_reason;
+      delete session.ended_at;
+      session.closed_delivery_seq = normalizeRevision(session.delivery_seq);
+      session.updated_at = new Date().toISOString();
+      await this.writeState(state);
+      return session;
+    });
+  }
+
   // Folio: `replyTo` aims the reply at one note's thread. A note that is not in the transcript is
   // refused with `{ note_not_found: true }` and nothing is written.
   async addAgentReply(key, text, { requireOpen = false, replyTo = "" } = {}) {
@@ -1260,6 +1282,8 @@ function normalizePrompt(prompt) {
   if (replyTo) normalized.reply_to = replyTo;
   const note = normalizeNoteId(prompt.note);
   if (note) normalized.note = note;
+  // Folio: like `note`, kept only for a restore; the server marks a new prompt itself.
+  if (prompt.via === "link") normalized.via = "link";
   return { prompt: normalized, malformed };
 }
 
