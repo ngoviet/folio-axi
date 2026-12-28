@@ -76,4 +76,6 @@ Feedback sent through a link carries `via: link` when the agent reads it.
   newest tab, and the earlier one offers **Take over here**.
 - This machine has to be on, with a Folio server running. While links work, the server does not stop
   itself for being idle.
+- A page whose review has ended still opens through its link, but only to read: it says so and accepts no
+  more feedback until it is reopened with `--reopen`. The link stays the same.
 - A chat app that previews links gets the page's title and nothing else.
