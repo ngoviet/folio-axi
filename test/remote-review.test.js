@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { connect } from "node:net";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+
+import { WebSocket } from "ws";
 
 import { createOpenOutput, createPollOutput } from "../src/cli.js";
 import { formatHookFeedback, REVIEW_LINK_RULE } from "../src/hooks.js";
@@ -26,14 +28,18 @@ const ENV = {
 /**
  * @param {number} port
  * @param {string} requestPath
- * @param {{ method?: string, headers?: Record<string, string>, body?: any, host?: string }} [init]
+ * @param {{ method?: string, headers?: Record<string, string>, body?: any, host?: string, address?: string }} [init]
  */
-function send(port, requestPath, { method = "GET", headers = {}, body, host = PUBLIC_HOST } = {}) {
+function send(
+  port,
+  requestPath,
+  { method = "GET", headers = {}, body, host = PUBLIC_HOST, address = "127.0.0.1" } = {},
+) {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body);
     const request = httpRequest(
       {
-        host: "127.0.0.1",
+        host: address,
         port,
         path: requestPath,
         method,
@@ -600,6 +606,74 @@ test("a link holder names no file on this machine, and is told of none", async (
   });
 });
 
+test("the conversation a link holder reads leaves out where whiteboard files are", async () => {
+  await withServer({}, async ({ open, gatePort, local, state, server }) => {
+    const page = await open("plan.html");
+    const gate = await gatePort();
+    const origin = `http://127.0.0.1:${server.port}`;
+    const here = (action, body) => local(`/api/${page.key}/${action}`, { method: "POST", headers: { origin }, body });
+    const files = (
+      await here("whiteboard/0/feedback-files", {
+        scene: { elements: [] },
+        pngDataUrl: `data:image/png;base64,${Buffer.from("png").toString("base64")}`,
+      })
+    ).json();
+    assert.ok(files.scene_path.startsWith(state));
+    const prompt = `move this box\n\nWhiteboard edits to diagram 1:\n1 moved\n\nEdited scene JSON: ${files.scene_path}\nPNG preview: ${files.preview_path}`;
+    const target = { type: "excalidraw-scene", diagramIndex: 0, scenePath: files.scene_path, previewPath: "" };
+    const sent = await here("prompts", { prompts: [{ prompt, tag: "whiteboard", target }] });
+    assert.equal(sent.status, 200, sent.text);
+    const note = sent.json().chat[0].note_id;
+    assert.equal((await here("prompts", { prompts: [{ prompt: "and this", reply_to: note }] })).status, 200);
+
+    const { review, data, cookie } = await visit(gate, page.remote_url);
+    const socket = new WebSocket(`ws://127.0.0.1:${gate}/events/${page.key}`, {
+      headers: { host: PUBLIC_HOST, cookie, origin: PUBLIC_ORIGIN },
+    });
+    const syncs = [];
+    let arrived = () => {};
+    socket.on("message", (message) => {
+      const event = JSON.parse(String(message));
+      if (event.type !== "chat-sync") return;
+      syncs.push(event.data);
+      arrived();
+    });
+    const syncCount = async (count) => {
+      while (syncs.length < count) await new Promise((resolve) => (arrived = () => resolve(undefined)));
+    };
+    try {
+      await syncCount(1);
+      const answered = await send(gate, `/api/${page.key}/prompts`, {
+        method: "POST",
+        headers: { cookie, origin: PUBLIC_ORIGIN },
+        body: { prompts: [{ prompt: "thanks", tag: "message" }] },
+      });
+      assert.equal(answered.status, 200, answered.text);
+      await syncCount(2);
+      const outputs = {
+        page: data.initialChat,
+        first: syncs[0].chat,
+        live: syncs[1].chat,
+        answer: answered.json().chat,
+      };
+      for (const [name, chat] of Object.entries(outputs)) {
+        assert.match(chat[0].text, /^move this box[^]*1 moved$/, name);
+        assert.match(chat[1].anchor.excerpt, /^move this box/, name);
+        assert.ok(!JSON.stringify(chat).includes(path.basename(path.dirname(state))), name);
+      }
+      assert.ok(!review.text.includes(JSON.stringify(state).slice(1, -1)));
+    } finally {
+      socket.terminate();
+    }
+
+    const stored = sessionData((await local(`/session/${page.key}`)).text);
+    assert.equal(stored.initialChat[0].text, prompt, "copied into a new agent session on this machine");
+    const polled = (await local(`/api/poll?file=${encodeURIComponent(page.file)}&timeoutMs=1000`)).json();
+    assert.equal(polled.prompts[0].prompt, prompt);
+    assert.equal(polled.prompts[0].target.scenePath, files.scene_path);
+  });
+});
+
 test("a link holder sees the page's name, not where it lives or what another tab has not sent", async () => {
   await withServer({}, async ({ open, gatePort, local, dir }) => {
     const page = await open("private-folder/plan.html");
@@ -883,6 +957,32 @@ test("this machine controls links by the name its server was asked to listen on"
     }
   });
 });
+
+const linkLocal = Object.entries(networkInterfaces())
+  .flatMap(([name, entries]) => (entries || []).map((entry) => ({ name, ...entry })))
+  .find((entry) => entry.family === "IPv6" && /^fe[89ab]/i.test(entry.address));
+
+test(
+  "this machine controls links when its name resolves to a link-local address",
+  { skip: linkLocal ? false : "no link-local IPv6 address on this machine" },
+  async () => {
+    const zone = process.platform === "win32" ? linkLocal.scopeid : linkLocal.name;
+    const address = `${linkLocal.address}%${zone}`;
+    const serveOptions = {
+      hosts: ["127.0.0.1", "my-pc.example.test"],
+      lookupHost: async (host) => [
+        host === "my-pc.example.test" ? { address, family: 6 } : { address: host, family: 4 },
+      ],
+    };
+    await withServer({ serve: serveOptions }, async ({ open, local, server }) => {
+      const page = await open("plan.html");
+      const host = `my-pc.example.test:${server.port}`;
+      const asked = await local(`/api/remote?file=${encodeURIComponent(page.file)}`, { host, address });
+      assert.equal(asked.status, 200, asked.text);
+      assert.equal(asked.json().link, page.remote_url);
+    });
+  },
+);
 
 test("a reset ends an event connection that is still being checked", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "folio-remote-links-"));

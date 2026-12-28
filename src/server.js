@@ -67,6 +67,7 @@ import {
   findNoteRoot,
   normalizeNoteId,
   openDeliveryNotes,
+  chatWithoutLocalFiles,
   serializeChat,
   serializeChatAckIds,
   serializeChatSync,
@@ -1010,8 +1011,9 @@ export async function serve({
   const isLocalControl = (req) => {
     const own = (address) => isLoopbackAddress(address) || localInterfaceAddresses().includes(address);
     const hostname = hostnameFromHostHeader(req.headers.host ?? "") || "";
+    const peer = String(req.socket.remoteAddress || "").replace(/^::ffff:/, "");
     return (
-      own(String(req.socket.remoteAddress || "").replace(/^::ffff:/, "")) &&
+      (own(peer) || (peer !== "" && req.socket.remoteAddress === req.socket.localAddress)) &&
       (hostname === "localhost" ||
         own(hostname) ||
         requestedListenHosts.some((name) => name.toLowerCase() === hostname)) &&
@@ -1666,10 +1668,12 @@ export async function serve({
       // sending chrome can settle its queued bubbles in place, and sync every other tab of this
       // session at send time rather than when a poll happens to take the batch.
       events.emit("chat-sync", req.params.key, publishedSession);
+      const sync = serializeChatSync(publishedSession);
+      if (link) sync.chat = chatWithoutLocalFiles(sync.chat);
       res.json({
         status: "queued",
         pending_prompts: publishedSession.pending_prompts,
-        ...serializeChatSync(publishedSession),
+        ...sync,
       });
       if (shouldEndSession) await shutdownIfNoLiveSessions();
     } catch (error) {
@@ -2684,7 +2688,9 @@ export async function serve({
     eventWebSocketServer.handleUpgrade(req, socket, head, (webSocket) => {
       const client = {
         sendEvent(type, data) {
-          if (webSocket.readyState === WebSocket.OPEN) webSocket.send(JSON.stringify({ type, data }));
+          if (webSocket.readyState !== WebSocket.OPEN) return;
+          if (type === "chat-sync" && req[REMOTE_LINK]) data = { ...data, chat: chatWithoutLocalFiles(data.chat) };
+          webSocket.send(JSON.stringify({ type, data }));
         },
         close(code = 1001, reason = "Folio server shutdown") {
           webSocket.close(code, reason);
@@ -4400,7 +4406,7 @@ export function createChromeHtml(
     // Folio: whoever holds a review link sees the page's name, not where it lives on this machine,
     // and none of the notes another tab has not sent (src/remote-review.js).
     const name = path.basename(session.file);
-    session = { ...session, file: name, drafts: undefined };
+    session = { ...session, file: name, drafts: undefined, chat: chatWithoutLocalFiles(session.chat) };
     project = { name: project.name, path: "", worktree: "" };
     pageInfo = { ...pageInfo, branch: "", page: name, machine: "" };
   }
