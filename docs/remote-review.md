@@ -62,8 +62,9 @@ directory; deleting that file ends them all.
 - The review page as on this machine, with the file's name in place of its path, and without the git
   branch, the machine's name or **Publish link**.
 - Files in the page's folder and the folders under it when they are style sheets, scripts, images, fonts,
-  audio or video, whether or not the page uses them. Any other file only when the page itself points at it in an `href`, `src`, `data` or `poster` attribute, and
-  another HTML page never, because the folder usually holds other reports.
+  audio or video, whether or not the page uses them. Any other file only when the page itself points at it
+  in an `href`, `src`, `data` or `poster` attribute, and another HTML page never, because the folder
+  usually holds other reports.
 - Unsent notes stay in the visitor's own tab. They are not stored on this machine, and notes another tab
   has not sent are not shown.
 
