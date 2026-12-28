@@ -123,10 +123,11 @@ export function resolveRemoteAccess(env = process.env) {
     return invalid("remoteProxy must be IP addresses, separated by spaces");
   }
   const exclude = String(env.FOLIO_AXI_REMOTE_EXCLUDE ?? "")
-    .split(/[\s,]+/)
+    .split(",")
+    .map((name) => name.trim())
     .filter(Boolean);
-  if (exclude.some((name) => /[\\/:*?"<>|]/.test(name) || /^\.+$/.test(name))) {
-    return invalid("remoteExclude must be folder names, not paths, separated by spaces");
+  if (exclude.some((name) => /[\\/:*?"<>|\p{Cc}]/u.test(name) || /^\.+$/.test(name))) {
+    return invalid("remoteExclude must be text with folder names, not paths, separated by commas");
   }
   return { state: "on", origin: parsed.origin, hostname: parsed.hostname, listen, proxies, exclude };
 }
@@ -157,6 +158,7 @@ function isLoopback(address) {
  * @param {string} file
  */
 export function createRemoteLinks(file) {
+  const lock = new AsyncMutex();
   /** @type {{ secret: string, resets: Record<string, number> } | null} */
   let state = null;
   try {
@@ -209,20 +211,22 @@ export function createRemoteLinks(file) {
   }
 
   return {
-    async prepare() {
-      if (!state) await save(freshState());
-    },
+    prepare: () =>
+      lock.runExclusive(async () => {
+        if (!state) await save(freshState());
+      }),
     /** The token in a page's link. */
     linkToken: (key) => sign("link", key),
     /** The token in the address of the page's own frame: it reads the page's files, nothing more. */
     assetToken: (key) => sign("asset", key),
     keyForLink: (token) => keyFor("link", token),
     keyForAsset: (token) => keyFor("asset", token),
-    async reset(key) {
-      const current = state ?? freshState();
-      await save({ ...current, resets: { ...current.resets, [key]: (Number(current.resets[key]) || 0) + 1 } });
-    },
-    resetAll: () => save(freshState()),
+    reset: (key) =>
+      lock.runExclusive(async () => {
+        const current = state ?? freshState();
+        await save({ ...current, resets: { ...current.resets, [key]: (Number(current.resets[key]) || 0) + 1 } });
+      }),
+    resetAll: () => lock.runExclusive(() => save(freshState())),
   };
 }
 
@@ -382,7 +386,7 @@ export function createRemoteReview({
 
   const isOwnOrigin = (req) => access.state === "on" && req.headers.origin === access.origin;
 
-  /** Whether the page lies in a folder the owner keeps off the internet, at any depth. */
+  /** Whether the page or file lies in a folder the owner keeps off the internet, at any depth. */
   function isExcluded(file) {
     if (access.state !== "on") return false;
     const folders = path.dirname(file).toLowerCase().split(/[\\/]/);
@@ -587,7 +591,7 @@ export function createRemoteReview({
               url: access.origin,
               listen: listenLabel(),
               proxy: access.proxies.join(" "),
-              ...(access.exclude.length ? { exclude: access.exclude.join(" ") } : {}),
+              ...(access.exclude.length ? { exclude: access.exclude.join(", ") } : {}),
             }
           : {}),
         ...(problem ? { problem } : {}),

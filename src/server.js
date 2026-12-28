@@ -1973,6 +1973,7 @@ export async function serve({
         baseDir: root,
         confineDir: root,
         resolveAbsolute: resolveDesignAssetPath,
+        ...(req[REMOTE_LINK] ? { isWithheld: remoteReview.isExcluded } : {}),
       });
       const { unresolved, notices } = splitExportWarnings(warnings);
       // Although this response downloads in normal chrome usage, an escaped artifact popup can
@@ -2248,6 +2249,10 @@ export async function serve({
       const file = await resolveArtifactAsset(root, assetPath);
       if (!file) {
         res.status(403).send("Forbidden");
+        return;
+      }
+      if (req[REMOTE_LINK] && remoteReview.isExcluded(file)) {
+        next(Object.assign(new Error("Not found"), { status: 404 }));
         return;
       }
       const mediaType = passiveMediaType(file);
@@ -2615,9 +2620,12 @@ export async function serve({
     // Body-parser errors carry a meaningful HTTP status (413 payload-too-large,
     // 400 malformed JSON); surface it instead of flattening everything to 500.
     const status = Number(error?.statusCode || error?.status) || 500;
-    // Folio: an unexpected error names files on this machine, which a link holder is not shown.
-    if (req[REMOTE_LINK] && status >= 500) {
-      writeLog(`[folio] remote review request failed: ${error instanceof Error ? error.message : String(error)}`);
+    // Folio: an unexpected error, or a file that is not there, names files on this machine, which a
+    // link holder is not shown.
+    if (req[REMOTE_LINK] && (status >= 500 || status === 404)) {
+      if (status >= 500) {
+        writeLog(`[folio] remote review request failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
       res.status(status).json({ error: "Folio could not answer this request." });
       return;
     }

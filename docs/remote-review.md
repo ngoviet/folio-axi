@@ -34,9 +34,11 @@ anyone who reaches that one can review every page.
    | `remoteListen` | `FOLIO_AXI_REMOTE_LISTEN` | This machine's address and a free port. One address, never `0.0.0.0`.                     |
    | `remoteProxy`  | `FOLIO_AXI_REMOTE_PROXY`  | The proxy's address, or several separated by spaces. Any other machine is cut off.        |
 
-   `remoteExclude` (`FOLIO_AXI_REMOTE_EXCLUDE`) is optional: names of folders, separated by spaces, whose
-   pages never get a link, at any depth. Links given out before stop working too. Use it for pages that
-   must stay on this machine, for example `"remoteExclude": "private"`.
+   `remoteExclude` (`FOLIO_AXI_REMOTE_EXCLUDE`) is optional: names of folders, separated by commas, whose
+   pages never get a link, at any depth. Links given out before stop working too, and the link of a page
+   outside such a folder cannot read the files in it, even when that page uses them. Use it for pages that
+   must stay on this machine. A name may contain spaces: `"remoteExclude": "client work, private"` is two
+   folders.
 
    A variable wins over the file. The server reads the file again at the next `folio-axi` command, so no
    restart is needed.
@@ -55,7 +57,8 @@ anyone who reaches that one can review every page.
   every link. The old ones stop working at once, also in tabs that are already open.
 
 Links stay the same across restarts. They are derived from a secret in `remote-links.json` in the state
-directory; deleting that file ends them all.
+directory. To end them all, run `folio-axi remote reset --all`; deleting that file only takes effect after
+the server restarts.
 
 ## What a visitor sees
 
@@ -64,7 +67,7 @@ directory; deleting that file ends them all.
 - Files in the page's folder and the folders under it when they are style sheets, scripts, images, fonts,
   audio or video, whether or not the page uses them. Any other file only when the page itself points at it
   in an `href`, `src`, `data` or `poster` attribute, and another HTML page never, because the folder
-  usually holds other reports.
+  usually holds other reports. A file in a folder named in `remoteExclude` never, as if it were missing.
 - Unsent notes stay in the visitor's own tab. They are not stored on this machine, and notes another tab
   has not sent are not shown.
 

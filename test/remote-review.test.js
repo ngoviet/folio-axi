@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -193,10 +193,10 @@ test("the settings are refused, with the reason, unless all of them are usable",
   });
   assert.deepEqual(lan.state === "on" && lan.proxies, ["192.168.1.9", "192.168.1.10"]);
 
-  const held = resolveRemoteAccess({ ...ENV, FOLIO_AXI_REMOTE_EXCLUDE: "private, .internal" });
-  assert.deepEqual(held.state === "on" && held.exclude, ["private", ".internal"]);
+  const held = resolveRemoteAccess({ ...ENV, FOLIO_AXI_REMOTE_EXCLUDE: " Khach hang , .internal,, " });
+  assert.deepEqual(held.state === "on" && held.exclude, ["Khach hang", ".internal"]);
   // A path here would match no folder and leave the page open, so it closes the gate instead.
-  for (const exclude of ["reports/private", "C:\\private", "..", "*"]) {
+  for (const exclude of ["reports/private", "C:\\private", "..", "*", "private\nweek"]) {
     assert.match(bad({ FOLIO_AXI_REMOTE_EXCLUDE: exclude }), /remoteExclude/);
   }
 });
@@ -742,6 +742,83 @@ test("a page in an excluded folder has no link, and an older link to it stops wo
   });
 });
 
+test("a folder name with spaces is excluded as one name", async () => {
+  await withServer({ env: { ...ENV, FOLIO_AXI_REMOTE_EXCLUDE: "Khach hang, private" } }, async ({ open, local }) => {
+    assert.equal((await open("Khach hang/plan.html")).remote_url, undefined);
+    assert.equal((await open("private/plan.html")).remote_url, undefined);
+    assert.match((await open("hang/plan.html")).remote_url, /\/r\//);
+    assert.equal((await local("/api/remote")).json().exclude, "Khach hang, private");
+  });
+});
+
+test("remoteExclude written as something other than text closes the gate", async () => {
+  await withServer({ env: {} }, async ({ state, local, open }) => {
+    const config = { remoteUrl: PUBLIC_ORIGIN, remoteListen: "127.0.0.1:0", remoteExclude: ["private"] };
+    await writeFile(path.join(state, "config.json"), JSON.stringify(config));
+    assert.equal((await open("private/plan.html")).remote_url, undefined);
+    assert.match((await local("/api/remote")).json().problem, /remoteExclude/);
+  });
+});
+
+test("a file in an excluded folder answers a link like a missing file", async () => {
+  await withServer({ env: { ...ENV, FOLIO_AXI_REMOTE_EXCLUDE: "private" } }, async ({ dir, open, gatePort, local }) => {
+    const page = await open(
+      "reports/plan.html",
+      '<!doctype html><title>P</title><link rel="stylesheet" href="Private/look.css"><a href="Private/figures.csv">d</a>',
+    );
+    const reports = path.join(dir, "reports");
+    await mkdir(path.join(reports, "Private", "week"), { recursive: true });
+    await mkdir(path.join(reports, "img"));
+    const held = ["Private/look.css", "Private/figures.csv", "Private/week/shot.png", "Private/clip.mp4"];
+    for (const name of [...held, "img/unused.png", "private.png"]) await writeFile(path.join(reports, name), name);
+    // A junction needs no privilege on Windows; elsewhere the type is ignored.
+    await symlink(path.join(reports, "Private"), path.join(reports, "alias"), "junction");
+
+    const gate = await gatePort();
+    const { review } = await visit(gate, page.remote_url);
+    const base = frameOf(review.text).replace(/index\.html$/, "");
+    const answer = async (name) => {
+      const { status, headers, text } = await send(gate, base + name);
+      return { status, type: headers["content-type"], text };
+    };
+    const missing = await answer("img/missing.png");
+    assert.equal(missing.status, 404);
+    assert.ok(!missing.text.includes(path.basename(dir)), missing.text);
+    for (const name of [...held, "alias/week/shot.png", "Private/missing.png"]) {
+      assert.deepEqual(await answer(name), missing, name);
+    }
+    for (const name of ["img/unused.png", "private.png"]) assert.equal((await answer(name)).status, 200, name);
+    for (const name of held) {
+      assert.equal((await local(`/artifact/${page.key}/${name}`)).text, name, "this machine still reads it");
+    }
+  });
+});
+
+test("an export through a link leaves out files in an excluded folder", async () => {
+  await withServer({ env: { ...ENV, FOLIO_AXI_REMOTE_EXCLUDE: "private" } }, async ({ dir, open, gatePort, local }) => {
+    const page = await open(
+      "plan.html",
+      '<!doctype html><title>P</title><link rel="stylesheet" href="private/held.css"><link rel="stylesheet" href="alias/held.css"><link rel="stylesheet" href="look.css"><body>hello</body>',
+    );
+    await mkdir(path.join(dir, "private"));
+    await writeFile(path.join(dir, "private", "held.css"), ".held{color:red}");
+    await writeFile(path.join(dir, "look.css"), ".look{color:blue}");
+    await symlink(path.join(dir, "private"), path.join(dir, "alias"), "junction");
+    const gate = await gatePort();
+    const { cookie } = await visit(gate, page.remote_url);
+
+    const through = await send(gate, `/api/${page.key}/export`, { headers: { cookie } });
+    assert.equal(through.status, 200);
+    assert.match(through.text, /\.look\{color:blue\}/);
+    assert.doesNotMatch(through.text, /\.held/);
+    assert.ok(!through.text.includes(path.basename(dir)));
+    const here = await local(`/api/${page.key}/export`);
+    assert.equal(here.text.split(".held{color:red}").length - 1, 2);
+    const count = (response) => Number(response.headers["x-lavish-export-warning-count"]);
+    assert.equal(count(through), count(here) + 2);
+  });
+});
+
 test("links are handed out only to this machine's own programs", async () => {
   await withServer({}, async ({ open, local, server }) => {
     const page = await open("plan.html");
@@ -802,6 +879,35 @@ test("an unreadable secret file gives new links instead of guessable ones", asyn
     assert.equal(links.keyForLink(links.linkToken(key)), key);
     assert.equal(links.keyForLink(links.assetToken(key)), "");
     assert.equal(createRemoteLinks(file).linkToken(key), links.linkToken(key));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("resets that overlap all count", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "folio-remote-links-"));
+  try {
+    const file = path.join(dir, "remote-links.json");
+    const links = createRemoteLinks(file);
+    const [a, b, untouched] = ["a", "b", "c"].map((digit) => digit.repeat(16));
+    const assertEnded = (tokens, round) => {
+      for (const current of [links, createRemoteLinks(file)]) {
+        for (const token of tokens) assert.equal(current.keyForLink(token), "", round);
+      }
+    };
+    await Promise.all([links.prepare(), links.reset(a)]);
+    assert.equal(createRemoteLinks(file).linkToken(a), links.linkToken(a));
+    for (let round = 0; round < 10; round += 1) {
+      let old = [links.linkToken(a), links.linkToken(b)];
+      await Promise.all([links.reset(a), links.reset(b)]);
+      assertEnded(old, `pages, round ${round}`);
+
+      old = [a, b, untouched].map(links.linkToken);
+      const both = [() => links.reset(a), () => links.resetAll()];
+      if (round % 2) both.reverse();
+      await Promise.all(both.map((start) => start()));
+      assertEnded(old, `page and all, round ${round}`);
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
