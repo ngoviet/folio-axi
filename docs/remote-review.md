@@ -18,7 +18,7 @@ anyone who reaches that one can review every page.
 
 ## Set up
 
-1. Add three settings to `config.json` in the state directory (`~/.folio-axi/config.json`):
+1. Add the first three settings to `config.json` in the state directory (`~/.folio-axi/config.json`):
 
    ```json
    {
@@ -33,6 +33,10 @@ anyone who reaches that one can review every page.
    | `remoteUrl`    | `FOLIO_AXI_REMOTE_URL`    | The public address: `https://`, the name, and the port when it is not 443. Nothing after. |
    | `remoteListen` | `FOLIO_AXI_REMOTE_LISTEN` | This machine's address and a free port. One address, never `0.0.0.0`.                     |
    | `remoteProxy`  | `FOLIO_AXI_REMOTE_PROXY`  | The proxy's address, or several separated by spaces. Any other machine is cut off.        |
+
+   `remoteExclude` (`FOLIO_AXI_REMOTE_EXCLUDE`) is optional: names of folders, separated by spaces, whose
+   pages never get a link, at any depth. Links given out before stop working too. Use it for pages that
+   must stay on this machine, for example `"remoteExclude": "private"`.
 
    A variable wins over the file. The server reads the file again at the next `folio-axi` command, so no
    restart is needed.

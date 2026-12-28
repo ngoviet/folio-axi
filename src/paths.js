@@ -87,6 +87,7 @@ const SERVER_SETTINGS_IN_CONFIG_FILE = {
   remoteUrl: "FOLIO_AXI_REMOTE_URL",
   remoteListen: "FOLIO_AXI_REMOTE_LISTEN",
   remoteProxy: "FOLIO_AXI_REMOTE_PROXY",
+  remoteExclude: "FOLIO_AXI_REMOTE_EXCLUDE",
 };
 
 /**

@@ -1032,12 +1032,14 @@ export async function serve({
     remoteControl(async (req, res) => {
       const file = String(req.query.file || "");
       const key = file ? sessionKey(file) : "";
-      if (key && !(await store.findByKey(key))) {
+      const session = key ? await store.findByKey(key) : null;
+      if (key && !session) {
         res.status(404).json({ code: "NOT_FOUND", error: "This page has no Folio session: open it first" });
         return;
       }
-      const link = key ? remoteReview.linkFor(key) : "";
-      res.json({ ...remoteReview.status(), ...(link ? { link } : {}) });
+      const link = session ? remoteReview.linkFor(key, session.file) : "";
+      const excluded = session ? remoteReview.isExcluded(session.file) : false;
+      res.json({ ...remoteReview.status(), ...(link ? { link } : {}), ...(excluded ? { excluded } : {}) });
     }),
   );
 
@@ -1050,12 +1052,13 @@ export async function serve({
         return;
       }
       const key = req.body?.file ? sessionKey(String(req.body.file)) : "";
-      if (!key || !(await store.findByKey(key))) {
+      const session = key ? await store.findByKey(key) : null;
+      if (!session) {
         res.status(404).json({ code: "NOT_FOUND", error: "This page has no Folio session: open it first" });
         return;
       }
       await remoteReview.reset(key);
-      const link = remoteReview.linkFor(key);
+      const link = remoteReview.linkFor(key, session.file);
       res.json({ status: "reset", scope: "page", ...(link ? { link } : {}) });
     }),
   );
@@ -1122,7 +1125,7 @@ export async function serve({
       await syncOutstandingRepairs(key);
       await watchSession(session, watchers, events, logEvent, reloadDebounceMs);
       await remoteReview.sync();
-      const remoteUrl = isLocalControl(req) ? remoteReview.linkFor(key) : "";
+      const remoteUrl = isLocalControl(req) ? remoteReview.linkFor(key, file) : "";
       res.json({
         key,
         file,

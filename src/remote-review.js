@@ -75,11 +75,11 @@ const REFERENCE_ATTRIBUTE = /\b(?:href|src|data|poster)\s*=\s*(?:"([^"]*)"|'([^'
 
 /**
  * @typedef {{ state: "off" } | { state: "invalid", problem: string } |
- *   { state: "on", origin: string, hostname: string, listen: { host: string, port: number }, proxies: string[] }} RemoteAccess
+ *   { state: "on", origin: string, hostname: string, listen: { host: string, port: number }, proxies: string[], exclude: string[] }} RemoteAccess
  */
 
 /**
- * The three settings, from the environment or `config.json` (`withConfiguredServerSettings`). Anything
+ * The settings, from the environment or `config.json` (`withConfiguredServerSettings`). Anything
  * unusable keeps the listener closed and says why.
  * @param {NodeJS.ProcessEnv} env
  * @returns {RemoteAccess}
@@ -120,7 +120,13 @@ export function resolveRemoteAccess(env = process.env) {
   if (proxies.some((proxy) => !isIP(proxy) || isWildcardHost(proxy))) {
     return invalid("remoteProxy must be IP addresses, separated by spaces");
   }
-  return { state: "on", origin: parsed.origin, hostname: parsed.hostname, listen, proxies };
+  const exclude = String(env.FOLIO_AXI_REMOTE_EXCLUDE ?? "")
+    .split(/[\s,]+/)
+    .filter(Boolean);
+  if (exclude.some((name) => /[\\/:*?"<>|]/.test(name) || /^\.+$/.test(name))) {
+    return invalid("remoteExclude must be folder names, not paths, separated by spaces");
+  }
+  return { state: "on", origin: parsed.origin, hostname: parsed.hostname, listen, proxies, exclude };
 }
 
 function parseListenAddress(value) {
@@ -372,6 +378,20 @@ export function createRemoteReview({
 
   const isOwnOrigin = (req) => access.state === "on" && req.headers.origin === access.origin;
 
+  /** Whether the page lies in a folder the owner keeps off the internet, at any depth. */
+  function isExcluded(file) {
+    if (access.state !== "on") return false;
+    const folders = path.dirname(file).toLowerCase().split(/[\\/]/);
+    return access.exclude.some((name) => folders.includes(name.toLowerCase()));
+  }
+
+  // Asked on every request, not only when a link is made: the setting also ends links given out before.
+  async function isWithheld(key) {
+    if (access.state !== "on" || access.exclude.length === 0) return false;
+    const page = await findPage(key);
+    return !page || isExcluded(page.file);
+  }
+
   /** The pages this browser has opened by their links, from the cookie each link set. */
   function linkedKeys(req) {
     const keys = [];
@@ -434,7 +454,7 @@ export function createRemoteReview({
     if (link) {
       const key = links.keyForLink(link[1]);
       const page = key ? await findPage(key) : null;
-      if (!page) {
+      if (!page || isExcluded(page.file)) {
         sendNotice(req, res, 404, COPY[language(req)].gone);
         return;
       }
@@ -449,7 +469,7 @@ export function createRemoteReview({
 
     const asset = reading && ASSET_PATH.exec(pathname);
     if (asset) {
-      if (links.keyForAsset(asset[1]) !== asset[2]) sendText(res, 404, "Not found.");
+      if (links.keyForAsset(asset[1]) !== asset[2] || (await isWithheld(asset[2]))) sendText(res, 404, "Not found.");
       else await sendPageFile(req, res, asset[2], asset[3], search);
       return;
     }
@@ -466,7 +486,7 @@ export function createRemoteReview({
       return;
     }
     const keys = linkedKeys(req);
-    if (isLibraries ? keys.length === 0 : !keys.includes(key)) {
+    if (isLibraries ? keys.length === 0 : !keys.includes(key) || (await isWithheld(key))) {
       sendJson(res, 401, { error: "Open the review link again." });
       return;
     }
@@ -520,11 +540,12 @@ export function createRemoteReview({
 
   // Nothing above this catches: Node hands the socket over without an error listener, and a throw here
   // would end the server that every review page and agent shares.
-  function handleRemoteUpgrade(req, socket, head) {
+  async function handleRemoteUpgrade(req, socket, head) {
     socket.on("error", () => {});
     try {
       const match = EVENTS_PATH.exec(String(req.url || ""));
-      if (!match || !acceptsHost(req) || !isOwnOrigin(req) || !linkedKeys(req).includes(match[1])) {
+      const allowed = match && acceptsHost(req) && isOwnOrigin(req) && linkedKeys(req).includes(match[1]);
+      if (!allowed || (await isWithheld(match[1]))) {
         socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         return;
       }
@@ -543,9 +564,12 @@ export function createRemoteReview({
     /** True while links work, which is what keeps an otherwise idle server running. */
     serving: () => access.state === "on" && server !== null,
     /** The page's link, or "" while remote review is not being served. */
-    linkFor(key) {
-      return access.state === "on" && this.serving() ? `${access.origin}/r/${links.linkToken(key)}` : "";
+    linkFor(key, file) {
+      return access.state === "on" && this.serving() && !isExcluded(file)
+        ? `${access.origin}/r/${links.linkToken(key)}`
+        : "";
     },
+    isExcluded,
     problem() {
       return access.state === "invalid" ? access.problem : access.state === "on" ? bindProblem : "";
     },
@@ -554,7 +578,12 @@ export function createRemoteReview({
       return {
         status: problem ? "problem" : access.state === "on" ? "on" : "off",
         ...(access.state === "on"
-          ? { url: access.origin, listen: listenLabel(), proxy: access.proxies.join(" ") }
+          ? {
+              url: access.origin,
+              listen: listenLabel(),
+              proxy: access.proxies.join(" "),
+              ...(access.exclude.length ? { exclude: access.exclude.join(" ") } : {}),
+            }
           : {}),
         ...(problem ? { problem } : {}),
         ...(refused ? { last_refused: refused } : {}),

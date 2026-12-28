@@ -191,6 +191,13 @@ test("the settings are refused, with the reason, unless all of them are usable",
     FOLIO_AXI_REMOTE_PROXY: "192.168.1.9 192.168.1.10",
   });
   assert.deepEqual(lan.state === "on" && lan.proxies, ["192.168.1.9", "192.168.1.10"]);
+
+  const held = resolveRemoteAccess({ ...ENV, FOLIO_AXI_REMOTE_EXCLUDE: "private, .internal" });
+  assert.deepEqual(held.state === "on" && held.exclude, ["private", ".internal"]);
+  // A path here would match no folder and leave the page open, so it closes the gate instead.
+  for (const exclude of ["reports/private", "C:\\private", "..", "*"]) {
+    assert.match(bad({ FOLIO_AXI_REMOTE_EXCLUDE: exclude }), /remoteExclude/);
+  }
 });
 
 test("config.json turns remote review on and off without a restart", async () => {
@@ -594,6 +601,38 @@ test("a link survives a restart, and a reset ends it with everything opened from
     const stored = JSON.parse(await readFile(path.join(context.state, "remote-links.json"), "utf8"));
     assert.match(stored.secret, /^[0-9a-f]{64}$/);
     assert.doesNotMatch(await readFile(path.join(context.state, "state.json"), "utf8"), new RegExp(stored.secret));
+  });
+});
+
+test("a page in an excluded folder has no link, and an older link to it stops working", async () => {
+  await withServer({ env: {} }, async ({ state, local, open, gatePort }) => {
+    const config = { remoteUrl: PUBLIC_ORIGIN, remoteListen: "127.0.0.1:0", remoteProxy: "127.0.0.1" };
+    await writeFile(path.join(state, "config.json"), JSON.stringify(config));
+    const held = await open(path.join("Private", "week", "plan.html"));
+    const other = await open("private.html");
+    let gate = await gatePort();
+    const { cookie, review } = await visit(gate, held.remote_url);
+
+    await writeFile(path.join(state, "config.json"), JSON.stringify({ ...config, remoteExclude: "private" }));
+    assert.equal((await open(path.join("Private", "week", "plan.html"))).remote_url, undefined);
+    assert.equal((await open("private.html")).remote_url, other.remote_url, "a file name is not a folder");
+    const asked = (await local(`/api/remote?file=${encodeURIComponent(held.file)}`)).json();
+    assert.equal(asked.link, undefined);
+    assert.equal(asked.excluded, true);
+
+    gate = await gatePort();
+    const token = linkPath(held.remote_url);
+    const headers = { cookie, origin: PUBLIC_ORIGIN };
+    assert.equal((await send(gate, token)).status, 404);
+    assert.equal((await send(gate, `${token}/review`)).status, 404);
+    assert.equal((await send(gate, frameOf(review.text))).status, 404);
+    assert.equal((await send(gate, `/api/${held.key}/export`, { headers })).status, 401);
+    const events = await upgrade(gate, `/events/${held.key}`, headers);
+    assert.equal(events.status, 403);
+    events.socket.destroy();
+    assert.equal((await visit(gate, other.remote_url)).review.status, 200);
+    const reset = await local("/api/remote/reset", { method: "POST", body: { file: held.file } });
+    assert.equal(reset.json().link, undefined);
   });
 });
 

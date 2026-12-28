@@ -997,18 +997,21 @@ async function remoteCommand(args) {
       ],
     };
   }
-  const { link, ...remote } = await fetchJson(
+  const { link, excluded, ...remote } = await fetchJson(
     `${baseUrl}/api/remote${absolute ? `?file=${encodeURIComponent(absolute)}` : ""}`,
   );
   return {
     remote,
     ...(link ? { link } : {}),
+    ...(excluded ? { excluded } : {}),
     help: [
       remote.status === "off"
         ? `Review links for the internet are not set up. The owner puts remoteUrl, remoteListen and remoteProxy in ${path.join(stateDir(), "config.json")}; no restart is needed`
         : link
           ? "Whoever has this link can read and review this page, and nothing else. Run `folio-axi remote reset <html-file>` to replace it"
-          : "Run `folio-axi remote <html-file>` for the review link of an open page",
+          : excluded
+            ? "The owner keeps this page's folder off the internet (remoteExclude), so it has no review link. Do not publish it another way"
+            : "Run `folio-axi remote <html-file>` for the review link of an open page",
     ],
   };
 }
