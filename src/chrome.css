@@ -1961,7 +1961,9 @@ html[lang="vi"] .chat:empty::before {
   background: var(--amber-900);
   color: var(--accent-hover);
 }
-.send-hint[hidden] {
+.send-hint[hidden],
+.actions .button[hidden],
+.menu-rule[hidden] {
   display: none;
 }
 @media (max-width: 320px) {

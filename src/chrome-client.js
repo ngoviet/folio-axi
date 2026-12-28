@@ -355,7 +355,7 @@ const pendingAcknowledgements = new Set();
 const feedbackPreparations = new Set();
 /** @type {TerminalSubmission | null} */
 let terminalSubmission =
-  loadJsonState(terminalStorageKey, false) === true
+  !viaLink && loadJsonState(terminalStorageKey, false) === true
     ? { prompts: queued.slice(), inFlight: false, order: ++nextSendOperationOrder }
     : null;
 // Folio: a reservation that holds only the chrome's own ending sentence (an empty Send & End that
@@ -5597,7 +5597,8 @@ window.addEventListener("message", (event) => {
   // removal note below: the iframe cannot be trusted to decide a delete, and the
   // chrome cannot see every live reference, so reclamation is the sweeper's job.
   if (msg.type === "lavish:sendQueuedPrompts") sendQueued();
-  if (msg.type === "lavish:endSession") endSession();
+  // Folio: a review link only sends; the page stays open for everyone else who has it.
+  if (msg.type === "lavish:endSession" && !viaLink) endSession();
   if (msg.type === "lavish:revisions") applyRevisionMessage(msg);
   if (msg.type === "lavish:toggleAnnotationMode") toggleAnnotationMode();
   if (msg.type === "lavish:editQueuedAnchor") editQueuedAnchor(String(msg.selector || ""));

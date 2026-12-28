@@ -990,6 +990,25 @@ export class SessionStore {
     });
   }
 
+  // Folio: brings back a page that `folio-axi end` or `endStaleSessions` ended, for someone opening
+  // its review link. Returns null, writing nothing, for a page that is open or that the reviewer ended.
+  // Unlike `upsertSession` no agent did this, so `owner_closed_at` stays as it is.
+  async reopenAgentEnded(key) {
+    return this.runExclusive(async () => {
+      const state = await this.readState();
+      const session = state.sessions[key];
+      if (session?.status !== "ended" || session.ended_by === "user") return null;
+      session.status = "open";
+      delete session.ended_by;
+      delete session.ended_reason;
+      delete session.ended_at;
+      session.closed_delivery_seq = normalizeRevision(session.delivery_seq);
+      session.updated_at = new Date().toISOString();
+      await this.writeState(state);
+      return session;
+    });
+  }
+
   // Folio: `replyTo` aims the reply at one note's thread. A note that is not in the transcript is
   // refused with `{ note_not_found: true }` and nothing is written.
   async addAgentReply(key, text, { requireOpen = false, replyTo = "" } = {}) {

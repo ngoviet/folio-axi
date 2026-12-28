@@ -44,7 +44,7 @@ const PAGE_ROUTES = [
   ["GET", `/api/(${KEY})/(?:export|layout-warnings|mermaid-sources|whiteboard/\\d{1,3}|attachments/[^/]+)`],
   [
     "POST",
-    `/api/(${KEY})/(?:prompts|end|attachments|layout-diagnostics|layout-warnings/(?:queue|dismiss)|chrome-loads/begin|artifact-loads/begin|whiteboard-channel|whiteboard/\\d{1,3}/feedback-files)`,
+    `/api/(${KEY})/(?:prompts|attachments|layout-diagnostics|layout-warnings/(?:queue|dismiss)|chrome-loads/begin|artifact-loads/begin|whiteboard-channel|whiteboard/\\d{1,3}/feedback-files)`,
   ],
   ["PUT", `/api/(${KEY})/whiteboard/\\d{1,3}`],
   ["DELETE", `/api/(${KEY})/attachments/[^/]+`],
@@ -54,6 +54,8 @@ const LIBRARIES_PATH = "/api/whiteboard-libraries";
 
 // Asked for by every review page and refused to a link holder, each with its own answer.
 const REFUSED_ROUTES = [
+  // One visitor would close the page for everyone else who has its link.
+  { method: "POST", action: "end", error: "Only the machine that runs Folio can end a review." },
   // Publishing sends the page somewhere else under the owner's account.
   { method: "POST", action: "share", error: "Publishing is only available on the machine that runs Folio." },
   // A stored draft is restored into the next tab that opens the page, the owner's included, where
@@ -231,6 +233,7 @@ export function createRemoteLinks(file) {
  *   app: (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => void,
  *   handleUpgrade: (req: import("node:http").IncomingMessage, socket: import("node:stream").Duplex, head: Buffer) => void,
  *   findPage: (key: string) => Promise<{ file: string, title: string } | null>,
+ *   onVisit: (key: string) => Promise<void>,
  *   localPort: () => number,
  *   writeLog?: (line: string) => void,
  * }} options
@@ -241,6 +244,7 @@ export function createRemoteReview({
   app,
   handleUpgrade,
   findPage,
+  onVisit,
   localPort,
   writeLog = () => {},
 }) {
@@ -462,6 +466,7 @@ export function createRemoteReview({
         sendDoor(req, res, page, `${pathname}/review${search}`);
         return;
       }
+      await onVisit(key);
       res.setHeader("set-cookie", linkCookies(key, link[1]));
       pass(req, res, `/session/${key}${search}`, key);
       return;

@@ -19,7 +19,7 @@ const servedChromeIds = new Set(
 
 const SERVED_TAB_ICON = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>";
 
-/** @typedef {{ key: string, file: string, layoutGateEnabled?: boolean, layoutGateMaxHoldMs?: number, modeToggleHotkeyKey?: string, initialChat?: any[], initialChatAckIds?: string[], initialChatRevision?: number, initialLayoutWarnings?: any[], chromeLoadToken?: string, initialArtifactRevision?: number, initialArtifactLoadToken?: string, initialArtifactLoadSequence?: number, attachmentMaxBytes?: number, attachmentMaxCount?: number, attachmentAcceptedMime?: string[], initialEnded?: boolean, initialEndedBy?: string | null, initialOwnerClosed?: boolean, initialDrafts?: any[], draftMaxPrompts?: number, shareSelfHosted?: boolean, shareDestination?: string, revisionPalette?: { hex: string, borderStyle: string, pattern: string }[] }} HarnessSessionData */
+/** @typedef {{ key: string, file: string, layoutGateEnabled?: boolean, layoutGateMaxHoldMs?: number, modeToggleHotkeyKey?: string, initialChat?: any[], initialChatAckIds?: string[], initialChatRevision?: number, initialLayoutWarnings?: any[], chromeLoadToken?: string, initialArtifactRevision?: number, initialArtifactLoadToken?: string, initialArtifactLoadSequence?: number, attachmentMaxBytes?: number, attachmentMaxCount?: number, attachmentAcceptedMime?: string[], initialEnded?: boolean, initialEndedBy?: string | null, initialOwnerClosed?: boolean, initialDrafts?: any[], draftMaxPrompts?: number, viaLink?: boolean, shareSelfHosted?: boolean, shareDestination?: string, revisionPalette?: { hex: string, borderStyle: string, pattern: string }[] }} HarnessSessionData */
 /** @type {HarnessSessionData} */
 const defaultSessionData = {
   key: "abc",
@@ -437,6 +437,7 @@ async function createChromeHarness({
       : {}),
     fetch: harnessFetch,
     location: {
+      pathname: "/session/abc",
       protocol: "http:",
       host: "lavish.test",
       href: "http://lavish.test/session/abc",
@@ -984,6 +985,24 @@ test("a queued send falls back without a snapshot and ignores a late snapshot", 
     ["Keep this for later"],
     "a late snapshot must not submit newer work the user has not sent",
   );
+});
+
+test("a page opened by its review link cannot end the review, even when the page itself asks", async () => {
+  const endPosts = async (viaLink) => {
+    const posts = [];
+    const chrome = await createChromeHarness({
+      sessionData: { ...defaultSessionData, viaLink },
+      fetchImpl: async (url) => {
+        posts.push(String(url));
+        return { ok: true, json: async () => ({}) };
+      },
+    });
+    chrome.sendFrameMessage({ type: "lavish:endSession" });
+    await flushPromises();
+    return { ends: posts.filter((url) => url.endsWith("/end")).length, sendOff: chrome.element("send").disabled };
+  };
+  assert.deepEqual(await endPosts(false), { ends: 1, sendOff: true });
+  assert.deepEqual(await endPosts(true), { ends: 0, sendOff: false });
 });
 
 test("Copy snapshot stays independent while a Send snapshot is pending", async () => {

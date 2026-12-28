@@ -11,6 +11,7 @@ import { formatHookFeedback, REVIEW_LINK_RULE } from "../src/hooks.js";
 import { withConfiguredServerSettings } from "../src/paths.js";
 import { createRemoteLinks, resolveRemoteAccess } from "../src/remote-review.js";
 import { serve } from "../src/server.js";
+import { SessionStore } from "../src/session-store.js";
 
 // Folio: review from the internet. The link is the key: whoever has a page's link reads and reviews
 // that page, and reaches nothing else.
@@ -295,6 +296,111 @@ test("whoever has the link reads the page and sends feedback, marked as coming f
       ],
     );
   });
+});
+
+// The link stays usable for everyone who has it, so one visitor cannot close the page for the rest.
+test("a review link sends feedback but never ends the review", async () => {
+  await withServer({}, async ({ open, gatePort, local }) => {
+    const page = await open("plan.html");
+    const gate = await gatePort();
+    const { review, cookie } = await visit(gate, page.remote_url);
+    const headers = { cookie, origin: PUBLIC_ORIGIN };
+    const hiddenIn = (html, id) => new RegExp(`<button[^>]* id="${id}"[^>]* hidden[ >]`).test(html);
+    const own = (await local(`/session/${page.key}`)).text;
+    for (const id of ["sendAndEnd", "end"]) {
+      assert.equal(hiddenIn(review.text, id), true, `${id} by link`);
+      assert.equal(hiddenIn(own, id), false, `${id} on this machine`);
+    }
+
+    const refused = await send(gate, `/api/${page.key}/end`, { method: "POST", headers, body: {} });
+    assert.equal(refused.status, 403);
+    assert.match(refused.json().error, /machine that runs Folio/);
+
+    // A tab opened before this rule still has the button: its words arrive, the page stays open.
+    for (const flag of ["endSession", "end_session"]) {
+      const sent = await send(gate, `/api/${page.key}/prompts`, {
+        method: "POST",
+        headers,
+        body: { prompts: [{ uid: "1", prompt: `Sent with ${flag}`, tag: "message" }], [flag]: true },
+      });
+      assert.equal(sent.status, 200, sent.text);
+      const polled = (await local(`/api/poll?file=${encodeURIComponent(page.file)}&timeoutMs=1000`)).json();
+      assert.deepEqual(
+        polled.prompts.map((prompt) => prompt.prompt),
+        [`Sent with ${flag}`],
+      );
+      assert.notEqual(polled.session_ended, true);
+    }
+    assert.equal((await visit(gate, page.remote_url)).data.initialEnded, false);
+
+    // On this machine the reviewer still ends it.
+    assert.equal((await local(`/api/${page.key}/end`, { method: "POST", body: {} })).status, 200);
+    assert.equal((await visit(gate, page.remote_url)).data.initialEnded, true);
+  });
+});
+
+test("opening a link brings back a page its agent ended, not one the reviewer ended on this machine", async () => {
+  await withServer({}, async ({ open, gatePort, local }) => {
+    const page = await open("plan.html");
+    const gate = await gatePort();
+    const post = async (cookie) =>
+      send(gate, `/api/${page.key}/prompts`, {
+        method: "POST",
+        headers: { cookie, origin: PUBLIC_ORIGIN },
+        body: { prompts: [{ uid: "1", prompt: "One more thing", tag: "message" }] },
+      });
+    const endedHere = async () => sessionData((await local(`/session/${page.key}`)).text).initialEnded;
+
+    await local("/api/end", { method: "POST", body: { file: page.file } });
+    // A chat app reading the link for its preview is not a visit.
+    assert.equal((await send(gate, linkPath(page.remote_url))).status, 200);
+    assert.equal(await endedHere(), true);
+
+    const back = await visit(gate, page.remote_url);
+    assert.equal(back.data.initialEnded, false);
+    assert.equal(await endedHere(), false);
+    assert.equal((await post(back.cookie)).status, 200);
+    const polled = (await local(`/api/poll?file=${encodeURIComponent(page.file)}&timeoutMs=1000`)).json();
+    assert.deepEqual(
+      polled.prompts.map((prompt) => prompt.prompt),
+      ["One more thing"],
+    );
+
+    await local(`/api/${page.key}/end`, { method: "POST", body: {} });
+    const closed = await visit(gate, page.remote_url);
+    assert.equal(closed.data.initialEnded, true);
+    assert.equal((await post(closed.cookie)).status, 409);
+  });
+});
+
+test("a page ended for being idle comes back with its conversation, its owner and nothing marked ended", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "folio-remote-store-"));
+  try {
+    const file = path.join(dir, "plan.html");
+    await writeFile(file, "<!doctype html><title>Plan</title>");
+    const store = new SessionStore(path.join(dir, "state.json"));
+    const { key } = await store.upsertSession(file, "http://127.0.0.1/x", { ownerSessionId: "owner-1" });
+    await store.queuePrompts(key, { prompts: [{ uid: "1", prompt: "Kept", tag: "message" }] });
+    await store.takeFeedback(key);
+    assert.equal(await store.reopenAgentEnded(key), null, "an open page is left alone");
+    assert.equal((await store.endStaleSessions(1, { now: Date.now() + 60_000 })).length, 1);
+
+    const back = await store.reopenAgentEnded(key);
+    assert.equal(back.status, "open");
+    for (const mark of ["ended_by", "ended_reason", "ended_at"]) assert.equal(mark in back, false, mark);
+    assert.equal(back.owner_session_id, "owner-1");
+    assert.equal(back.chat[0].text, "Kept");
+    // The round it was ended in is over, as after any reopening.
+    assert.equal(back.closed_delivery_seq, back.delivery_seq);
+    // It counts as used now, so the next sweep does not end it again.
+    assert.equal((await store.endStaleSessions(60_000)).length, 0);
+
+    await store.endSession(key, "user");
+    assert.equal(await store.reopenAgentEnded(key), null);
+    assert.equal(await store.reopenAgentEnded("0".repeat(16)), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10 });
+  }
 });
 
 test("a request needs the page's own live link, and only reaches what a review needs", async () => {

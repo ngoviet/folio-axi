@@ -3,9 +3,9 @@
 Folio normally answers only on this machine and on networks you trust. With review links set up, each
 page also gets one long address that opens it from anywhere, for example a phone on mobile data.
 
-**The link is the key.** There is no sign-in: whoever has a page's link can read that page, send
-feedback on it and end its review. The link opens that page only. It lists no other page, and it cannot
-publish the page, control the server or act as the agent.
+**The link is the key.** There is no sign-in: whoever has a page's link can read that page and send
+feedback on it, as often as they like. The link opens that page only. It lists no other page, and it
+cannot end the review, publish the page, control the server or act as the agent.
 
 ## What you need
 
@@ -60,7 +60,7 @@ directory; deleting that file ends them all.
 ## What a visitor sees
 
 - The review page as on this machine, with the file's name in place of its path, and without the git
-  branch, the machine's name or **Publish link**.
+  branch, the machine's name, **Publish link**, **Send & End** or **End session**.
 - Files in the page's folder and the folders under it when they are style sheets, scripts, images, fonts,
   audio or video, whether or not the page uses them. Any other file only when the page itself points at it
   in an `href`, `src`, `data` or `poster` attribute, and another HTML page never, because the folder
@@ -76,6 +76,9 @@ Feedback sent through a link carries `via: link` when the agent reads it.
   newest tab, and the earlier one offers **Take over here**.
 - This machine has to be on, with a Folio server running. While links work, the server does not stop
   itself for being idle.
-- A page whose review has ended still opens through its link, but only to read: it says so and accepts no
-  more feedback until it is reopened with `--reopen`. The link stays the same.
+- A link keeps taking feedback until you end the review in this machine's browser. After that it opens the
+  page to read only, until the page is reopened with `--reopen`. A page that its agent ended, or that was
+  ended for being idle (`FOLIO_AXI_STALE_OPEN_DAYS`), opens again when someone follows its link.
+- Folio forgets an ended page after `FOLIO_AXI_ENDED_RETENTION_DAYS`, and its link stops working. With the
+  defaults that is a page nobody has touched for three weeks.
 - A chat app that previews links gets the page's title and nothing else.
