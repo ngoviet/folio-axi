@@ -340,11 +340,14 @@ test("a page whose batch is unacked wakes nobody until the ack, then its fresh f
 });
 
 test("a batch its taker never acked is stranded, not a reason to stop listening: it wakes at most twice", async () => {
+  const agentWaitStrandedMs = 150;
   await withServer(
     async ({ base, pages }) => {
       const a = await open(base, pages.a, "sess-a");
       await sendPrompt(base, a.key, "taken and never acked");
-      // A poll (or a hook) takes the batch and dies before its ack.
+      // A poll (or a hook) takes the batch and dies before its ack. The server counts from that
+      // hand-out, so the clock starts before it: a slow machine can only make the measured time longer.
+      let handedOver = Date.now();
       const pollQuery = new URLSearchParams({ file: pages.a, timeoutMs: "0", ack: "1", session_id: "sess-a" });
       const taken = await fetch(`${base}/api/poll?${pollQuery}`).then((res) => res.json());
       await sendPrompt(base, a.key, "queued behind it");
@@ -354,11 +357,11 @@ test("a batch its taker never acked is stranded, not a reason to stop listening:
           `${base}/api/poll?${new URLSearchParams({ file: pages.a, timeoutMs: "0", ack: "1", session_id: "sess-a", stranded: "1" })}`,
         ).then((res) => res.json());
       for (const round of [1, 2]) {
-        const started = Date.now();
-        const answer = await wait(base, { session_id: "sess-a", started_at: String(started) }).done;
+        const answer = await wait(base, { session_id: "sess-a", started_at: String(Date.now()) }).done;
         assert.equal(answer.status, "feedback", `round ${round}`);
         assert.equal(answer.pages[0].stranded, true);
-        assert.ok(Date.now() - started >= 100, "only once the taker has had time to ack");
+        assert.ok(Date.now() - handedOver >= agentWaitStrandedMs, "only once the taker has had time to ack");
+        handedOver = Date.now();
         const again = await strandedTake();
         assert.equal(again.delivery_id, taken.delivery_id);
         assert.equal(again.redelivered, true);
@@ -381,7 +384,7 @@ test("a batch its taker never acked is stranded, not a reason to stop listening:
       assert.equal(fresh.status, "feedback");
       assert.equal(fresh.pages[0].stranded, undefined);
     },
-    { agentWaitStrandedMs: 150 },
+    { agentWaitStrandedMs },
   );
 });
 
@@ -1162,14 +1165,14 @@ test(
   { timeout: 60_000 },
   async () => {
     await withLiveServer(
-      async ({ page, stateFile, base, hook, waits }) => {
+      async ({ page, stateFile, base, hook }) => {
         const { key } = await open(base, page, "sess-w");
         await sendPrompt(base, key, "the poll died before its ack");
         const query = new URLSearchParams({ file: page, timeoutMs: "0", ack: "1", session_id: "sess-w" });
         const taken = await fetch(`${base}/api/poll?${query}`).then((res) => res.json());
         assert.ok(taken.delivery_id);
+        // On a slow machine the batch is stranded before the hook is up, and it then wakes at once.
         const waking = hook("wake", { session_id: "sess-w" });
-        await waits(1);
         // Bounded, so a hook that never wakes fails the test instead of holding the runner open.
         const result = await Promise.race([
           waking.exited,
