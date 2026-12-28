@@ -461,8 +461,28 @@ test("a link holder names no file on this machine, and is told of none", async (
       request.end(png);
     });
     assert.equal(uploaded.status, 200, uploaded.text);
-    assert.match(JSON.parse(uploaded.text).attachment.id, /./);
-    assert.equal("path" in JSON.parse(uploaded.text).attachment, false, uploaded.text);
+    const { attachment } = JSON.parse(uploaded.text);
+    assert.match(attachment.id, /./);
+    assert.equal("path" in attachment, false, uploaded.text);
+
+    // What was sent comes back in the conversation, in the answer and on the next load of the page.
+    const more = await post("prompts", {
+      prompts: [
+        { prompt: "with a picture", tag: "message", attachments: [{ id: attachment.id }] },
+        { prompt: "edited again", tag: "whiteboard", target },
+      ],
+    });
+    assert.equal(more.status, 200, more.text);
+    const { review } = await visit(gate, page.remote_url);
+    assert.ok(review.text.includes("with a picture"));
+    const inside = [state, dir].flatMap((folder) => [
+      folder,
+      folder.replaceAll("\\", "\\\\"),
+      folder.replaceAll("\\", "/"),
+    ]);
+    for (const [name, text] of Object.entries({ sent: sent.text, more: more.text, review: review.text })) {
+      for (const folder of inside) assert.ok(!text.includes(folder), `${name} names ${folder}`);
+    }
   });
 });
 
