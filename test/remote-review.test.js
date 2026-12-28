@@ -151,6 +151,7 @@ async function beginLoad(request, key, data, sequence = 1) {
   return `?artifact_load_token=${load.artifact_load_token}&artifact_revision=${load.artifact_revision}`;
 }
 
+const frameOf = (html) => /data-artifact-src="([^"]+)"/.exec(html)[1];
 const sessionData = (html) =>
   JSON.parse(/<script id="lavish-session" type="application\/json">(.*?)<\/script>/s.exec(html)[1]);
 
@@ -251,13 +252,12 @@ test("whoever has the link reads the page and sends feedback, marked as coming f
       assert.ok(set.includes(page.key) || set.includes("Path=/api/whiteboard-libraries"), set);
     }
 
-    // The frame: its navigation carries the cookie, and lands on an address that needs none.
+    // The frame's address needs no cookie: its document has no origin a cookie could belong to, and an
+    // in-app browser may not send one for a sandboxed frame.
     const asReviewer = (requestPath, init) =>
       send(gate, requestPath, { ...init, headers: { cookie, origin: PUBLIC_ORIGIN } });
     const query = await beginLoad(asReviewer, page.key, data);
-    const moved = await send(gate, `/artifact/${page.key}/index.html${query}`, { headers: { cookie } });
-    assert.equal(moved.status, 302);
-    const framed = await send(gate, moved.headers.location);
+    const framed = await send(gate, frameOf(review.text) + query);
     assert.equal(framed.status, 200);
     assert.match(framed.text, /hello/);
     assert.match(framed.headers["content-security-policy"], /sandbox/);
@@ -295,7 +295,7 @@ test("a request needs the page's own live link, and only reaches what a review n
     const mine = await open("mine.html");
     const other = await open("other.html", "<!doctype html><title>Other</title><body>private</body>");
     const gate = await gatePort();
-    const { cookie } = await visit(gate, mine.remote_url);
+    const { cookie, review } = await visit(gate, mine.remote_url);
     const token = linkPath(mine.remote_url).slice("/r/".length);
 
     // No list, no other page, no guessed or altered link.
@@ -306,13 +306,13 @@ test("a request needs the page's own live link, and only reaches what a review n
       assert.equal(refused.status, 404, requestPath);
       assert.doesNotMatch(refused.text, /other\.html|private/i);
     }
-    for (const requestPath of [`/api/${other.key}/export`, `/artifact/${other.key}/index.html`]) {
-      assert.equal((await send(gate, requestPath, { headers: { cookie } })).status, 401, requestPath);
+    assert.equal((await send(gate, `/api/${other.key}/export`, { headers: { cookie } })).status, 401);
+    for (const key of [mine.key, other.key]) {
+      assert.equal((await send(gate, `/artifact/${key}/index.html`, { headers: { cookie } })).status, 404);
     }
     assert.equal((await send(gate, `/api/${mine.key}/export`)).status, 401);
     // One page's read-only address does not open another page's files.
-    const frame = await send(gate, `/artifact/${mine.key}/index.html`, { headers: { cookie } });
-    const assetToken = frame.headers.location.split("/")[2];
+    const assetToken = frameOf(review.text).split("/")[2];
     assert.notEqual(assetToken, token);
     assert.equal((await send(gate, `/a/${assetToken}/artifact/${other.key}/index.html`)).status, 404);
     assert.equal((await send(gate, `/r/${assetToken}`)).status, 404);
@@ -391,6 +391,81 @@ test("live events need the page's link and this site's origin", async () => {
   });
 });
 
+test("a malformed cookie is only a refusal, on a request and on an upgrade", async () => {
+  await withServer({}, async ({ open, gatePort, local }) => {
+    const page = await open("plan.html");
+    const gate = await gatePort();
+    // 48 characters as the server reads the header, 49 bytes as UTF-8.
+    const cookie = `__Secure-folio-link=${page.key}${"0".repeat(31)}${String.fromCharCode(233)}`;
+    const headers = { cookie, origin: PUBLIC_ORIGIN };
+    assert.equal((await send(gate, `/api/${page.key}/export`, { headers })).status, 401);
+    const refused = await upgrade(gate, `/events/${page.key}`, headers);
+    assert.equal(refused.status, 403);
+    refused.socket.resetAndDestroy();
+    assert.equal((await local("/api/remote")).json().status, "on");
+  });
+});
+
+test("a link holder names no file on this machine, and is told of none", async () => {
+  await withServer({}, async ({ open, gatePort, local, state, dir }) => {
+    const page = await open("plan.html", '<!doctype html><title>P</title><pre class="mermaid">graph TD; A-->B</pre>');
+    const gate = await gatePort();
+    const { cookie } = await visit(gate, page.remote_url);
+    const post = (action, body) =>
+      send(gate, `/api/${page.key}/${action}`, { method: "POST", headers: { cookie, origin: PUBLIC_ORIGIN }, body });
+    const files = await post("whiteboard/0/feedback-files", {
+      scene: { elements: [] },
+      pngDataUrl: `data:image/png;base64,${Buffer.from("png").toString("base64")}`,
+    });
+    assert.deepEqual(files.json(), { scene_path: "0.excalidraw", preview_path: "0.png" });
+
+    const secret = path.join(dir, "secret.txt");
+    const target = { type: "excalidraw-scene", diagramIndex: 0, scenePath: secret, previewPath: "" };
+    const sent = await post("prompts", {
+      prompts: [
+        { prompt: "edited", tag: "whiteboard", target },
+        {
+          prompt: "other shape",
+          tag: "whiteboard",
+          target: { type: "text-range", scenePath: secret, previewPath: secret },
+        },
+      ],
+    });
+    assert.equal(sent.status, 200, sent.text);
+    const polled = (await local(`/api/poll?file=${encodeURIComponent(page.file)}&timeoutMs=1000`)).json();
+    assert.equal(polled.prompts.length, 2);
+    assert.ok(!JSON.stringify(polled).includes("secret.txt"), JSON.stringify(polled.prompts));
+    assert.equal(path.basename(polled.prompts[0].target.scenePath), "0.excalidraw");
+    assert.ok(polled.prompts[0].target.scenePath.startsWith(state));
+
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const uploaded = await new Promise((resolve, reject) => {
+      const request = httpRequest(
+        {
+          host: "127.0.0.1",
+          port: gate,
+          path: `/api/${page.key}/attachments`,
+          method: "POST",
+          headers: { host: PUBLIC_HOST, cookie, origin: PUBLIC_ORIGIN, "content-length": png.length },
+        },
+        (response) => {
+          let text = "";
+          response.on("data", (chunk) => (text += chunk));
+          response.on("end", () => resolve({ status: response.statusCode, text }));
+        },
+      );
+      request.on("error", reject);
+      request.end(png);
+    });
+    assert.equal(uploaded.status, 200, uploaded.text);
+    assert.match(JSON.parse(uploaded.text).attachment.id, /./);
+    assert.equal("path" in JSON.parse(uploaded.text).attachment, false, uploaded.text);
+  });
+});
+
 test("a link holder sees the page's name, not where it lives or what another tab has not sent", async () => {
   await withServer({}, async ({ open, gatePort, local, dir }) => {
     const page = await open("private-folder/plan.html");
@@ -423,16 +498,24 @@ test("beside the page, only what it draws with or points at is served", async ()
     );
     const reports = path.join(dir, "reports");
     await mkdir(path.join(reports, "data"));
-    for (const name of ["look.css", "data/figures.csv", "data/salaries.csv", "other.html", ".env", "notes.md"]) {
+    for (const name of [
+      "look.css",
+      "bundle.js.map",
+      "data/figures.csv",
+      "data/salaries.csv",
+      "other.html",
+      ".env",
+      "notes.md",
+    ]) {
       await writeFile(path.join(reports, name), "content of " + name);
     }
     const gate = await gatePort();
-    const { cookie } = await visit(gate, page.remote_url);
-    const frame = await send(gate, `/artifact/${page.key}/index.html`, { headers: { cookie } });
-    const base = frame.headers.location.replace(/index\.html$/, "");
+    const { review } = await visit(gate, page.remote_url);
+    const base = frameOf(review.text).replace(/index\.html$/, "");
     const statuses = {};
     for (const name of [
       "look.css",
+      "bundle.js.map",
       "data/figures.csv",
       "data/salaries.csv",
       "other.html",
@@ -448,6 +531,7 @@ test("beside the page, only what it draws with or points at is served", async ()
     }
     assert.deepEqual(statuses, {
       "look.css": 200,
+      "bundle.js.map": 404,
       "data/figures.csv": 200,
       "data/salaries.csv": 404,
       "other.html": 404,
@@ -468,8 +552,8 @@ test("a link survives a restart, and a reset ends it with everything opened from
     const other = await context.open("other.html");
     await context.restart();
     const gate = await context.gatePort();
-    const { cookie } = await visit(gate, mine.remote_url);
-    const frame = await send(gate, `/artifact/${mine.key}/index.html`, { headers: { cookie } });
+    const { cookie, review } = await visit(gate, mine.remote_url);
+    const frame = frameOf(review.text);
     const events = await upgrade(gate, `/events/${mine.key}`, { cookie, origin: PUBLIC_ORIGIN });
     assert.equal(events.status, 101);
     const dropped = new Promise((resolve) => events.socket.once("close", resolve));
@@ -479,7 +563,7 @@ test("a link survives a restart, and a reset ends it with everything opened from
     await dropped;
     assert.equal((await send(gate, linkPath(mine.remote_url))).status, 404);
     assert.equal((await send(gate, `/api/${mine.key}/export`, { headers: { cookie } })).status, 401);
-    assert.equal((await send(gate, frame.headers.location)).status, 404);
+    assert.equal((await send(gate, frame)).status, 404);
     assert.equal((await send(gate, linkPath(reset.link))).status, 200);
     assert.equal((await send(gate, linkPath(other.remote_url))).status, 200);
 

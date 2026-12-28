@@ -43,6 +43,7 @@ import { createExcalidrawLibraryCache, excalidrawLibrariesDir } from "./whiteboa
 import { parseLibraryIconDirectives } from "./whiteboard-libraries.js";
 import {
   isValidDiagramIndex,
+  whiteboardFeedbackPaths,
   isValidWhiteboardKey,
   loadWhiteboard,
   saveWhiteboard,
@@ -1561,6 +1562,28 @@ export async function serve({
   app.get("/api/poll", handlePoll);
   app.post("/api/poll", handlePoll);
 
+  // Folio: the agent is told to open the files a whiteboard prompt names, so for a link holder they
+  // are always this page's own, never the ones the request carries.
+  function ownWhiteboardFiles(key, body) {
+    if (!Array.isArray(body.prompts)) return body;
+    const prompts = body.prompts.map((prompt) => {
+      const target = prompt?.target;
+      if (!target || typeof target !== "object" || !("scenePath" in target || "previewPath" in target)) return prompt;
+      const own = isValidDiagramIndex(target.diagramIndex)
+        ? whiteboardFeedbackPaths(whiteboardStateRoot, key, Number(target.diagramIndex))
+        : null;
+      return {
+        ...prompt,
+        target: {
+          ...target,
+          scenePath: own && target.scenePath ? own.scenePath : "",
+          previewPath: own && target.previewPath ? own.previewPath : "",
+        },
+      };
+    });
+    return { ...body, prompts };
+  }
+
   // The one route that puts words in the reviewer's mouth: whatever lands here
   // reaches the agent as the user's own instructions. The session key is derived
   // from the artifact path, not a secret, so knowing it must not be enough -
@@ -1575,11 +1598,13 @@ export async function serve({
       const hasLayoutWarningPrompt = Array.isArray(req.body?.prompts)
         ? req.body.prompts.some((prompt) => prompt?.tag === "layout-warnings")
         : false;
-      const result = await store.queuePrompts(req.params.key, req.body || {}, {
+      const link = req[REMOTE_LINK];
+      const payload = link ? ownWhiteboardFiles(req.params.key, req.body || {}) : req.body || {};
+      const result = await store.queuePrompts(req.params.key, payload, {
         resolveAttachment: (sessionKeyValue, id) => resolveAttachment(attachmentStateRoot, sessionKeyValue, id),
         maxPerPrompt: attachmentConfig.maxPerPrompt,
         maxPromptBytes: attachmentConfig.maxPromptBytes,
-        viaLink: Boolean(req[REMOTE_LINK]),
+        viaLink: Boolean(link),
       });
       if (!result) {
         res.status(404).json({ error: "session not found" });
@@ -2108,7 +2133,7 @@ export async function serve({
           attachmentMaxBytes: attachmentConfig.maxBytes,
           attachmentMaxCount: attachmentConfig.maxPerPrompt,
           shareBackend: shownShareBackend(),
-          viaLink: Boolean(req[REMOTE_LINK]),
+          linkFrame: req[REMOTE_LINK]?.frame,
         }),
       );
     } catch (error) {
@@ -2480,7 +2505,9 @@ export async function serve({
         Number(req.params.index),
         { scene: body.scene ?? null, pngDataUrl: String(body.pngDataUrl || body.png_data_url || "") },
       );
-      res.json({ scene_path: scenePath, preview_path: previewPath });
+      // Folio: a link holder is told no path on this machine; `ownWhiteboardFiles` puts them back.
+      const shown = (file) => (req[REMOTE_LINK] ? path.basename(file) : file);
+      res.json({ scene_path: shown(scenePath), preview_path: shown(previewPath) });
     } catch (error) {
       next(error);
     }
@@ -2529,7 +2556,7 @@ export async function serve({
           evictionGraceMs: attachmentConfig.evictionGraceMs,
         });
       });
-      res.json({ status: "stored", attachment });
+      res.json({ status: "stored", attachment: req[REMOTE_LINK] ? { ...attachment, path: undefined } : attachment });
     } catch (error) {
       next(error);
     }
@@ -2581,6 +2608,12 @@ export async function serve({
     // Body-parser errors carry a meaningful HTTP status (413 payload-too-large,
     // 400 malformed JSON); surface it instead of flattening everything to 500.
     const status = Number(error?.statusCode || error?.status) || 500;
+    // Folio: an unexpected error names files on this machine, which a link holder is not shown.
+    if (req[REMOTE_LINK] && status >= 500) {
+      writeLog(`[folio] remote review request failed: ${error instanceof Error ? error.message : String(error)}`);
+      res.status(status).json({ error: "Folio could not answer this request." });
+      return;
+    }
     res.status(status).json({ error: error instanceof Error ? error.message : String(error) });
   });
 
@@ -4326,9 +4359,10 @@ export function createChromeHtml(
     attachmentAcceptedMime = ACCEPTED_IMAGE_MIME,
     project = projectForFile(session.file, { agentCwd: session.agent_cwd }),
     shareBackend: backend = shareBackend({}),
-    viaLink = false,
+    linkFrame = "",
   } = {},
 ) {
+  const viaLink = Boolean(linkFrame);
   let pageInfo = pageInfoFor(session.file, project);
   if (viaLink) {
     // Folio: whoever holds a review link sees the page's name, not where it lives on this machine,
@@ -4402,7 +4436,7 @@ ${faviconTag}
 <body class="${bodyClass}">
 <div class="bar"><div class="brand"><span class="brand-mark">Folio</span><span class="brand-support">Editor</span></div><button class="project-label" id="projectLabel" type="button" aria-controls="pageInfo" aria-expanded="true" title="${escapeHtml(project.path)}">${chromeIcons.file}<span class="project-name">${escapeHtml(project.name)}</span>${project.worktree ? `<span class="project-worktree">${escapeHtml(project.worktree)}</span>` : pageInfo.branch ? `<span class="project-branch">${escapeHtml(pageInfo.branch)}</span>` : ""}</button><div class="spacer" aria-hidden="true"></div><div class="warnings-wrap" id="warningsWrap" hidden><button class="warnings-button" id="warningsButton" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="warningsDrawer">${chromeIcons.warning}<span class="warnings-count" id="warningsCount">0</span></button><div class="menu warnings-drawer" id="warningsDrawer" role="dialog" aria-labelledby="warningsTitle" aria-describedby="warningsSummary" hidden><div class="warnings-head"><h2 class="warnings-title" id="warningsTitle">Layout issues</h2><p class="warnings-summary" id="warningsSummary"></p></div><div class="warnings-toolbar"><label class="warnings-selectall"><input type="checkbox" id="warningsSelectAll"><span>Select all</span></label><span class="warnings-selected" id="warningsSelected" role="status" aria-live="polite"></span></div><div class="warnings-list" id="warningsList"></div><div class="warnings-foot"><p class="warnings-note">Queueing sends a repair request with your next feedback. An issue is marked resolved only after a newer artifact load and a complete check at the same viewport no longer finds it.</p><button class="button" id="warningsQueueButton" type="button" disabled>Queue selected fixes</button></div></div></div><div class="revisions-wrap" id="revisionsWrap" hidden><button class="revisions-button" id="revisionsButton" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="revisionsDrawer"><span class="revisions-button-text">Revisions</span><span class="revisions-count" id="revisionsCount">0</span></button><div class="menu revisions-drawer" id="revisionsDrawer" role="dialog" aria-labelledby="revisionsTitle" aria-describedby="revisionsSummary" hidden><div class="revisions-head"><h2 class="revisions-title" id="revisionsTitle">Revisions</h2><p class="revisions-summary" id="revisionsSummary"></p></div><div class="revisions-list" id="revisionsList"></div><div class="revisions-foot"><p class="revisions-note">The agent declares these in the artifact itself. Reveal flashes the next block it marked for that revision; nothing about the page is restyled, so the saved file still looks the way it does here.</p></div></div></div><button class="annotate-switch" id="annotation" type="button" aria-pressed="true" title="${escapeHtml(modeToggleHint)}"><span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span><span>Annotate</span></button><button class="sidebar-toggle" id="sidebarToggle" type="button" aria-controls="panel" aria-expanded="true" aria-label="Hide conversation" title="Hide conversation">${chromeIcons.sidebar}<span class="sidebar-toggle-count" id="sidebarToggleCount" aria-hidden="true" hidden></span></button><div class="more-wrap" id="moreWrap"><button class="more-button" id="moreButton" type="button" title="More" aria-haspopup="menu" aria-expanded="false">${chromeIcons.more}</button><div class="menu more-menu" id="moreMenu" hidden><div class="menu-head"><div class="menu-label">Editing</div><button class="menu-file" id="copyPath" type="button" title="${escapeHtml(session.file)}">${chromeIcons.file}<span class="menu-file-text"><span class="path-head">${escapeHtml(pathHead)}</span><span class="path-tail">${escapeHtml(pathTail)}</span></span><span class="copy-hint" id="copyHint"><span class="icon-copy">${chromeIcons.copy}</span><span class="icon-check">${chromeIcons.check}</span><span id="copyHintText">Copy</span></span></button></div><div class="menu-rule"></div><button class="menu-item" id="reloadArtifact" type="button">${chromeIcons.refresh}<span>Reload artifact</span></button><button class="menu-item" id="copySnapshot" type="button">${chromeIcons.camera}<span>Copy DOM snapshot</span></button><button class="menu-item" id="exportArtifact" type="button">${chromeIcons.download}<span>Export standalone HTML</span></button><button class="menu-item" id="shareArtifact" type="button"${viaLink ? " hidden" : ""}>${chromeIcons.globe}<span>Publish link</span></button><button class="menu-item" id="languageToggle" type="button">${chromeIcons.languages}<span class="language-option" data-language-option="en" lang="en">English</span><span class="language-option" data-language-option="vi" lang="vi">Tiếng Việt</span></button><div class="menu-rule"></div><button class="menu-item danger" id="end" type="button">${chromeIcons.exit}<span>End session</span></button></div></div></div>
 ${pageInfoStrip(project, pageInfo)}
-<div class="layout"><div class="frame"><iframe id="artifact" sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads" data-artifact-src="/artifact/${session.key}/index.html" title="Page under review"></iframe><div class="artifact-silent" id="artifactSilentNotice" role="alert" hidden><div class="artifact-silent-title">Folio could not show this artifact.</div><p class="artifact-silent-copy" id="artifactSilentCopy"></p><code class="artifact-silent-url" id="artifactSilentUrl"></code><div class="artifact-silent-actions"><button class="button" id="artifactSilentCopyLink" type="button">Copy link</button><button class="button" id="artifactSilentDismiss" type="button">Show anyway</button></div></div></div><div class="panel-scrim" id="panelScrim"></div><aside class="panel" id="panel"><div class="panel-head" id="panelHead"><span class="panel-handle" aria-hidden="true"></span><div class="panel-head-row"><h2>Conversation</h2><span class="panel-summary" id="panelSummary" role="status" aria-live="polite"></span><button class="panel-toggle" id="panelToggle" type="button" aria-expanded="false" aria-controls="panel" aria-label="Show conversation">${chromeIcons.chevronUp}</button></div></div><div class="panel-scroll" id="panelScroll"><div class="chat" id="chatLog"></div><div class="chat chat-queued" id="queuedLog"></div></div><div class="composer" id="chatComposer"><div class="presence-banner handoff-banner" id="handoffBanner" hidden><span>This review is open in another Folio tab. ${unsentNotes}</span><button class="handoff-takeover" id="handoffTakeover" type="button">Take over here</button></div><div class="presence-banner handoff-banner" id="outdatedBanner" hidden><span id="outdatedText">The Folio server this page was connected to is no longer running. Reloading will work once it is running again.</span><span class="outdated-actions"><button class="handoff-takeover" id="outdatedReload" type="button">Check and reload</button><button class="handoff-takeover" id="outdatedDismiss" type="button">Dismiss</button></span></div><div class="presence-banner" id="draftSaveBanner" role="status" hidden>Your latest unsent notes are only in this tab: Folio could not save them with this review, so closing this tab would lose them. Folio tries again on your next change and when it reconnects.</div><div class="presence-banner handoff-banner" id="presenceBanner" hidden><span id="presenceText" role="status">The agent session is not waiting on this page right now. What you send is saved and reaches it the next time it is active.</span><button class="handoff-takeover" id="copyAnswers" type="button" hidden>Copy my answers</button></div><textarea id="chatInput" placeholder="Write a message for the agent..."></textarea><div class="chat-attachments" id="chatAttachments"></div><div class="chat-attachment-toolbar"><button class="chat-attach" id="chatAttach" type="button">Attach images</button><input id="chatAttachInput" type="file" accept="${escapeHtml(acceptedMime.join(","))}" multiple hidden><span class="chat-attachment-notice" id="chatAttachmentNotice" role="status"></span></div><div class="queued-hint" id="queuedHint" role="status" hidden>Not sent yet. Click Send to Agent to deliver it.</div><div class="send-hint" id="sendHint" hidden>Nothing queued in this tab. ${unsentNotes}</div><div class="actions" id="sendActions"><button class="button button-danger" id="sendAndEnd" type="button">${chromeIcons.exit}<span>Send &amp; End</span></button><button class="button" id="send">Send to Agent</button></div></div></aside></div>
+<div class="layout"><div class="frame"><iframe id="artifact" sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads" data-artifact-src="${linkFrame || `/artifact/${session.key}/index.html`}" title="Page under review"></iframe><div class="artifact-silent" id="artifactSilentNotice" role="alert" hidden><div class="artifact-silent-title">Folio could not show this artifact.</div><p class="artifact-silent-copy" id="artifactSilentCopy"></p><code class="artifact-silent-url" id="artifactSilentUrl"></code><div class="artifact-silent-actions"><button class="button" id="artifactSilentCopyLink" type="button">Copy link</button><button class="button" id="artifactSilentDismiss" type="button">Show anyway</button></div></div></div><div class="panel-scrim" id="panelScrim"></div><aside class="panel" id="panel"><div class="panel-head" id="panelHead"><span class="panel-handle" aria-hidden="true"></span><div class="panel-head-row"><h2>Conversation</h2><span class="panel-summary" id="panelSummary" role="status" aria-live="polite"></span><button class="panel-toggle" id="panelToggle" type="button" aria-expanded="false" aria-controls="panel" aria-label="Show conversation">${chromeIcons.chevronUp}</button></div></div><div class="panel-scroll" id="panelScroll"><div class="chat" id="chatLog"></div><div class="chat chat-queued" id="queuedLog"></div></div><div class="composer" id="chatComposer"><div class="presence-banner handoff-banner" id="handoffBanner" hidden><span>This review is open in another Folio tab. ${unsentNotes}</span><button class="handoff-takeover" id="handoffTakeover" type="button">Take over here</button></div><div class="presence-banner handoff-banner" id="outdatedBanner" hidden><span id="outdatedText">The Folio server this page was connected to is no longer running. Reloading will work once it is running again.</span><span class="outdated-actions"><button class="handoff-takeover" id="outdatedReload" type="button">Check and reload</button><button class="handoff-takeover" id="outdatedDismiss" type="button">Dismiss</button></span></div><div class="presence-banner" id="draftSaveBanner" role="status" hidden>Your latest unsent notes are only in this tab: Folio could not save them with this review, so closing this tab would lose them. Folio tries again on your next change and when it reconnects.</div><div class="presence-banner handoff-banner" id="presenceBanner" hidden><span id="presenceText" role="status">The agent session is not waiting on this page right now. What you send is saved and reaches it the next time it is active.</span><button class="handoff-takeover" id="copyAnswers" type="button" hidden>Copy my answers</button></div><textarea id="chatInput" placeholder="Write a message for the agent..."></textarea><div class="chat-attachments" id="chatAttachments"></div><div class="chat-attachment-toolbar"><button class="chat-attach" id="chatAttach" type="button">Attach images</button><input id="chatAttachInput" type="file" accept="${escapeHtml(acceptedMime.join(","))}" multiple hidden><span class="chat-attachment-notice" id="chatAttachmentNotice" role="status"></span></div><div class="queued-hint" id="queuedHint" role="status" hidden>Not sent yet. Click Send to Agent to deliver it.</div><div class="send-hint" id="sendHint" hidden>Nothing queued in this tab. ${unsentNotes}</div><div class="actions" id="sendActions"><button class="button button-danger" id="sendAndEnd" type="button">${chromeIcons.exit}<span>Send &amp; End</span></button><button class="button" id="send">Send to Agent</button></div></div></aside></div>
 <div class="share-overlay" id="shareDialog" role="dialog" aria-modal="true" aria-labelledby="shareTitleText" hidden><form class="share-card" id="shareForm"><div class="share-head"><div><div class="share-kicker">${shareCopy.kicker}</div><h2 id="shareTitleText">Publish artifact</h2></div><button class="share-close" id="shareClose" type="button" aria-label="Close publish dialog"><svg width="14" height="14" viewBox="0 0 10 10" fill="none" aria-hidden="true" focusable="false"><path d="M1 1L9 9M9 1L1 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button></div><p class="share-note">${shareCopy.host}</p><p class="share-copy">${shareCopy.upload}</p><p class="share-note">Do not publish secrets. The Folio annotation SDK is not included.</p><div class="share-grid"><label class="share-check"><input id="shareGenerate" type="checkbox"><span>Generate a password (makes this page private)</span></label><label>Password (optional)<input id="sharePassword" name="password" type="password" autocomplete="new-password" placeholder="Leave blank for a public page"></label></div><div class="share-status" id="shareStatus" role="status"></div><div class="share-result" id="shareResult" hidden><label id="shareUrlResult">Share URL<div class="share-copy-row"><input id="shareUrl" readonly><button class="share-copy-btn" id="copyShareUrl" type="button">Copy URL</button></div></label><label id="sharePasswordResult" hidden>Password (shared secret)<div class="share-copy-row"><input id="sharePasswordOut" readonly><button class="share-copy-btn" id="copySharePassword" type="button">Copy password</button></div></label><label id="shareSiteIdResult" hidden>Site ID<div class="share-copy-row"><input id="shareSiteId" readonly><button class="share-copy-btn" id="copyShareSiteId" type="button">Copy site ID</button></div></label><label id="shareUpdateKeyResult">Update key (secret)<div class="share-copy-row"><input id="shareUpdateKey" readonly><button class="share-copy-btn" id="copyUpdateKey" type="button">Copy key</button></div></label><p class="share-note" id="shareUpdateKeyNote">${shareCopy.updateKey} <code>folio-axi share &lt;file&gt; --site &lt;site id&gt; --update-key &lt;key&gt;</code>, and add <code>--private</code> to also lock it behind a new generated password.</p></div><div class="share-actions"><button class="share-cancel" id="shareCancel" type="button">Cancel</button><button class="button" id="sharePublish" type="submit">Publish</button></div></form></div>
 <div class="ended-overlay layout-gate-overlay" id="layoutGateOverlay"${layoutGateHidden}><div class="ended-card"><div class="ended-title" id="layoutGateTitle">Checking layout.<br>One moment.</div><p class="ended-copy" id="layoutGateCopy">Folio is waiting for this artifact's fonts and first paint.</p><button class="button ended-action" id="layoutGateAction" type="button">Show anyway</button><button class="button ended-action layout-gate-bypass" id="layoutGateBypass" type="button" hidden>Show anyway</button></div></div>
 <div class="ended-overlay" id="endedOverlay" hidden><div class="ended-card"><div class="ended-title">Session ended.<br>Return to your agent to continue.</div><p class="ended-copy">${escapeHtml(session.file)}</p><p class="ended-note" id="endedNote" role="status" hidden></p><button class="button ended-action" id="endedCopyAnswers" type="button" hidden>Copy my answers</button><div class="ended-reply" id="endedReply" hidden><div class="ended-reply-label">Last reply from the agent</div><div class="ended-reply-body" id="endedReplyBody" tabindex="0" role="group" aria-label="Last reply from the agent"></div></div></div></div>

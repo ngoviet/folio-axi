@@ -23,6 +23,7 @@ const BIND_RETRY_DELAYS_MS = [500, 1000, 2000, 5000, 15_000, 30_000];
 
 const KEY = "[0-9a-f]{16}";
 const TOKEN = "[0-9a-f]{48}";
+const TOKEN_ONLY = new RegExp(`^${TOKEN}$`);
 const LINK_PATH = new RegExp(`^/r/(${TOKEN})(/review)?$`);
 const ASSET_PATH = new RegExp(`^/a/(${TOKEN})/artifact/(${KEY})/(.+)$`);
 
@@ -40,7 +41,6 @@ const PUBLIC_PATHS = [
 // Everything a review link may ask for. A path that is not here does not exist for a link holder,
 // so a route added to the server stays private until it is named here.
 const PAGE_ROUTES = [
-  ["GET", `/artifact/(${KEY})/.+`],
   ["GET", `/api/(${KEY})/(?:export|layout-warnings|mermaid-sources|whiteboard/\\d{1,3}|attachments/[^/]+)`],
   [
     "POST",
@@ -67,7 +67,7 @@ const REFUSED_ROUTES = [
 // What a page loads to draw itself. Any other file beside it is served only when the page points at
 // it, because the folder usually holds other reports under guessable names.
 const PASSIVE_EXTENSIONS = new Set(
-  "css js mjs map png apng jpg jpeg gif webp avif svg ico bmp woff woff2 ttf otf eot mp4 m4v webm ogv ogg mp3 m4a wav flac aac vtt wasm".split(
+  "css js mjs png apng jpg jpeg gif webp avif svg ico bmp woff woff2 ttf otf eot mp4 m4v webm ogv ogg mp3 m4a wav flac aac vtt wasm".split(
     " ",
   ),
 );
@@ -193,10 +193,11 @@ export function createRemoteLinks(file) {
   }
 
   function keyFor(purpose, token) {
-    const key = String(token).slice(0, 16);
+    // Checked first: `timingSafeEqual` throws on values of unequal byte length.
+    if (!TOKEN_ONLY.test(token)) return "";
+    const key = token.slice(0, 16);
     const expected = sign(purpose, key);
-    if (!expected || expected.length !== String(token).length) return "";
-    return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(String(token))) ? key : "";
+    return expected && crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(token)) ? key : "";
   }
 
   return {
@@ -394,7 +395,9 @@ export function createRemoteReview({
     headers.host = local.slice("http://".length);
     for (const name of ["x-forwarded-host", "x-forwarded-proto", "forwarded", "cookie"]) delete headers[name];
     req.url = url;
-    req[REMOTE_LINK] = { key };
+    // The frame's own requests carry no cookie, because its origin is opaque, and an in-app browser may
+    // not send one even for the frame itself. Its address therefore reads the page's files by itself.
+    req[REMOTE_LINK] = { key, frame: key ? `/a/${links.assetToken(key)}/artifact/${key}/index.html` : "" };
   }
 
   function pass(req, res, url, key) {
@@ -476,16 +479,6 @@ export function createRemoteReview({
       sendJson(res, 403, { error: refusal.error });
       return;
     }
-    if (pathname === `/artifact/${key}/index.html`) {
-      // The frame's own requests carry no cookie (its origin is opaque), so the page moves to an
-      // address that reads its files by itself. Issued per load, it survives a server restart.
-      res.writeHead(302, { location: `/a/${links.assetToken(key)}${pathname}${search}` }).end();
-      return;
-    }
-    if (reading && pathname.startsWith(`/artifact/${key}/`)) {
-      await sendPageFile(req, res, key, pathname.slice(`/artifact/${key}/`.length), search);
-      return;
-    }
     pass(req, res, url, key);
   }
 
@@ -525,16 +518,24 @@ export function createRemoteReview({
     return false;
   }
 
+  // Nothing above this catches: Node hands the socket over without an error listener, and a throw here
+  // would end the server that every review page and agent shares.
   function handleRemoteUpgrade(req, socket, head) {
-    const match = EVENTS_PATH.exec(String(req.url || ""));
-    if (!match || !acceptsHost(req) || !isOwnOrigin(req) || !linkedKeys(req).includes(match[1])) {
-      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-      return;
+    socket.on("error", () => {});
+    try {
+      const match = EVENTS_PATH.exec(String(req.url || ""));
+      if (!match || !acceptsHost(req) || !isOwnOrigin(req) || !linkedKeys(req).includes(match[1])) {
+        socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        return;
+      }
+      eventSockets.set(socket, match[1]);
+      socket.once("close", () => eventSockets.delete(socket));
+      toLocal(req, req.url, match[1]);
+      handleUpgrade(req, socket, head);
+    } catch (error) {
+      writeLog(`[folio] remote review upgrade failed: ${error?.message || error}`);
+      socket.destroy();
     }
-    eventSockets.set(socket, match[1]);
-    socket.once("close", () => eventSockets.delete(socket));
-    toLocal(req, req.url, match[1]);
-    handleUpgrade(req, socket, head);
   }
 
   return {
@@ -586,7 +587,7 @@ function routeKey(routes, method, pathname) {
 // One cookie per place the page asks, each limited to this page's paths, so many open pages neither
 // overwrite each other nor pile up in one request.
 function linkCookies(key, token) {
-  return [`/api/${key}`, `/events/${key}`, `/artifact/${key}`, LIBRARIES_PATH].map(
+  return [`/api/${key}`, `/events/${key}`, LIBRARIES_PATH].map(
     (scope) =>
       `${COOKIE_NAME}=${token}; Path=${scope}; Max-Age=${COOKIE_MAX_AGE_SECONDS}; Secure; HttpOnly; SameSite=Lax`,
   );
